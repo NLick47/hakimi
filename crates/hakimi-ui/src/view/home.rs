@@ -422,17 +422,27 @@ fn site_row(site: SiteData, tx: Sender<Action>) -> Element {
             domains = domains.child(
                 Element::row()
                     .width_match()
-                    .height(26)
+                    .height(36)
                     .padding_xy(58, 0)
                     .cross(Align::Center)
                     .spacing(10)
                     .child(
-                        Element::label(d.host.clone())
+                        Element::col()
                             .weight(1.0)
-                            .font_size(11.5)
-                            .font_family(theme::mono_font())
-                            .fg(theme::TEXT_BODY)
-                            .truncate(Truncate::End),
+                            .spacing(1)
+                            .child(
+                                Element::label(d.host.clone())
+                                    .font_size(11.5)
+                                    .font_family(theme::mono_font())
+                                    .fg(theme::TEXT_BODY)
+                                    .truncate(Truncate::End),
+                            )
+                            .child(
+                                Element::label(d.route.clone())
+                                    .font_size(10.0)
+                                    .fg(theme::TEXT_SOFT)
+                                    .truncate(Truncate::End),
+                            ),
                     )
                     .child(
                         Element::label(d.status.clone())

@@ -604,6 +604,77 @@ fn site_summaries_reflect_state_with_matching_colours() {
 }
 
 #[test]
+fn direct_rows_keep_their_measured_latency() {
+    let config = serde_json::json!({
+        "groups": [
+            { "id": "direct", "name": "Direct", "enabled": true,
+              "domains": domains(&["a.example", "b.example"]) }
+        ]
+    });
+    let status = serde_json::json!({ "domains": [
+        { "domain": "a.example", "state": "direct", "latencyMs": 151 },
+        { "domain": "b.example", "state": "direct" }
+    ]});
+    let (sites, _) = build_sites(&status, &config, &HashSet::new());
+    let rows = &sites[0].domains;
+
+    assert_eq!(rows[0].status, "较慢");
+    assert_eq!(rows[0].latency, "151 ms");
+    assert_eq!(rows[1].status, "正常");
+    assert_eq!(rows[1].latency, "—");
+}
+
+#[test]
+fn expanded_rows_show_ip_source_and_strategy() {
+    let config = serde_json::json!({
+        "groups": [
+            { "id": "route", "name": "Route", "enabled": true,
+              "domains": domains(&["a.example", "b.example", "c.example", "d.example"]) }
+        ]
+    });
+    let status = serde_json::json!({ "domains": [
+        { "domain": "a.example", "state": "normal", "ip": "1.2.3.4", "ipSource": "remote", "strategy": "sni" },
+        { "domain": "b.example", "state": "normal", "ip": "5.6.7.8", "ipSource": "cache", "strategy": "ech" },
+        { "domain": "c.example", "state": "normal", "ip": "9.10.11.12", "ipSource": "doh-cache", "strategy": "direct" },
+        { "domain": "d.example", "state": "normal" }
+    ]});
+    let (sites, _) = build_sites(&status, &config, &HashSet::new());
+    let routes: Vec<&str> = sites[0]
+        .domains
+        .iter()
+        .map(|row| row.route.as_str())
+        .collect();
+
+    assert_eq!(
+        routes,
+        [
+            "1.2.3.4 · 目录 · SNI",
+            "5.6.7.8 · 缓存 · ECH",
+            "9.10.11.12 · DoH 缓存 · 直连",
+            "—",
+        ]
+    );
+}
+
+#[test]
+fn failed_rows_do_not_show_their_last_ip_as_the_route() {
+    let config = serde_json::json!({
+        "groups": [
+            { "id": "bad", "name": "Bad", "enabled": true,
+              "domains": domains(&["a.example"]) }
+        ]
+    });
+    let status = serde_json::json!({ "domains": [
+        { "domain": "a.example", "state": "failed", "ip": "1.2.3.4", "strategy": "sni" }
+    ]});
+    let (sites, _) = build_sites(&status, &config, &HashSet::new());
+    let row = &sites[0].domains[0];
+
+    assert_eq!(row.status, "超时");
+    assert_eq!(row.route, "—");
+}
+
+#[test]
 fn paused_snapshot_still_reports_health() {
     let config = serde_json::json!({
         "groups": [

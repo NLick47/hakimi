@@ -27,6 +27,7 @@ pub(crate) struct DomainData {
     pub(crate) status: String,
     pub(crate) status_hex: &'static str,
     pub(crate) latency: String,
+    pub(crate) route: String,
 }
 
 #[derive(Clone, PartialEq)]
@@ -228,14 +229,48 @@ pub(crate) fn domain_status(
     match state {
         "failed" => ("超时".into(), BAD_COLOR, "—".into()),
         "checking" => ("检测中".into(), IDLE_COLOR, "…".into()),
-        "direct" => ("直连".into(), IDLE_COLOR, "—".into()),
-        "normal" => match latency_ms {
+        "normal" | "direct" => match latency_ms {
             Some(ms) if ms > 150 => ("较慢".into(), SLOW_COLOR, format!("{ms} ms")),
             Some(ms) => ("正常".into(), OK_COLOR, format!("{ms} ms")),
             None => ("正常".into(), OK_COLOR, "—".into()),
         },
         _ => ("—".into(), IDLE_COLOR, "—".into()),
     }
+}
+
+/// The active route as one compact line: address, where it came from, mode.
+fn route_detail(record: &Value) -> Option<String> {
+    let ip = text(record, "ip");
+    if ip.is_empty() {
+        return None;
+    }
+    // A failed route is not the one in use. Showing its address here would
+    // read as a live connection next to a 超时 status.
+    if matches!(text(record, "state").as_str(), "failed" | "checking") {
+        return None;
+    }
+    let source = match text(record, "ipSource").as_str() {
+        "remote" => "目录",
+        "cache" => "缓存",
+        "doh" => "DoH",
+        "doh-cache" => "DoH 缓存",
+        _ => "",
+    };
+    // Direct is a route property, so it belongs on the route line, not in the
+    // speed column — that column reports the measured latency.
+    let strategy = match text(record, "strategy").as_str() {
+        "sni" => "SNI",
+        "ech" => "ECH",
+        "direct" => "直连",
+        _ => "",
+    };
+    Some(
+        [ip.as_str(), source, strategy]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · "),
+    )
 }
 
 /// Status tones for the sidebar status card. The host counts, the window
@@ -492,7 +527,8 @@ pub(crate) fn build_sites(
             let mut checking = 0usize;
             let mut tested = 0usize;
             for host in &domains_config {
-                let (word, word_hex, latency) = match diagnostics.get(host) {
+                let record = diagnostics.get(host);
+                let (word, word_hex, latency) = match record {
                     Some(record) if enabled => {
                         let state = text(record, "state");
                         if state == "paused" || state == "disabled" {
@@ -506,7 +542,9 @@ pub(crate) fn build_sites(
                             match state.as_str() {
                                 "failed" => bad += 1,
                                 "checking" => checking += 1,
-                                "normal" if latency_ms.map(|ms| ms > 150).unwrap_or(false) => {
+                                "normal" | "direct"
+                                    if latency_ms.map(|ms| ms > 150).unwrap_or(false) =>
+                                {
                                     slow += 1
                                 }
                                 _ => {}
@@ -516,11 +554,19 @@ pub(crate) fn build_sites(
                     }
                     _ => domain_status("", None, enabled),
                 };
+                let route = if enabled {
+                    record
+                        .and_then(|record| route_detail(record))
+                        .unwrap_or_else(|| "—".into())
+                } else {
+                    "—".into()
+                };
                 rows.push(DomainData {
                     host: host.clone(),
                     status: word,
                     status_hex: word_hex,
                     latency,
+                    route,
                 });
             }
 

@@ -112,7 +112,7 @@ fn section_nav(s: UiSignals, tx: Sender<Action>) -> Element {
                     .visible_signal(badge)
                     .child(
                         Element::label("有新版")
-                            .font_size(10.0)
+                            .font_size(11.5)
                             .fg(theme::ACCENT)
                             .align(Align::Center),
                     ),
