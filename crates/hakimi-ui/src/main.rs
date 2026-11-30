@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use hakimi_core::config::transfer::{SiteScope, PROBE_GROUP_ID};
 use hakimi_core::config::{
     AppConfig, DomainRule, DownloadConfig, GroupConfig, RouteAttempt, RoutePolicy,
     DEFAULT_MIRROR_SOURCE,
@@ -411,6 +412,14 @@ fn apply_setting_string(runtime: &HakimiRuntime, key: &str, value: &str) -> Opti
             return None;
         }
     }
+    if key == "advanced.http1Hosts" {
+        // The running pool only swaps its matcher inside `update_config`;
+        // writing through the manager directly would keep the old list.
+        return match runtime.set_http1_hosts(split_entries(value)) {
+            Ok(()) => None,
+            Err(error) => Some(format!("{error:#}")),
+        };
+    }
     let result = runtime.config().mutate(|config| {
         match key {
             "proxy.port" => {
@@ -457,9 +466,6 @@ fn apply_setting_string(runtime: &HakimiRuntime, key: &str, value: &str) -> Opti
                     Some(value.trim().to_string())
                 };
             }
-            "advanced.http1Hosts" => {
-                config.advanced.http1_hosts = split_entries(value);
-            }
             "advanced.imageRelays.pixiv.base" => pixiv_image_relay(config).base = value.to_string(),
             "advanced.imageRelays.pixiv.hosts" => {
                 pixiv_image_relay(config).hosts = split_entries(value);
@@ -477,11 +483,6 @@ fn apply_setting_string(runtime: &HakimiRuntime, key: &str, value: &str) -> Opti
     });
     if result.is_ok() && key == "advanced.download.mirrorSource" {
         runtime.request_mirror_refresh();
-    }
-    if result.is_ok() && key == "advanced.http1Hosts" {
-        if let Err(error) = runtime.update_config(runtime.config().snapshot().as_ref().clone()) {
-            return Some(format!("{error:#}"));
-        }
     }
     match result {
         Ok(_) => None,
@@ -902,6 +903,15 @@ fn refresh_snapshot(ctx: &AppContext) -> app_state::UiSnapshot {
         }
     };
 
+    let mut sites_custom: Vec<SiteData> = raw_sites
+        .iter()
+        .filter(|site| !site.shipped && site.id != PROBE_GROUP_ID)
+        .cloned()
+        .collect();
+    for (index, site) in sites_custom.iter_mut().enumerate() {
+        site.first = index == 0;
+    }
+
     let (sites, subtitle) = finish_snapshot(raw_sites, selected, running, starting, Some(phase));
     let net = network_status(runtime, &settings);
     let (mut visible, hidden_sites): (Vec<SiteData>, Vec<SiteData>) =
@@ -918,6 +928,7 @@ fn refresh_snapshot(ctx: &AppContext) -> app_state::UiSnapshot {
     app_state::UiSnapshot {
         sites: visible,
         sites_hidden: hidden_sites,
+        sites_custom,
         subtitle,
         sites_summary,
         running,
@@ -930,6 +941,48 @@ fn refresh_snapshot(ctx: &AppContext) -> app_state::UiSnapshot {
         doh_rows: net.doh_entries,
         mirror_rows: net.mirror_entries,
     }
+}
+
+fn custom_site_ids(runtime: &HakimiRuntime) -> Vec<String> {
+    runtime
+        .config()
+        .snapshot()
+        .groups
+        .iter()
+        .filter(|group| !hakimi_core::config::is_builtin_group(&group.id) && group.id != PROBE_GROUP_ID)
+        .map(|group| group.id.clone())
+        .collect()
+}
+
+fn transfer_notice(summary: &hakimi_core::config::transfer::ImportSummary) -> String {
+    let total = summary.added + summary.updated;
+    if total == 0 {
+        return if summary.network {
+            "✓ 已替换网络设置".to_string()
+        } else {
+            "✓ 已导入".to_string()
+        };
+    }
+    let mut details = Vec::new();
+    if summary.added > 0 {
+        details.push(format!("新增 {}", summary.added));
+    }
+    if summary.updated > 0 {
+        details.push(format!("覆盖 {}", summary.updated));
+    }
+    let detail = if details.is_empty() {
+        String::new()
+    } else {
+        format!("（{}）", details.join("、"))
+    };
+    format!(
+        "✓ 已导入 {total} 个站点{detail}{}",
+        if summary.network {
+            "，已替换网络设置"
+        } else {
+            ""
+        }
+    )
 }
 
 /// The application: owns the signals and handles every Action on the UI thread.
@@ -1016,6 +1069,9 @@ impl Ui {
         }
         if s.sites_hidden.get() != snap.sites_hidden {
             s.sites_hidden.set(snap.sites_hidden.clone());
+        }
+        if s.sites_custom.get() != snap.sites_custom {
+            s.sites_custom.set(snap.sites_custom.clone());
         }
         set_i32(
             s.sites_hidden_count,
@@ -1615,6 +1671,104 @@ impl Ui {
                     }
                 }
             }
+            Action::OpenTransferExport => {
+                let ids = custom_site_ids(runtime);
+                s.transfer_count
+                    .set(format!("已选 {} / {}", ids.len(), ids.len()));
+                s.transfer_selected.set(ids);
+                s.transfer_network.set(false);
+                s.transfer_error.set(String::new());
+                s.transfer_mode.set(1);
+            }
+            Action::OpenTransferImport => {
+                s.transfer_error.set(String::new());
+                s.transfer_mode.set(2);
+            }
+            Action::CloseTransfer => s.transfer_mode.set(0),
+            Action::ToggleTransferSite(id) => {
+                let mut ids = s.transfer_selected.get();
+                match ids.iter().position(|current| current == &id) {
+                    Some(index) => {
+                        ids.remove(index);
+                    }
+                    None => ids.push(id),
+                }
+                let total = custom_site_ids(runtime).len();
+                s.transfer_count
+                    .set(format!("已选 {} / {}", ids.len(), total));
+                s.transfer_selected.set(ids);
+            }
+            Action::TransferSelectAll(on) => {
+                let ids = if on { custom_site_ids(runtime) } else { Vec::new() };
+                let total = custom_site_ids(runtime).len();
+                s.transfer_count
+                    .set(format!("已选 {} / {}", ids.len(), total));
+                s.transfer_selected.set(ids);
+            }
+            Action::ToggleTransferNetwork => {
+                s.transfer_network.set(!s.transfer_network.get());
+            }
+            // Handled by the channel callback, which has the clipboard.
+            Action::TransferCopy => {}
+            Action::TransferImport => {
+                let text = s.transfer_input.get();
+                if text.trim().is_empty() {
+                    s.transfer_error.set("先粘贴配置文本".into());
+                    return;
+                }
+                match runtime.import_sites(&text) {
+                    Ok(summary) => {
+                        tracing::info!(
+                            added = summary.added,
+                            updated = summary.updated,
+                            network = summary.network,
+                            backup = ?summary.backup,
+                            "site text imported"
+                        );
+                        s.transfer_mode.set(0);
+                        s.cfg_transfer.set(transfer_notice(&summary));
+                        if summary.network {
+                            // A new catalog source must be fetched now, not on
+                            // the next launch.
+                            let runtime = runtime.clone();
+                            self.ctx.spawner.spawn(async move {
+                                let _ = runtime.refresh_catalogs(false).await;
+                            });
+                        }
+                        self.refresh();
+                    }
+                    Err(error) => s.transfer_error.set(format!("{error:#}")),
+                }
+            }
+        }
+    }
+
+    fn copy_transfer(&self, ctx: &windui::core::EventCtx) {
+        let ids = self.signals.transfer_selected.get();
+        let network = self.signals.transfer_network.get();
+        if ids.is_empty() && !network {
+            self.signals
+                .transfer_error
+                .set("先选择要导出的站点，或勾选网络设置".into());
+            return;
+        }
+        // An empty id list means no sites; `All` is a separate variant.
+        match self.ctx.runtime.export_sites(SiteScope::Ids(&ids), network) {
+            Ok(text) => {
+                ctx.clipboard_set(&text);
+                self.signals.transfer_mode.set(0);
+                let notice = if ids.is_empty() {
+                    "✓ 已复制网络设置到剪贴板".to_string()
+                } else {
+                    format!(
+                        "✓ 已复制 {} 个站点到剪贴板{}",
+                        ids.len(),
+                        if network { "（含网络设置）" } else { "" }
+                    )
+                };
+                self.signals.cfg_transfer.set(notice);
+            }
+            Err(error) => self.signals.transfer_error.set(format!("{error:#}")),
         }
     }
 
@@ -2092,6 +2246,21 @@ fn main() -> Result<()> {
     }
     let handler_ui = ui.clone();
     let tx = app.channel::<Action>(move |_ctx, action| {
+        // Clipboard access needs the dispatch context.
+        match &action {
+            Action::TransferCopy => {
+                handler_ui.copy_transfer(_ctx);
+                handler_ui.sync_root();
+                return;
+            }
+            Action::OpenTransferImport => {
+                handler_ui
+                    .signals
+                    .transfer_input
+                    .set(_ctx.clipboard_get().unwrap_or_default());
+            }
+            _ => {}
+        }
         // With no window kept alive, "show the main window" is a creation
         // request. `.single(main)` focuses an already-open window instead of
         // opening a second one.
@@ -2110,6 +2279,11 @@ fn main() -> Result<()> {
     *ui.tx.borrow_mut() = Some(tx.clone());
     if let Ok(id) = std::env::var("HAKIMI_UI_EDITOR") {
         ui.handle(Action::OpenEditor(id));
+    }
+    match std::env::var("HAKIMI_UI_TRANSFER").as_deref() {
+        Ok("export") => ui.handle(Action::OpenTransferExport),
+        Ok("import") => ui.handle(Action::OpenTransferImport),
+        _ => {}
     }
 
     // Tray keeps the app alive with the window closed and mirrors key actions.

@@ -28,6 +28,8 @@ interface Host {
     val loadingLog: Boolean
     val exportingDiagnostics: Boolean
     val savingConfig: Boolean
+    val exportingSites: Boolean
+    val importingSites: Boolean
     val appVersion: String
     val coreVersion: String
     val updateState: UpdateState
@@ -54,6 +56,10 @@ interface Host {
     fun refreshCatalogs()
     fun showLog()
     fun exportDiagnostics()
+    fun openExportSites()
+    fun openImportSites()
+    fun exportSites(ids: List<String>, includeNetwork: Boolean, done: (Boolean, String?) -> Unit)
+    fun importSites(text: String, done: (Boolean, String?) -> Unit)
     fun openCaSetup()
     fun exportCaForInstall()
     fun saveCaForInstall()

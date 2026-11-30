@@ -14,6 +14,7 @@ use crate::strategy::TlsMode;
 use crate::util::{atomic_write_json, decode_key_material, now, read_json};
 
 mod migrate;
+pub mod transfer;
 
 pub use migrate::SCHEMA_VERSION;
 
@@ -1006,11 +1007,6 @@ pub fn default_groups() -> Vec<GroupConfig> {
                     "www.google.com.hk",
                     RoutePolicy::sni(vec!["www.google.com.hk.".to_string()]),
                 ),
-                // Root-dot SNI is the only path with a real certificate.
-                DomainRule::routed(
-                    "accounts.google.com",
-                    RoutePolicy::sni(vec!["accounts.google.com.".to_string()]),
-                ),
             ],
             RoutePolicy::sni(vec![
                 "www.google.com.".to_string(),
@@ -1021,8 +1017,12 @@ pub fn default_groups() -> Vec<GroupConfig> {
         ),
         group(
             "gmail",
-            "Gmail",
+            "谷歌邮箱",
             vec![
+                DomainRule::routed(
+                    "accounts.google.com",
+                    RoutePolicy::sni(vec!["accounts.google.com.".to_string()]),
+                ),
                 DomainRule::routed(
                     "mail.google.com",
                     RoutePolicy::sni(vec!["mail.google.com.".to_string()]),
@@ -1051,7 +1051,7 @@ pub fn default_groups() -> Vec<GroupConfig> {
         ),
         group(
             "chrome-web-store",
-            "Chrome Web Store",
+            "谷歌应用商店",
             vec![
                 DomainRule::routed(
                     "chromewebstore.google.com",
@@ -1877,6 +1877,20 @@ impl ConfigManager {
                 .group_mut(id)
                 .with_context(|| format!("unknown group `{id}`"))?;
             group.enabled = enabled;
+            Ok(())
+        })
+    }
+
+    /// Enabling a site clears `hidden`; desktop keeps its own hide/unhide behaviour.
+    pub fn set_group_enabled_visible(&self, id: &str, enabled: bool) -> Result<AppConfig> {
+        self.mutate(|config| {
+            let group = config
+                .group_mut(id)
+                .with_context(|| format!("unknown group `{id}`"))?;
+            group.enabled = enabled;
+            if enabled {
+                group.hidden = false;
+            }
             Ok(())
         })
     }
@@ -2795,6 +2809,28 @@ mod tests {
             "the builtin merge must not resurrect a hidden group"
         );
         assert!(!hf.enabled);
+    }
+
+    #[test]
+    fn enabling_a_hidden_site_clears_hidden() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        std::fs::create_dir_all(dir.path()).unwrap();
+
+        let manager = ConfigManager::load_or_create(&paths).unwrap();
+        manager.set_group_hidden("hf", true).unwrap();
+        assert!(manager.snapshot().group("hf").unwrap().hidden);
+
+        manager.set_group_enabled_visible("hf", true).unwrap();
+        let snapshot = manager.snapshot();
+        let hf = snapshot.group("hf").unwrap();
+        assert!(hf.enabled);
+        assert!(!hf.hidden, "an enabled site must not stay hidden");
+
+        let reloaded = ConfigManager::load_or_create(&paths).unwrap();
+        let snapshot = reloaded.snapshot();
+        let hf = snapshot.group("hf").unwrap();
+        assert!(hf.enabled && !hf.hidden);
     }
 
     #[test]

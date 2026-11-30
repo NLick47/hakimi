@@ -1111,6 +1111,14 @@ impl HakimiRuntime {
         self.upstream.set_http1_hosts(&hosts);
     }
 
+    /// Replace the HTTP/1.1 host list and apply it to the running pool.
+    /// A direct config write would leave the pool on the old matcher.
+    pub fn set_http1_hosts(&self, hosts: Vec<String>) -> Result<()> {
+        let mut next = self.config.snapshot().as_ref().clone();
+        next.advanced.http1_hosts = hosts;
+        self.update_config(next)
+    }
+
     /// Wake the background mirror refresh task. Hosts that mutate the config
     /// through [`ConfigManager`] (instead of [`Self::update_config`]) call this
     /// after a source change so the new list is fetched now.
@@ -1164,6 +1172,10 @@ impl HakimiRuntime {
 
     pub fn set_group_enabled(&self, id: &str, enabled: bool) -> Result<AppConfig> {
         self.config.set_group_enabled(id, enabled)
+    }
+
+    pub fn set_group_enabled_visible(&self, id: &str, enabled: bool) -> Result<AppConfig> {
+        self.config.set_group_enabled_visible(id, enabled)
     }
 
     pub fn set_group_hidden(&self, id: &str, hidden: bool) -> Result<AppConfig> {
@@ -1261,6 +1273,60 @@ impl HakimiRuntime {
         let mut status = logging::redact_config_value(self.status_provider.snapshot_json_full());
         status["config"] = logging::redact_config_value(self.config_json());
         logging::export_diagnostics(&self.paths, status)
+    }
+
+    pub fn export_sites(
+        &self,
+        scope: crate::config::transfer::SiteScope<'_>,
+        include_network: bool,
+    ) -> Result<String> {
+        let config = self.config.snapshot();
+        crate::config::transfer::SiteBundle::export(&config, scope, include_network).to_text()
+    }
+
+    pub fn import_sites(&self, text: &str) -> Result<crate::config::transfer::ImportSummary> {
+        let bundle = crate::config::transfer::SiteBundle::parse(text)?;
+        let (next, mut summary) = bundle.apply(&self.config.snapshot())?;
+        let backup = self.backup_before_import();
+        if let Err(error) = self.update_config(next) {
+            if let Some(path) = &backup {
+                if let Err(remove_error) = std::fs::remove_file(path) {
+                    tracing::warn!(
+                        error = %remove_error,
+                        path = %path,
+                        "could not remove the unused backup after a failed import"
+                    );
+                }
+            }
+            return Err(error);
+        }
+        summary.backup = backup;
+        Ok(summary)
+    }
+
+    fn backup_before_import(&self) -> Option<String> {
+        let path = self.paths.config_file();
+        if !path.exists() {
+            return None;
+        }
+        let stamp = now().format("%Y%m%d-%H%M%S%.3f").to_string();
+        let mut target = path.with_file_name(format!("config.before-import-{stamp}.json"));
+        let mut suffix = 1;
+        while target.exists() {
+            target = path.with_file_name(format!("config.before-import-{stamp}-{suffix}.json"));
+            suffix += 1;
+        }
+        match std::fs::copy(&path, &target) {
+            Ok(_) => Some(target.display().to_string()),
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    target = %target.display(),
+                    "could not back up the config before import"
+                );
+                None
+            }
+        }
     }
 
     pub async fn probe_domain(&self, domain: &str) -> DomainDiagnostics {
@@ -2478,5 +2544,19 @@ mod status_snapshot_tests {
             !verify_modes_changed(&base, &reordered),
             "reordering groups does not change any rule's mode"
         );
+    }
+
+    #[test]
+    fn editing_http1_hosts_reaches_the_pool_without_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = HakimiRuntime::new(Some(dir.path().to_path_buf())).unwrap();
+        assert!(runtime.upstream.http1_hosts_match("i.pximg.net"));
+
+        runtime
+            .set_http1_hosts(vec!["only.example".to_string()])
+            .unwrap();
+
+        assert!(runtime.upstream.http1_hosts_match("only.example"));
+        assert!(!runtime.upstream.http1_hosts_match("i.pximg.net"));
     }
 }

@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
 
+use hakimi_core::config::transfer::SiteScope;
 use hakimi_core::config::{AppConfig, GroupConfig, RoutePolicy};
 use hakimi_core::runtime::HakimiRuntime;
 use parking_lot::Mutex;
@@ -229,6 +230,36 @@ impl HakimiHandle {
                 Ok(path) => json!({"ok": true, "result": {"path": path}}).to_string(),
                 Err(error) => self.error_json(format!("{error:#}")),
             },
+            "exportSites" => {
+                let listed = value.get("sites").and_then(Value::as_array);
+                let ids: Vec<String> = listed
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToOwned::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let scope = if listed.is_some() {
+                    SiteScope::Ids(&ids)
+                } else {
+                    SiteScope::All
+                };
+                let network = value.get("network").and_then(Value::as_bool).unwrap_or(false);
+                match self.runtime.export_sites(scope, network) {
+                    Ok(text) => json!({"ok": true, "result": {"text": text}}).to_string(),
+                    Err(error) => self.error_json(format!("{error:#}")),
+                }
+            }
+            "importSites" => {
+                let Some(text) = value.get("text").and_then(Value::as_str) else {
+                    return self.error_json("importSites needs `text`");
+                };
+                match self.runtime.import_sites(text) {
+                    Ok(summary) => json!({"ok": true, "result": summary}).to_string(),
+                    Err(error) => self.error_json(format!("{error:#}")),
+                }
+            }
             other => self.error_json(format!("unknown command `{other}`")),
         }
     }

@@ -41,6 +41,10 @@ object Native {
 
     @JvmStatic external fun removeGroup(id: String): Boolean
 
+    @JvmStatic external fun exportSites(ids: String, network: Boolean): String
+
+    @JvmStatic external fun importSites(raw: String): String
+
     @JvmStatic external fun probeSweep(): Boolean
 
     @JvmStatic external fun refreshCatalogs(force: Boolean): String

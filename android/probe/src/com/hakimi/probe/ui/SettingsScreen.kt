@@ -57,6 +57,8 @@ class SettingsScreen(private val context: Context, private val host: Host) {
     private lateinit var refreshCatalogRow: SettingRow
     private lateinit var diagnoseRow: SettingRow
     private lateinit var logRow: SettingRow
+    private lateinit var exportConfigRow: SettingRow
+    private lateinit var importConfigRow: SettingRow
     private lateinit var exportDiagnosticsRow: SettingRow
 
     private lateinit var updateRow: SettingRow
@@ -265,12 +267,25 @@ class SettingsScreen(private val context: Context, private val host: Host) {
             logRow.setBusy(true)
             host.showLog()
         }
+        exportConfigRow = SettingRow(context, "导出配置", "自定义站点与网络设置，复制为文本")
+        exportConfigRow.clickOnce { host.openExportSites() }
+        importConfigRow = SettingRow(context, "导入配置", "粘贴文本导入站点与设置")
+        importConfigRow.clickOnce { host.openImportSites() }
         exportDiagnosticsRow = SettingRow(context, "导出诊断包", "包含脱敏配置与运行状态")
         exportDiagnosticsRow.clickOnce {
             exportDiagnosticsRow.setBusy(true)
             host.exportDiagnostics()
         }
-        content.addView(rowsCard(refreshCatalogRow, diagnoseRow, logRow, exportDiagnosticsRow))
+        content.addView(
+            rowsCard(
+                refreshCatalogRow,
+                diagnoseRow,
+                logRow,
+                exportConfigRow,
+                importConfigRow,
+                exportDiagnosticsRow
+            )
+        )
         content.addView(space(10f))
 
         content.addView(section("关于"))
@@ -448,6 +463,8 @@ class SettingsScreen(private val context: Context, private val host: Host) {
         refreshCatalogRow.setBusy(host.refreshingCatalogs)
         diagnoseRow.setBusy(host.diagnosing)
         logRow.setBusy(host.loadingLog)
+        exportConfigRow.setBusy(host.exportingSites)
+        importConfigRow.setBusy(host.importingSites)
         exportDiagnosticsRow.setBusy(host.exportingDiagnostics)
         refreshCatalogRow.setValue(if (host.refreshingCatalogs) "刷新中…" else "", Palette.MUTED)
         diagnoseRow.setValue(if (host.diagnosing) "诊断中…" else "", Palette.MUTED)

@@ -44,6 +44,7 @@ import com.hakimi.probe.ui.SiteEditorSheet
 import com.hakimi.probe.ui.SiteInfo
 import com.hakimi.probe.ui.SitesScreen
 import com.hakimi.probe.ui.TopBar
+import com.hakimi.probe.ui.TransferSheets
 import com.hakimi.probe.ui.UpdateSheet
 import com.hakimi.probe.ui.column
 import com.hakimi.probe.ui.clickOnce
@@ -127,6 +128,12 @@ class MainActivity : Activity(), Host {
     override val savingConfig: Boolean
         get() = configSaving
 
+    override val exportingSites: Boolean
+        get() = exportingSitesNow
+
+    override val importingSites: Boolean
+        get() = importingSitesNow
+
     private var appVersionName = "0.0.0"
     private var coreVersionName = ""
 
@@ -164,6 +171,8 @@ class MainActivity : Activity(), Host {
     private var logLoading = false
     private var diagnosticsExporting = false
     private var configSaving = false
+    private var exportingSitesNow = false
+    private var importingSitesNow = false
     private var autoStartPending = false
 
     /** The launch-time resume runs once per Activity, not on every onResume. */
@@ -1417,6 +1426,110 @@ class MainActivity : Activity(), Host {
                     copy(path, "诊断包路径")
                     showSnack("诊断包已导出：$path")
                 }
+            }
+        }
+    }
+
+    // -- site / config transfer ------------------------------------------------
+
+    override fun openExportSites() {
+        if (isFinishing || isDestroyed) return
+        if (configSaving) {
+            showSnack("正在保存设置，请稍候")
+            return
+        }
+        TransferSheets.export(this, this)
+    }
+
+    override fun openImportSites() {
+        if (isFinishing || isDestroyed) return
+        if (configSaving) {
+            showSnack("正在保存设置，请稍候")
+            return
+        }
+        TransferSheets.import(this, this)
+    }
+
+    override fun exportSites(
+        ids: List<String>,
+        includeNetwork: Boolean,
+        done: (Boolean, String?) -> Unit,
+    ) {
+        if (exportingSitesNow) {
+            done(false, "正在导出，请稍候")
+            return
+        }
+        exportingSitesNow = true
+        render()
+        operations.execute {
+            val text = runCatching { Native.exportSites(ids.joinToString(","), includeNetwork) }
+                .getOrDefault("")
+            val error = if (text.isEmpty()) {
+                runCatching { Native.lastError() }.getOrDefault("").ifEmpty { "导出失败" }
+            } else {
+                null
+            }
+            handler.post {
+                exportingSitesNow = false
+                render()
+                if (text.isEmpty()) {
+                    done(false, error)
+                } else {
+                    getSystemService(ClipboardManager::class.java)
+                        ?.setPrimaryClip(ClipData.newPlainText("hakimi-config", text))
+                    showSnack(
+                        if (ids.isEmpty()) {
+                            "已复制网络设置到剪贴板"
+                        } else {
+                            "已复制 ${ids.size} 个站点到剪贴板" +
+                                if (includeNetwork) "（含网络设置）" else ""
+                        }
+                    )
+                    done(true, null)
+                }
+            }
+        }
+    }
+
+    override fun importSites(text: String, done: (Boolean, String?) -> Unit) {
+        if (importingSitesNow) {
+            done(false, "正在导入，请稍候")
+            return
+        }
+        importingSitesNow = true
+        render()
+        operations.execute {
+            val raw = runCatching { Native.importSites(text) }.getOrDefault("")
+            val error = if (raw.isEmpty()) {
+                runCatching { Native.lastError() }.getOrDefault("").ifEmpty { "导入失败" }
+            } else {
+                null
+            }
+            handler.post {
+                importingSitesNow = false
+                if (raw.isEmpty()) {
+                    render()
+                    done(false, error)
+                    return@post
+                }
+                val summary = runCatching { JSONObject(raw) }.getOrNull()
+                val config = runCatching { JSONObject(Native.config()) }.getOrNull()
+                if (config != null) data = data.copy(configJson = config)
+                render()
+                refreshNow()
+                val total = (summary?.optInt("added") ?: 0) + (summary?.optInt("updated") ?: 0)
+                val network = summary?.optBoolean("network") ?: false
+                val message = when {
+                    total == 0 && network -> "已替换网络设置"
+                    network -> "已导入 $total 个站点，已替换网络设置"
+                    else -> "已导入 $total 个站点"
+                }
+                if (network) {
+                    // Apply a new catalog source now instead of at the next launch.
+                    operations.execute { runCatching { Native.refreshCatalogs(false) } }
+                }
+                showSnack(message)
+                done(true, null)
             }
         }
     }

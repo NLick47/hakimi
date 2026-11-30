@@ -42,6 +42,7 @@ data class SiteInfo(
     val summaryColor: Int,
     val state: String,
     val custom: Boolean,
+    val hidden: Boolean = false,
 )
 
 fun isSniSpec(spec: String): Boolean {
@@ -381,6 +382,7 @@ object CoreParser {
                 summaryColor = summaryColor,
                 state = state,
                 custom = id !in BUILTIN_IDS,
+                hidden = group.optBoolean("hidden", false),
             )
         }
 

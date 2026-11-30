@@ -5,6 +5,7 @@ pub mod editor;
 pub mod fix;
 pub mod home;
 pub mod settings;
+pub mod transfer;
 
 use windui::prelude::*;
 
@@ -63,7 +64,8 @@ pub fn view(s: UiSignals, tx: Sender<Action>) -> Element {
     let home_tx = tx.clone();
     let settings_tx = tx.clone();
     let fix_tx = tx.clone();
-    let editor_tx = tx;
+    let editor_tx = tx.clone();
+    let transfer_tx = tx;
 
     let pages = Element::switcher(s.root, move |root| {
         let page = match root {
@@ -85,4 +87,5 @@ pub fn view(s: UiSignals, tx: Sender<Action>) -> Element {
         .bg(crate::theme::WINDOW_BG)
         .child(pages)
         .child(editor::view(s, editor_tx))
+        .child(transfer::view(s, transfer_tx))
 }

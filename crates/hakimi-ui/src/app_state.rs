@@ -185,6 +185,7 @@ pub(crate) struct UiSignals {
     pub sites: Signal<Vec<SiteData>>,
     /// Rendered only in the site management section.
     pub sites_hidden: Signal<Vec<SiteData>>,
+    pub sites_custom: Signal<Vec<SiteData>>,
     pub doh_rows: Signal<Vec<NetEntry>>,
     pub mirror_rows: Signal<Vec<NetEntry>>,
     pub doh_open: Signal<bool>,
@@ -224,6 +225,15 @@ pub(crate) struct UiSignals {
     pub cfg_data_dir: Signal<String>,
     pub cfg_version: Signal<String>,
     pub cfg_core_version: Signal<String>,
+    // -- site / config transfer --
+    // 0 closed, 1 export panel, 2 import panel.
+    pub transfer_mode: Signal<i32>,
+    pub transfer_selected: Signal<Vec<String>>,
+    pub transfer_count: Signal<String>,
+    pub transfer_network: Signal<bool>,
+    pub transfer_input: Signal<String>,
+    pub transfer_error: Signal<String>,
+    pub cfg_transfer: Signal<String>,
     // -- updates --
     pub update_checking: Signal<bool>,
     pub update_available: Signal<bool>,
@@ -294,6 +304,7 @@ impl Default for UiSignals {
             stat_mirror_tone: signal(0),
             sites: signal(Vec::new()),
             sites_hidden: signal(Vec::new()),
+            sites_custom: signal(Vec::new()),
             doh_rows: signal(Vec::new()),
             mirror_rows: signal(Vec::new()),
             doh_open: signal(false),
@@ -329,6 +340,13 @@ impl Default for UiSignals {
             cfg_data_dir: signal(String::new()),
             cfg_version: signal(String::new()),
             cfg_core_version: signal(String::new()),
+            transfer_mode: signal(0),
+            transfer_selected: signal(Vec::new()),
+            transfer_count: signal(String::new()),
+            transfer_network: signal(false),
+            transfer_input: signal(String::new()),
+            transfer_error: signal(String::new()),
+            cfg_transfer: signal(String::new()),
             update_checking: signal(false),
             update_available: signal(false),
             update_status: signal("尚未检查".to_string()),
@@ -406,6 +424,16 @@ pub(crate) enum Action {
     SaveEditor,
     DeleteSite(String),
     ResetCatalogUrls,
+    // config transfer
+    OpenTransferExport,
+    OpenTransferImport,
+    CloseTransfer,
+    ToggleTransferSite(String),
+    TransferSelectAll(bool),
+    ToggleTransferNetwork,
+    // Clipboard lives on EventCtx; the channel callback handles this one.
+    TransferCopy,
+    TransferImport,
     // background results
     ProbeFinished,
     CaOutcome { message: Option<String> },
@@ -424,6 +452,7 @@ pub(crate) enum Action {
 pub(crate) struct UiSnapshot {
     pub sites: Vec<SiteData>,
     pub sites_hidden: Vec<SiteData>,
+    pub sites_custom: Vec<SiteData>,
     pub subtitle: String,
     pub sites_summary: String,
     pub running: bool,

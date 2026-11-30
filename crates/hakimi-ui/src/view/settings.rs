@@ -17,7 +17,7 @@ const SECTION_SUBTITLES: [&str; 4] = [
     "管理站点、证书和启动行为",
     "设置监听端口、加密 DNS、中继与远程目录",
     "GitHub 资产的镜像与并发下载",
-    "打开数据目录与检查更新",
+    "导入导出配置、打开数据目录与检查更新",
 ];
 
 /// One invalid-flag signal per settings key, shared by the section builders.
@@ -880,6 +880,8 @@ fn section_data(s: UiSignals, tx: Sender<Action>) -> Element {
                 64,
             ))
             .child(row_line())
+            .child(transfer_row(s, tx))
+            .child(row_line())
             .child(data_row(
                 "检查更新",
                 Element::col()
@@ -918,6 +920,53 @@ fn section_data(s: UiSignals, tx: Sender<Action>) -> Element {
             )),
     )
     .width_match()
+}
+
+fn transfer_row(s: UiSignals, tx: Sender<Action>) -> Element {
+    let export_tx = tx.clone();
+    let import_tx = tx;
+    let notice = s.cfg_transfer;
+    let notice_present = s.cfg_transfer;
+    Element::row()
+        .width_match()
+        .height(52)
+        .padding_xy(16, 0)
+        .cross(Align::Center)
+        .spacing(12)
+        .child(
+            Element::label("配置导入导出")
+                .width(112)
+                .font_size(13.0)
+                .fg(theme::TEXT),
+        )
+        .child(
+            Element::col()
+                .weight(1.0)
+                .spacing(3)
+                .child(
+                    Element::label("自定义站点与网络设置，复制为文本")
+                        .font_size(12.0)
+                        .fg(theme::TEXT_SOFT)
+                        .truncate(Truncate::End),
+                )
+                .child(
+                    Element::label_signal(notice)
+                        .font_size(10.5)
+                        .fg(theme::OK)
+                        .visible_signal(notice_present.map(|text| !text.is_empty()))
+                        .truncate(Truncate::End),
+                ),
+        )
+        .child(
+            Element::row()
+                .spacing(8)
+                .child(pill_button("导出").on_click(move |_| {
+                    let _ = export_tx.send(Action::OpenTransferExport);
+                }))
+                .child(pill_button("导入").on_click(move |_| {
+                    let _ = import_tx.send(Action::OpenTransferImport);
+                })),
+        )
 }
 
 // -- page ---------------------------------------------------------------------

@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use hakimi_core::config::transfer::{SiteScope, PROBE_GROUP_ID};
 use hakimi_core::config::{
     AppConfig, DomainRule, GroupConfig, ProxyMode, RoutePolicy, VerifyMode,
 };
@@ -65,12 +66,18 @@ fn initialize(data_dir: &str) -> Result<()> {
     }
     config.proxy.bind = IpAddr::V4(Ipv4Addr::LOCALHOST);
     config.proxy.takeover = false;
+    // An enabled hidden site is invalid on Android; make it ordinary.
+    for group in &mut config.groups {
+        if group.hidden && group.enabled {
+            group.hidden = false;
+        }
+    }
     // Probe-only group: Cloudflare publishes ECHConfig for this host, so a
     // successful ECH handshake proves the Android build's ECH path end to end.
     // Idempotent: the group is persisted to config.json after the first start.
-    if !config.groups.iter().any(|group| group.id == "echtest") {
+    if !config.groups.iter().any(|group| group.id == PROBE_GROUP_ID) {
         config.groups.push(GroupConfig {
-            id: "echtest".to_string(),
+            id: PROBE_GROUP_ID.to_string(),
             name: "ECH Test".to_string(),
             domains: vec![DomainRule::new("crypto.cloudflare.com")],
             enabled: true,
@@ -168,15 +175,17 @@ fn apply_config(raw: &str) -> Result<()> {
 }
 
 fn set_group_enabled(id: &str, enabled: bool) -> Result<()> {
-    host()?.runtime.set_group_enabled(id, enabled)?;
+    host()?.runtime.set_group_enabled_visible(id, enabled)?;
     Ok(())
 }
 
 fn upsert_group(raw: &str) -> Result<()> {
     let host = host()?;
     let mut group: GroupConfig = serde_json::from_str(raw).context("parsing group JSON")?;
-    // The editor omits `hidden`; keep the stored value.
-    if let Some(existing) = host.runtime.config().snapshot().group(&group.id) {
+    // The editor omits `hidden`; keep it unless the site is enabled.
+    if group.enabled {
+        group.hidden = false;
+    } else if let Some(existing) = host.runtime.config().snapshot().group(&group.id) {
         group.hidden = existing.hidden;
     }
     host.runtime.upsert_group(group)?;
@@ -186,6 +195,25 @@ fn upsert_group(raw: &str) -> Result<()> {
 fn remove_group(id: &str) -> Result<()> {
     host()?.runtime.remove_group(id)?;
     Ok(())
+}
+
+fn export_sites(ids: &str, include_network: bool) -> Result<String> {
+    let host = host()?;
+    let selected: Vec<String> = ids
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    // Empty ids means no sites; the UI sends every id when it wants them all.
+    host.runtime
+        .export_sites(SiteScope::Ids(&selected), include_network)
+}
+
+fn import_sites(raw: &str) -> Result<String> {
+    let host = host()?;
+    let summary = host.runtime.import_sites(raw)?;
+    serde_json::to_string(&summary).context("serializing the import summary")
 }
 
 fn ca_pem() -> String {
@@ -471,6 +499,55 @@ pub extern "system" fn Java_com_hakimi_probe_Native_removeGroup(
         let id = read_jstring(env, &id)?;
         remove_group(&id)
     })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hakimi_probe_Native_exportSites(
+    mut env: JNIEnv,
+    _class: JClass,
+    ids: JString,
+    network: jboolean,
+) -> jstring {
+    clear_error();
+    let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let ids = match read_jstring(&mut env, &ids) {
+            Ok(ids) => ids,
+            Err(error) => {
+                set_error(format!("{error:#}"));
+                return String::new();
+            }
+        };
+        export_sites(&ids, network != JNI_FALSE).unwrap_or_else(|error| {
+            set_error(format!("{error:#}"));
+            String::new()
+        })
+    }))
+    .unwrap_or_else(|_| {
+        set_error("native panic");
+        String::new()
+    });
+    new_string(&mut env, value)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hakimi_probe_Native_importSites(
+    mut env: JNIEnv,
+    _class: JClass,
+    raw: JString,
+) -> jstring {
+    clear_error();
+    let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let raw = read_jstring(&mut env, &raw).unwrap_or_default();
+        import_sites(&raw).unwrap_or_else(|error| {
+            set_error(format!("{error:#}"));
+            String::new()
+        })
+    }))
+    .unwrap_or_else(|_| {
+        set_error("native panic");
+        String::new()
+    });
+    new_string(&mut env, value)
 }
 
 #[no_mangle]

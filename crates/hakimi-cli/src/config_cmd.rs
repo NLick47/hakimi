@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
+use hakimi_core::config::transfer::SiteScope;
 use hakimi_core::config::AppConfig;
 use hakimi_core::runtime::HakimiRuntime;
 use serde_json::Value;
@@ -41,6 +42,24 @@ pub enum ConfigCommand {
         #[arg(long, value_name = "FILE")]
         file: Option<PathBuf>,
     },
+    /// Print portable site text for another device (all user sites by default).
+    Export {
+        /// Also carry DoH, catalog and tuning settings.
+        #[arg(long)]
+        network: bool,
+        /// Limit the export to these site ids (repeatable).
+        #[arg(long = "site", value_name = "ID")]
+        sites: Vec<String>,
+        /// Write the text to this file instead of stdout.
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
+    /// Merge portable site text from another device (file or stdin).
+    Import {
+        /// Read the text from this file instead of stdin.
+        #[arg(value_name = "FILE")]
+        file: Option<PathBuf>,
+    },
 }
 
 pub async fn run(runtime: &HakimiRuntime, args: ConfigArgs, out: Output) -> Result<()> {
@@ -57,6 +76,58 @@ pub async fn run(runtime: &HakimiRuntime, args: ConfigArgs, out: Output) -> Resu
         }
         ConfigCommand::Update { file } => {
             update(runtime, file.as_deref())?;
+            control::note_live_instance(runtime).await;
+        }
+        ConfigCommand::Export {
+            network,
+            sites,
+            out: out_file,
+        } => {
+            let scope = if sites.is_empty() {
+                SiteScope::All
+            } else {
+                SiteScope::Ids(&sites)
+            };
+            let json = out.is_json();
+            let text = runtime.export_sites(scope, network)?;
+            match out_file {
+                Some(path) => {
+                    std::fs::write(&path, &text)
+                        .with_context(|| format!("writing {}", path.display()))?;
+                    if json {
+                        out.json(&serde_json::json!({ "path": path.display().to_string() }))?;
+                    } else {
+                        println!("{}", path.display());
+                    }
+                }
+                None => println!("{text}"),
+            }
+        }
+        ConfigCommand::Import { file } => {
+            let text = match file {
+                Some(path) => std::fs::read_to_string(&path)
+                    .with_context(|| format!("reading {}", path.display()))?,
+                None => {
+                    let mut text = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut text)
+                        .context("reading the site text from stdin")?;
+                    text
+                }
+            };
+            let summary = runtime.import_sites(&text)?;
+            if out.is_json() {
+                out.json(&summary)?;
+            } else if summary.added + summary.updated == 0 && summary.network {
+                println!("导入完成：已替换网络设置");
+            } else {
+                println!(
+                    "导入完成：新增 {} 个站点，覆盖 {} 个{}",
+                    summary.added,
+                    summary.updated,
+                    if summary.network { "，已替换网络设置" } else { "" }
+                );
+            }
             control::note_live_instance(runtime).await;
         }
     }
