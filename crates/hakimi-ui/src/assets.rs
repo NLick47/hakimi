@@ -26,6 +26,7 @@ const SITE_LOGOS: &[(&str, &[u8])] = &[
         "chrome-web-store",
         include_bytes!("../assets/chrome-web-store.png"),
     ),
+    ("translate", include_bytes!("../assets/translate.png")),
     ("pixiv", include_bytes!("../assets/pixiv.png")),
     ("hitomi", include_bytes!("../assets/hitomi.png")),
     ("poipiku", include_bytes!("../assets/poipiku.png")),

@@ -282,6 +282,7 @@ private val SITE_ICONS = mapOf(
     "google" to R.drawable.site_google,
     "gmail" to R.drawable.site_gmail,
     "chrome-web-store" to R.drawable.site_chrome_web_store,
+    "translate" to R.drawable.site_translate,
 )
 
 fun siteIconRes(id: String): Int {

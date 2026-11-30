@@ -282,6 +282,7 @@ fn icon_keys_match_whole_ids_and_slugs_only() {
     assert_eq!(icon_key_for("google"), "google");
     assert_eq!(icon_key_for("gmail"), "gmail");
     assert_eq!(icon_key_for("chrome-web-store"), "chrome-web-store");
+    assert_eq!(icon_key_for("translate"), "translate");
     assert_eq!(icon_key_for("hanime"), "hanime");
     assert_eq!(icon_key_for("nhentai"), "nhentai");
     // The catalog id and the homepage slug must reach the same logo.

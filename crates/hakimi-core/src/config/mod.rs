@@ -1075,6 +1075,14 @@ pub fn default_groups() -> Vec<GroupConfig> {
             true,
             "https://chromewebstore.google.com/",
         ),
+        group(
+            "translate",
+            "Google Translate",
+            vec![plain("translate.google.com")],
+            RoutePolicy::sni(vec!["translate.google.com.".to_string()]),
+            true,
+            "https://translate.google.com/",
+        ),
     ];
     // Fake SNI, so verification follows the SNI.
     for id in ["gmail", "chrome-web-store"] {
@@ -2078,10 +2086,16 @@ mod tests {
     fn defaults_validate_and_match_document() {
         let config = AppConfig::default();
         config.validate().unwrap();
-        assert_eq!(config.groups.len(), 13);
+        assert_eq!(config.groups.len(), 14);
         let x = config.group("x-com").unwrap();
         assert!(x.enabled);
         assert!(x.domains.iter().any(|rule| rule.pattern == "*.twimg.com"));
+        let translate = config.group("translate").unwrap();
+        assert!(translate.enabled);
+        assert!(translate
+            .domains
+            .iter()
+            .any(|rule| rule.pattern == "translate.google.com"));
         let eh = config.group("eh").unwrap();
         assert!(eh.enabled);
         assert!(config.groups.iter().all(|group| group.enabled));
