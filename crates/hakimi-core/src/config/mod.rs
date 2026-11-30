@@ -1017,7 +1017,7 @@ pub fn default_groups() -> Vec<GroupConfig> {
         ),
         group(
             "gmail",
-            "谷歌邮箱",
+            "Gmail",
             vec![
                 DomainRule::routed(
                     "accounts.google.com",
@@ -1051,7 +1051,7 @@ pub fn default_groups() -> Vec<GroupConfig> {
         ),
         group(
             "chrome-web-store",
-            "谷歌应用商店",
+            "Chrome Web Store",
             vec![
                 DomainRule::routed(
                     "chromewebstore.google.com",
@@ -1078,7 +1078,13 @@ pub fn default_groups() -> Vec<GroupConfig> {
         group(
             "translate",
             "Google Translate",
-            vec![plain("translate.google.com")],
+            vec![
+                plain("translate.google.com"),
+                DomainRule::routed(
+                    "translate.googleapis.com",
+                    RoutePolicy::direct(),
+                ),
+            ],
             RoutePolicy::sni(vec!["translate.google.com.".to_string()]),
             true,
             "https://translate.google.com/",
