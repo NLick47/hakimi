@@ -1080,10 +1080,8 @@ pub fn default_groups() -> Vec<GroupConfig> {
             "Google Translate",
             vec![
                 plain("translate.google.com"),
-                DomainRule::routed(
-                    "translate.googleapis.com",
-                    RoutePolicy::direct(),
-                ),
+                DomainRule::routed("translate.googleapis.com", RoutePolicy::direct()),
+                DomainRule::routed("translate-pa.googleapis.com", RoutePolicy::direct()),
             ],
             RoutePolicy::sni(vec!["translate.google.com.".to_string()]),
             true,
@@ -2102,6 +2100,13 @@ mod tests {
             .domains
             .iter()
             .any(|rule| rule.pattern == "translate.google.com"));
+        for host in ["translate.googleapis.com", "translate-pa.googleapis.com"] {
+            assert_eq!(
+                translate.domain(host).unwrap().route,
+                Some(RoutePolicy::direct()),
+                "Chrome's built-in translation endpoints stay direct"
+            );
+        }
         let eh = config.group("eh").unwrap();
         assert!(eh.enabled);
         assert!(config.groups.iter().all(|group| group.enabled));
