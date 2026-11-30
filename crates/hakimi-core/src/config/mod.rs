@@ -980,8 +980,9 @@ pub fn default_groups() -> Vec<GroupConfig> {
         ),
         group(
             "x-com",
-            "X-beta",
+            "X",
             vec![
+                plain("twitter.com"),
                 plain("x.com"),
                 plain("*.x.com"),
                 plain("t.co"),
