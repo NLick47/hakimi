@@ -505,8 +505,8 @@ class MainActivity : Activity(), Host {
         requestNotificationPermission()
 
         if (Prefs.mode(this) == Prefs.MODE_VPN) {
-            if (Build.VERSION.SDK_INT < 33) {
-                showSnack("VPN 模式需要 Android 13 及以上", error = true)
+            if (Build.VERSION.SDK_INT < 29) {
+                showSnack("VPN 模式需要 Android 10 及以上", error = true)
                 return
             }
             val consent = VpnService.prepare(this)
@@ -645,7 +645,7 @@ class MainActivity : Activity(), Host {
         ))
         sheet.add(modeOption(
             "VPN · 全部应用",
-            "HTTP(S) 走加速 · Android 13+",
+            "HTTP(S) 走加速 · Android 10+",
             current == Prefs.MODE_VPN
         ) {
             sheet.dismiss()
@@ -694,8 +694,8 @@ class MainActivity : Activity(), Host {
             return
         }
         if (mode == Prefs.MODE_VPN) {
-            if (Build.VERSION.SDK_INT < 33) {
-                Sheets.info(this, "VPN 模式", "VPN 模式需要 Android 13 及以上。")
+            if (Build.VERSION.SDK_INT < 29) {
+                Sheets.info(this, "VPN 模式", "VPN 模式需要 Android 10 及以上。")
                 return
             }
             if (!userCaTrusted) {

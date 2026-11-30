@@ -189,7 +189,7 @@ class AppsScopeSheet(
             } else {
                 "只有这些应用走加速"
             }
-            else -> "全部进入 VPN；不读代理的 App 可能断网"
+            else -> "所有 App 可用代理"
         }
         val warn = scope == Prefs.SCOPE_ALL || (scope == Prefs.SCOPE_ONLY && allowed.isEmpty())
         hint.setTextColor(if (warn) Palette.AMBER else Palette.MUTED)

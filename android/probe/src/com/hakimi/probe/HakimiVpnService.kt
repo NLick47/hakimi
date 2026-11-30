@@ -8,7 +8,6 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
-import android.net.IpPrefix
 import android.net.NetworkCapabilities
 import android.net.ProxyInfo
 import android.net.VpnService
@@ -22,23 +21,15 @@ import java.net.Inet6Address
 import java.net.InetAddress
 
 /**
- * Production VPN mode.
+ * Production VPN mode: the VPN network offers captured apps an HTTP proxy on
+ * the local core (hakimi excluded to avoid looping back). Only apps that read
+ * the system proxy use it; the rest fall through and the TUN is never read.
+ * Static rather than PAC because WebView ignores VPN PACs; no fallback, so a
+ * stopped core breaks proxied browsing until the health check restarts it.
  *
- * All applications are pointed at a static HTTP proxy on the core; the hakimi
- * app itself is excluded so its own catalog/DoH traffic cannot loop back into
- * the local proxy. A default `excludeRoute` makes every real destination fall
- * through to the underlying network, and no packet is read from the TUN. The
- * core only intercepts enabled groups; every other host is tunneled straight
- * through.
- *
- * The proxy is static rather than a PAC because WebView-based browsers ignore
- * a PAC delivered through the VPN network, and because every application must
- * be covered without asking the user to pick browsers. With a static proxy the
- * core sees every request and applies the same per-host policy itself.
- *
- * The tradeoff is that a stopped core also stops proxied browsing: a PAC could
- * fall back to DIRECT, while a static proxy has no fallback. The health check
- * restarts the core within seconds.
+ * Apps that read the proxy but verify TLS themselves (user CAs are distrusted
+ * on modern Android, many apps pin certs) reject the core's MITM cert for
+ * group domains and need excluding from the VPN scope.
  */
 class HakimiVpnService : VpnService() {
     companion object {
@@ -235,8 +226,8 @@ class HakimiVpnService : VpnService() {
     }
 
     private fun establishVpn(port: Int) {
-        if (Build.VERSION.SDK_INT < 33) {
-            lastError = "VPN 模式需要 Android 13 及以上"
+        if (Build.VERSION.SDK_INT < 29) {
+            lastError = "VPN 模式需要 Android 10 及以上"
             notice("hakimi VPN", lastError)
             return
         }
@@ -290,7 +281,6 @@ class HakimiVpnService : VpnService() {
             // and must not loop back into its own proxy.
         }
 
-        excludeAllTraffic(builder)
         if (stopping) return
         val next = builder.establish()
         if (next == null) {
@@ -363,24 +353,6 @@ class HakimiVpnService : VpnService() {
             .distinct()
             .filterNot { it.isLinkLocalAddress || it.isLoopbackAddress }
             .sortedBy { it is Inet6Address }
-    }
-
-    private fun excludeAllTraffic(builder: VpnService.Builder) {
-        val v4 = runCatching {
-            builder.excludeRoute(IpPrefix(InetAddress.getByName("0.0.0.0"), 0))
-        }
-        if (v4.isFailure) {
-            builder.excludeRoute(IpPrefix(InetAddress.getByName("0.0.0.0"), 1))
-            builder.excludeRoute(IpPrefix(InetAddress.getByName("128.0.0.0"), 1))
-        }
-        val v6 = runCatching {
-            builder.excludeRoute(IpPrefix(InetAddress.getByName("::"), 0))
-        }
-        if (v6.isFailure) {
-            builder.excludeRoute(IpPrefix(InetAddress.getByName("::"), 1))
-            builder.excludeRoute(IpPrefix(InetAddress.getByName("8000::"), 1))
-        }
-        Log.i(TAG, "exclude all routes v4=${v4.isSuccess} v6=${v6.isSuccess}")
     }
 
     private fun scheduleHealth(delay: Long) {
