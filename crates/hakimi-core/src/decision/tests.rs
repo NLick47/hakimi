@@ -624,7 +624,7 @@ async fn cold_route_prefetch_starts_dns_and_ech_work() {
     let route = RoutePolicy::ech_shared();
     let h = harness(&["example.com"], route.clone());
 
-    h.engine.prefetch_cold_route("example.com", 443, &route);
+    h.engine.prefetch_cold_route("example.com", 443, &route, true);
 
     for _ in 0..50 {
         if h.resolver.doh_calls.load(Ordering::SeqCst) > 0
@@ -656,7 +656,7 @@ async fn cold_route_prefetch_queries_doh_when_catalog_is_full() {
     *h.remote.ips.lock() = Some(dead);
 
     h.engine
-        .prefetch_cold_route("example.com", 443, &RoutePolicy::direct());
+        .prefetch_cold_route("example.com", 443, &RoutePolicy::direct(), true);
     for _ in 0..50 {
         if h.resolver.doh_calls.load(Ordering::SeqCst) > 0 {
             break;

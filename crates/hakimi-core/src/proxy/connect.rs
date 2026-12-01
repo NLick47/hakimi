@@ -246,15 +246,19 @@ pub(super) async fn handle_connect(
     } else {
         None
     };
-    if direct_only || !ctx.ca.installed_async().await {
+    // Prefetch before the raw-tunnel early return: a dead catalog has no
+    // idle window of its own. The raw path can only use direct plans, so skip ECH.
+    let raw_tunnel = direct_only || !ctx.ca.installed_async().await;
+    ctx.engine
+        .prefetch_cold_route(&host, port, route, !raw_tunnel);
+
+    if raw_tunnel {
         return tunnel_direct_group(req, &ctx, host, port, cached_plan).await;
     }
 
     // The browser is about to perform its local TLS handshake. Use that time
     // to resolve the cold DoH/ECH route instead of waiting for the first HTTP
     // request to trigger it.
-    ctx.engine.prefetch_cold_route(&host, port, route);
-
     // ECH / fake SNI / Auto without a direct route: terminate browser TLS locally and let
     // the pooled upstream client pick direct/ECH/SNI on the real request. The real
     // handshake is the probe; there is no separate decision connection.
@@ -1042,5 +1046,158 @@ mod tests {
                 address.is_ipv4()
             }));
         });
+    }
+
+    /// A raw-tunnel CONNECT with a dead full catalog must prefetch DoH before
+    /// the candidates exhaust (and skip the unused ECH lookup).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_tunnel_prefetches_doh_before_candidates_exhaust() {
+        use crate::catalog::RemoteIpProvider;
+        use crate::config::{DomainRule, GroupConfig, VerifyMode};
+        use crate::decision::DecisionEngine;
+        use crate::ip_tester::TlsContext;
+        use crate::paths::Paths;
+        use crate::resolver::{DohResolution, EchOutcome, IpResolver};
+        use crate::status::StatusStore;
+        use async_trait::async_trait;
+        use std::net::IpAddr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingResolver {
+            doh_calls: AtomicUsize,
+            ech_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl IpResolver for CountingResolver {
+            async fn doh_ips(&self, _domain: &str) -> anyhow::Result<DohResolution> {
+                self.doh_calls.fetch_add(1, Ordering::SeqCst);
+                // Never answer; only the START matters.
+                std::future::pending().await
+            }
+            async fn doh_ech_config(
+                &self,
+                _domain: &str,
+                _allow_shared: bool,
+            ) -> anyhow::Result<EchOutcome> {
+                self.ech_calls.fetch_add(1, Ordering::SeqCst);
+                Err(anyhow::anyhow!("no ECH"))
+            }
+        }
+
+        struct DeadCatalog {
+            ips: Vec<IpAddr>,
+        }
+        impl RemoteIpProvider for DeadCatalog {
+            fn remote_ips(&self, _domain: &str) -> Option<Arc<[IpAddr]>> {
+                Some(Arc::from(self.ips.clone()))
+            }
+            fn has_ip_catalog(&self) -> bool {
+                true
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        paths.ensure().unwrap();
+        let config = Arc::new(crate::config::ConfigManager::load_or_create(&paths).unwrap());
+        config
+            .mutate(|config| {
+                config.groups.clear();
+                config.proxy.takeover = false;
+                // Outlast the 500 ms observation window.
+                config.advanced.ip_timeout_ms = 10_000;
+                Ok(())
+            })
+            .unwrap();
+        config
+            .upsert_group(GroupConfig {
+                id: "dead".into(),
+                name: "Dead".into(),
+                domains: vec![DomainRule::new("blackhole.test")],
+                enabled: true,
+                homepage: None,
+                default_route: crate::config::RoutePolicy::auto(),
+                verify: VerifyMode::Real,
+                hidden: false,
+            })
+            .unwrap();
+
+        let cache = Arc::new(crate::cache::CacheManager::load(paths.state_file()).unwrap());
+        let dead: Vec<IpAddr> = (1..=8)
+            .map(|last| format!("203.0.113.{last}").parse().unwrap())
+            .collect();
+        let remote = Arc::new(DeadCatalog { ips: dead });
+        let resolver = Arc::new(CountingResolver {
+            doh_calls: AtomicUsize::new(0),
+            ech_calls: AtomicUsize::new(0),
+        });
+        let tls = TlsContext::new().unwrap();
+        let status = Arc::new(StatusStore::new());
+        let engine = DecisionEngine::new(
+            config.clone(),
+            cache.clone(),
+            remote.clone(),
+            resolver.clone(),
+            tls.clone(), // TlsContext implements Prober
+            status.clone(),
+        );
+        let ca = crate::ca::CertificateAuthority::load_or_create(&paths).unwrap();
+        let catalogs =
+            crate::catalog::CatalogManager::load(&paths, config.clone(), cache.clone()).unwrap();
+        let real_resolver =
+            crate::resolver::Resolver::new(cache.clone(), config.clone(), catalogs.clone());
+        let upstream = crate::proxy::UpstreamPool::new(engine.clone(), tls.clone(), &config.snapshot());
+        let ctx = super::ProxyContext::new(
+            engine,
+            ca,
+            config.clone(),
+            cache,
+            catalogs,
+            status,
+            real_resolver,
+            tls,
+            upstream,
+            Arc::new(crate::mirror::MirrorList::load(None)),
+            Arc::new(|_| serde_json::json!({})),
+            Arc::new(|| {}),
+            Arc::new(|| {}),
+            Arc::new(|| {}),
+        );
+
+        let handle = super::super::start(ctx, "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        // Raw CONNECT; the black-holed target keeps the request pending.
+        let connect = async {
+            if let Ok(mut stream) = tokio::net::TcpStream::connect(handle.local_addr).await {
+                use tokio::io::AsyncWriteExt;
+                let _ = stream
+                    .write_all(
+                        b"CONNECT blackhole.test:443 HTTP/1.1\r\nHost: blackhole.test:443\r\n\r\n",
+                    )
+                    .await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        };
+        let observe = async {
+            for _ in 0..50 {
+                if resolver.doh_calls.load(Ordering::SeqCst) > 0 {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            false
+        };
+        let (started, _) = tokio::join!(observe, connect);
+        assert!(
+            started,
+            "a direct-only CONNECT with a full dead catalog must start DoH prefetch before candidates exhaust"
+        );
+        assert_eq!(
+            resolver.ech_calls.load(Ordering::SeqCst),
+            0,
+            "the raw tunnel can only use a direct plan; an ECH prefetch is wasted work"
+        );
     }
 }

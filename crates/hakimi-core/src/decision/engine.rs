@@ -609,7 +609,15 @@ impl DecisionEngine {
     ///
     /// Only cold routes are touched: a valid plan cache entry or a cached
     /// catalog/last-good address means the route already has an IP to race.
-    pub(crate) fn prefetch_cold_route(&self, domain: &str, port: u16, route: &RoutePolicy) {
+    ///
+    /// `prefetch_ech` is false on the raw path, where only direct plans are usable.
+    pub(crate) fn prefetch_cold_route(
+        &self,
+        domain: &str,
+        port: u16,
+        route: &RoutePolicy,
+        prefetch_ech: bool,
+    ) {
         if self.cached_plan(domain, port, true).is_some() {
             return;
         }
@@ -638,20 +646,21 @@ impl DecisionEngine {
             });
         }
 
-        // ECH is a second independent DoH lookup. Kick it off too so a route
-        // that needs ECH does not pay for it after the browser request lands.
+        // ECH is a separate DoH lookup, skipped on the raw path.
         let mut prefetch_own = false;
         let mut prefetch_shared = false;
-        for attempt in &route.attempts {
-            let Some(source) = attempt.ech_source() else {
-                continue;
-            };
-            if self.cache.ech(domain, true).is_some() {
-                continue;
-            }
-            match source {
-                EchSource::Own => prefetch_own = true,
-                EchSource::Shared => prefetch_shared = true,
+        if prefetch_ech {
+            for attempt in &route.attempts {
+                let Some(source) = attempt.ech_source() else {
+                    continue;
+                };
+                if self.cache.ech(domain, true).is_some() {
+                    continue;
+                }
+                match source {
+                    EchSource::Own => prefetch_own = true,
+                    EchSource::Shared => prefetch_shared = true,
+                }
             }
         }
         for allow_shared in [false, true] {
