@@ -9,23 +9,51 @@
 /// cached route kept its first-place slot.
 pub(super) const UNSEEN_RANK: f64 = 50_000.0;
 
+/// What one observation proved about an address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum IpOutcome {
+    /// A real connection through the domain completed: the address answers and
+    /// the name was accepted.
+    Connected,
+    /// A bare TCP probe answered: the address is reachable, the name is not
+    /// proven either way.
+    Reachable,
+    /// The address itself did not answer.
+    AddressFailed,
+    /// The address answered but rejected the name (a block page, a failed
+    /// handshake variant).
+    NameFailed,
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct IpScore {
     pub(super) ewma_ms: f64,
     pub(super) successes: u32,
-    pub(super) failures: u32,
+    /// Failures that prove the address itself did not answer. A TCP probe can
+    /// pay these down.
+    pub(super) address_failures: u32,
+    /// Failures where the address answered but the name was rejected (a block
+    /// page, a failed handshake variant). Only a real connection through the
+    /// domain can pay these down.
+    pub(super) name_failures: u32,
 }
 
 impl IpScore {
+    /// Total recorded failures, both kinds.
+    pub(super) fn failures(&self) -> u32 {
+        self.address_failures.saturating_add(self.name_failures)
+    }
+
     /// Lower is better. Latency dominates; failures are penalised hard.
     pub(super) fn rank(&self) -> f64 {
-        if self.successes == 0 && self.failures == 0 {
+        let failures = self.failures();
+        if self.successes == 0 && failures == 0 {
             return UNSEEN_RANK;
         }
         // Widen before adding: both counters are u32 and `successes` grows
         // monotonically, so their sum can exceed u32::MAX in a long session.
-        let total = self.successes as f64 + self.failures as f64;
-        let fail_rate = self.failures as f64 / total;
+        let total = self.successes as f64 + failures as f64;
+        let fail_rate = failures as f64 / total;
         let base = if self.successes == 0 {
             10_000.0
         } else {
@@ -47,7 +75,8 @@ mod tests {
         let score = IpScore {
             ewma_ms: 100.0,
             successes: u32::MAX,
-            failures: 1,
+            address_failures: 1,
+            name_failures: u32::MAX,
         };
         let rank = score.rank();
         assert!(
@@ -61,13 +90,15 @@ mod tests {
         let healthy = IpScore {
             ewma_ms: 100.0,
             successes: 1,
-            failures: 0,
+            address_failures: 0,
+            name_failures: 0,
         }
         .rank();
         let failed = IpScore {
             ewma_ms: 10_000.0,
             successes: 0,
-            failures: 1,
+            address_failures: 0,
+            name_failures: 1,
         }
         .rank();
 

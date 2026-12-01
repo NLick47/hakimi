@@ -275,6 +275,62 @@ async fn cancelled_discovery_does_not_poison_the_domain() {
     );
 }
 
+/// A cold page load opens one upstream connection per concurrent request:
+/// the single-flight shares the plan, not the socket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_cold_requests_open_one_connection_each() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let counter = accepts.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buffer = [0_u8; 4096];
+                let _ = socket.read(&mut buffer).await;
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, config) = engine_for(dir.path());
+    let tls = TlsContext::new().unwrap();
+    let pool = Arc::new(UpstreamPool::new(engine, tls, &config.snapshot()));
+    let uri = format!("http://upstream.test:{port}/");
+
+    let mut tasks = Vec::new();
+    for _ in 0..4 {
+        let pool = pool.clone();
+        let uri = uri.clone();
+        tasks.push(tokio::spawn(async move {
+            let request = Request::builder()
+                .method(Method::GET)
+                .uri(&uri)
+                .body(Either::Right(Full::new(Bytes::new())))
+                .unwrap();
+            pool.send(request, false)
+                .await
+                .map(|response| response.status())
+        }));
+    }
+    for task in tasks {
+        assert_eq!(task.await.unwrap().unwrap(), http::StatusCode::OK);
+    }
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        4,
+        "each concurrent cold request opened its own upstream connection"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_real_block_page_drops_the_route_without_an_ip_penalty() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

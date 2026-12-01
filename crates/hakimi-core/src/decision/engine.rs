@@ -18,7 +18,7 @@ use crate::util::now;
 
 use super::cursor::{Route, RouteCursor};
 use super::plan::{ConnectPlan, DecisionOutcome, Prober};
-use super::score::{IpScore, IP_SCORE_CAP, IP_SCORE_PRUNE_TO, UNSEEN_RANK};
+use super::score::{IpOutcome, IpScore, IP_SCORE_CAP, IP_SCORE_PRUNE_TO, UNSEEN_RANK};
 use super::types::{Candidate, DohExpansion, EARLY_DOH_AFTER};
 
 pub struct DecisionEngine {
@@ -84,8 +84,9 @@ pub struct DecisionEngine {
     warming: AtomicBool,
     /// Exponential backoff for re-probing addresses that keep failing. A
     /// permanently walled address otherwise tops the failure ranking and is
-    /// re-probed every minute forever.
-    pub(super) probe_backoff: parking_lot::Mutex<HashMap<(String, IpAddr), (u32, Instant)>>,
+    /// re-probed every minute forever. Keyed by address only: the probe is a
+    /// TCP dial, and many catalog domains share the same address.
+    pub(super) probe_backoff: parking_lot::Mutex<HashMap<IpAddr, (u32, Instant)>>,
 }
 
 pub(super) const PLAN_CACHE_MAX: usize = 2048;
@@ -861,7 +862,7 @@ impl DecisionEngine {
         if !penalize_ip {
             return true;
         }
-        self.record_ip(&plan.domain, plan.ip, None, true);
+        self.record_ip(&plan.domain, plan.ip, None, IpOutcome::NameFailed);
         let mut rejected = self.ip_rejections.write();
         if rejected.len() > 1024 {
             let now = Instant::now();
@@ -980,13 +981,12 @@ impl DecisionEngine {
     }
 
     /// Whether a failed address is due for another re-probe attempt.
-    pub(super) fn probe_backoff_ready(&self, domain: &str, ip: IpAddr) -> bool {
+    pub(super) fn probe_backoff_ready(&self, ip: IpAddr) -> bool {
         let map = self.probe_backoff.lock();
-        map.get(&(domain.to_string(), ip))
-            .is_none_or(|(_, next)| *next <= Instant::now())
+        map.get(&ip).is_none_or(|(_, next)| *next <= Instant::now())
     }
 
-    fn note_probe_failure(&self, domain: &str, ip: IpAddr) {
+    fn note_probe_failure(&self, ip: IpAddr) {
         let mut map = self.probe_backoff.lock();
         // Bounded like every other observation table. Expired entries are
         // already "ready", so dropping them changes nothing observable.
@@ -997,15 +997,12 @@ impl DecisionEngine {
                 map.clear();
             }
         }
-        let consecutive = map
-            .get(&(domain.to_string(), ip))
-            .map_or(0, |(n, _)| *n)
-            .saturating_add(1);
+        let consecutive = map.get(&ip).map_or(0, |(n, _)| *n).saturating_add(1);
         let delay_secs = 60u64
             .saturating_mul(1u64 << consecutive.saturating_sub(1).min(5))
             .min(PROBE_BACKOFF_MAX.as_secs());
         map.insert(
-            (domain.to_string(), ip),
+            ip,
             (
                 consecutive,
                 Instant::now() + Duration::from_secs(delay_secs),
@@ -1013,8 +1010,8 @@ impl DecisionEngine {
         );
     }
 
-    fn note_probe_success(&self, domain: &str, ip: IpAddr) {
-        self.probe_backoff.lock().remove(&(domain.to_string(), ip));
+    fn note_probe_success(&self, ip: IpAddr) {
+        self.probe_backoff.lock().remove(&ip);
     }
 
     /// Configuration edits can change the route a rejection belonged to.
@@ -1114,7 +1111,7 @@ impl DecisionEngine {
         domain: &str,
         ip: IpAddr,
         latency_ms: Option<u64>,
-        failed: bool,
+        outcome: IpOutcome,
     ) -> bool {
         let mut scores = self.ip_scores.write();
         let (is_new, degraded) = {
@@ -1127,33 +1124,45 @@ impl DecisionEngine {
             let is_new = !by_ip.contains_key(&ip);
             let entry = by_ip.entry(ip).or_default();
             let degraded;
-            if failed {
-                entry.failures = entry.failures.saturating_add(1);
-                entry.ewma_ms = if entry.ewma_ms == 0.0 {
-                    10_000.0
-                } else {
-                    entry.ewma_ms * 0.7 + 10_000.0 * 0.3
-                };
-                degraded = false;
-            } else {
-                entry.successes = entry.successes.saturating_add(1);
-                // Pay down the failure history with each real success. Without
-                // this an IP that ever failed stays in `reprobe_failed_ips`
-                // forever, so the same addresses get re-probed every minute for
-                // the whole session even after they recovered.
-                entry.failures = entry.failures.saturating_sub(1);
-                let sample = latency_ms.unwrap_or(500) as f64;
-                // A sample far worse than the established average means the proven route
-                // degraded (network flap, congestion). Signal the caller to re-race.
-                degraded = entry.successes > 2
-                    && sample > 800.0
-                    && entry.ewma_ms > 0.0
-                    && sample > entry.ewma_ms * 2.5;
-                entry.ewma_ms = if entry.successes == 1 {
-                    sample
-                } else {
-                    entry.ewma_ms * 0.7 + sample * 0.3
-                };
+            match outcome {
+                IpOutcome::AddressFailed | IpOutcome::NameFailed => {
+                    if outcome == IpOutcome::AddressFailed {
+                        entry.address_failures = entry.address_failures.saturating_add(1);
+                    } else {
+                        entry.name_failures = entry.name_failures.saturating_add(1);
+                    }
+                    entry.ewma_ms = if entry.ewma_ms == 0.0 {
+                        10_000.0
+                    } else {
+                        entry.ewma_ms * 0.7 + 10_000.0 * 0.3
+                    };
+                    degraded = false;
+                }
+                IpOutcome::Connected | IpOutcome::Reachable => {
+                    entry.successes = entry.successes.saturating_add(1);
+                    // Pay down the failure history with each success. Without
+                    // this an IP that ever failed stays in `reprobe_failed_ips`
+                    // forever, so the same addresses get re-probed every minute
+                    // for the whole session even after they recovered. A bare
+                    // TCP probe only proves the address; the name-level
+                    // verdicts need a real connection through the domain.
+                    entry.address_failures = entry.address_failures.saturating_sub(1);
+                    if outcome == IpOutcome::Connected {
+                        entry.name_failures = entry.name_failures.saturating_sub(1);
+                    }
+                    let sample = latency_ms.unwrap_or(500) as f64;
+                    // A sample far worse than the established average means the proven route
+                    // degraded (network flap, congestion). Signal the caller to re-race.
+                    degraded = entry.successes > 2
+                        && sample > 800.0
+                        && entry.ewma_ms > 0.0
+                        && sample > entry.ewma_ms * 2.5;
+                    entry.ewma_ms = if entry.successes == 1 {
+                        sample
+                    } else {
+                        entry.ewma_ms * 0.7 + sample * 0.3
+                    };
+                }
             }
             (is_new, degraded)
         };
@@ -1417,8 +1426,13 @@ impl DecisionEngine {
             // A broken challenger must sink in the ranking. Without this it
             // keeps the best rank, is picked again on every check, and hides
             // the healthy candidates behind it.
-            if challenger.is_err() {
-                self.record_ip(&domain, rival, None, true);
+            if let Err(error) = &challenger {
+                let outcome = if error.reason().is_ip_level() {
+                    IpOutcome::AddressFailed
+                } else {
+                    IpOutcome::NameFailed
+                };
+                self.record_ip(&domain, rival, None, outcome);
             }
             let faster = match (&current, &challenger) {
                 (Ok(current), Ok(challenger)) => {
@@ -1554,7 +1568,7 @@ impl DecisionEngine {
             .read()
             .get(domain)
             .and_then(|by_ip| by_ip.get(&ip))
-            .map(|score| score.failures)
+            .map(|score| score.failures())
             .unwrap_or(0)
     }
 
@@ -1618,13 +1632,14 @@ impl DecisionEngine {
 
     /// TCP-probe IPs that accumulated failures and forgive the ones that answer
     /// again. A temporary block (GFW reset, network flap) should not bury a
-    /// working address under its failure score forever.
+    /// working address under its failure score forever. One dial serves every
+    /// domain that failed on the address; `limit` counts addresses, and the
+    /// return value counts the domain scores forgiven.
     pub async fn reprobe_failed_ips(self: &Arc<Self>, limit: usize) -> usize {
         // Snapshot the failing scores under the read lock and apply the
         // backoff filter after releasing it: `probe_backoff_ready` takes
-        // another lock and allocates a key per entry, while the request path
-        // writes scores under this same lock — a once-per-minute sweep must
-        // not stall it for the whole scan.
+        // another lock, while the request path writes scores under this same
+        // lock — a once-per-minute sweep must not stall it for the whole scan.
         let mut list: Vec<(String, IpAddr, u32)> = {
             let scores = self.ip_scores.read();
             scores
@@ -1632,24 +1647,40 @@ impl DecisionEngine {
                 .flat_map(|(domain, by_ip)| {
                     by_ip
                         .iter()
-                        .filter(|(_, score)| score.failures > 0)
-                        .map(|(ip, score)| (domain.clone(), *ip, score.failures))
+                        .filter(|(_, score)| score.address_failures > 0)
+                        .map(|(ip, score)| (domain.clone(), *ip, score.address_failures))
                 })
                 .collect()
         };
-        list.retain(|(domain, ip, _)| self.probe_backoff_ready(domain, *ip));
-        list.sort_by(|a, b| b.2.cmp(&a.2));
-        list.truncate(limit);
-        let candidates: Vec<(String, IpAddr)> = list
+        list.retain(|(_, ip, _)| self.probe_backoff_ready(*ip));
+        // A TCP dial says nothing about the name, so one address is one probe
+        // no matter how many catalog domains point at it. Keep the domains to
+        // fan the verdict back to their own scores.
+        let mut by_ip: HashMap<IpAddr, (u32, Vec<String>)> = HashMap::new();
+        for (domain, ip, failures) in list {
+            match by_ip.entry(ip) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    let (worst, domains) = entry.get_mut();
+                    *worst = (*worst).max(failures);
+                    domains.push(domain);
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert((failures, vec![domain]));
+                }
+            }
+        }
+        let mut candidates: Vec<(IpAddr, u32, Vec<String>)> = by_ip
             .into_iter()
-            .map(|(domain, ip, _)| (domain, ip))
+            .map(|(ip, (worst, domains))| (ip, worst, domains))
             .collect();
+        candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        candidates.truncate(limit);
         if candidates.is_empty() {
             return 0;
         }
 
         let mut set = tokio::task::JoinSet::new();
-        for (domain, ip) in candidates {
+        for (ip, _, domains) in candidates {
             let engine = self.clone();
             set.spawn(async move {
                 match engine
@@ -1660,22 +1691,22 @@ impl DecisionEngine {
                     Ok(latency) => {
                         // A successful probe is a real sample: the success count
                         // rises, so the fail rate — and the rank — recover.
-                        engine.record_ip(&domain, ip, Some(latency), false);
-                        engine.note_probe_success(&domain, ip);
-                        true
+                        for domain in &domains {
+                            engine.record_ip(domain, ip, Some(latency), IpOutcome::Reachable);
+                        }
+                        engine.note_probe_success(ip);
+                        domains.len()
                     }
                     Err(_) => {
-                        engine.note_probe_failure(&domain, ip);
-                        false
+                        engine.note_probe_failure(ip);
+                        0
                     }
                 }
             });
         }
         let mut restored = 0;
         while let Some(joined) = set.join_next().await {
-            if matches!(joined, Ok(true)) {
-                restored += 1;
-            }
+            restored += joined.unwrap_or(0);
         }
         if restored > 0 {
             // A periodic health event, not a problem. It repeats every minute
@@ -1763,7 +1794,7 @@ impl DecisionEngine {
             attempts: Vec::new(),
             suggestions: Vec::new(),
         });
-        let degraded = self.record_ip(&plan.domain, plan.ip, Some(latency_ms), false);
+        let degraded = self.record_ip(&plan.domain, plan.ip, Some(latency_ms), IpOutcome::Connected);
         self.cache.put_last_good(LastGoodEntry {
             domain: plan.domain.clone(),
             ip: plan.ip,

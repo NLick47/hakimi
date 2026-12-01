@@ -10,6 +10,7 @@ use crate::util::{network_id_arc, now};
 
 use super::engine::DecisionEngine;
 use super::plan::{ConnectPlan, DecisionOutcome};
+use super::score::IpOutcome;
 use super::types::{Candidate, DohExpansion};
 
 /// How many fake-SNI names one discovery may dial per address.
@@ -740,7 +741,8 @@ impl RouteCursor {
             latency_ms: None,
         });
         if reason.is_ip_level() {
-            self.engine.record_ip(&plan.domain, plan.ip, None, true);
+            self.engine
+                .record_ip(&plan.domain, plan.ip, None, IpOutcome::AddressFailed);
         }
         // A certificate that cannot cover the domain is a verdict about the
         // name, not the address: drop it for this domain so the next cold
