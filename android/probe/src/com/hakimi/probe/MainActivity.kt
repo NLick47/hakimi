@@ -514,7 +514,7 @@ class MainActivity : Activity(), Host {
         requestNotificationPermission()
 
         if (Prefs.mode(this) == Prefs.MODE_VPN) {
-            if (Build.VERSION.SDK_INT < 29) {
+            if (!Prefs.vpnSupported()) {
                 showSnack("VPN 模式需要 Android 10 及以上", error = true)
                 return
             }
@@ -703,7 +703,7 @@ class MainActivity : Activity(), Host {
             return
         }
         if (mode == Prefs.MODE_VPN) {
-            if (Build.VERSION.SDK_INT < 29) {
+            if (!Prefs.vpnSupported()) {
                 Sheets.info(this, "VPN 模式", "VPN 模式需要 Android 10 及以上。")
                 return
             }

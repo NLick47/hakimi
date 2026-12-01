@@ -11,6 +11,8 @@ object Prefs {
     const val MODE_PROXY = "proxy"
     const val MODE_VPN = "vpn"
 
+    const val VPN_MIN_SDK = Build.VERSION_CODES.Q
+
     const val SCOPE_ALL = "all"
     const val SCOPE_EXCLUDE = "exclude"
     const val SCOPE_ONLY = "only"
@@ -37,10 +39,11 @@ object Prefs {
         get(context).edit().putBoolean(DESIRED, desired).commit()
     }
 
-    /** VPN capture needs API 33, so older devices start on the local proxy. */
+    fun vpnSupported(): Boolean = Build.VERSION.SDK_INT >= VPN_MIN_SDK
+
     fun mode(context: Context): String {
         val saved = get(context).getString(MODE, null)
-            ?: return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ?: return if (vpnSupported()) {
                 MODE_VPN
             } else {
                 MODE_PROXY

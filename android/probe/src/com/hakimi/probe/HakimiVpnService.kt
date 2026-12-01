@@ -226,7 +226,7 @@ class HakimiVpnService : VpnService() {
     }
 
     private fun establishVpn(port: Int) {
-        if (Build.VERSION.SDK_INT < 29) {
+        if (!Prefs.vpnSupported()) {
             lastError = "VPN 模式需要 Android 10 及以上"
             notice("hakimi VPN", lastError)
             return
