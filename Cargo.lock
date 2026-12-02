@@ -3800,7 +3800,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "windui"
 version = "0.34.0"
-source = "git+https://github.com/NLick47/wind-ui-rust.git?branch=main#d476ac248f36aa425875766ccf45fb3f367c4f52"
+source = "git+https://github.com/NLick47/wind-ui-rust.git?branch=main#f0534c1dbb1295ce8d8f004d429bd40f15729ad9"
 dependencies = [
  "ab_glyph_rasterizer",
  "bytemuck",
