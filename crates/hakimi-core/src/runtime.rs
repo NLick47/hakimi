@@ -312,11 +312,7 @@ impl HakimiRuntime {
         // A host that installs its own subscriber (the CLI, to add stderr
         // output) keeps it; the runtime only fills the default.
         if !logging::initialized() {
-            logging::init(
-                &paths,
-                &config.snapshot().log.level,
-                config.snapshot().log.format,
-            )?;
+            logging::init(&paths, &config.snapshot().log.level)?;
         }
         let cache = Arc::new(CacheManager::load(paths.state_file())?);
         let catalogs = CatalogManager::load(&paths, config.clone(), cache.clone())?;
@@ -658,7 +654,6 @@ impl HakimiRuntime {
             data_dir = %self.paths.root().display(),
             network_id = %self.status_provider.current_network.read(),
             catalog_version = self.config.snapshot().catalog_version,
-            log_format = ?self.config.snapshot().log.format,
             "hakimi runtime started"
         );
         Ok(())

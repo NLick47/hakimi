@@ -72,7 +72,6 @@ tracing = "0.1"
 # EnvFilter/ANSI are desktop-only conveniences; Android adds neither.
 tracing-subscriber = { version = "0.3", default-features = false, features = [
     "fmt",
-    "json",
     "std",
 ] }
 url = "2.5"

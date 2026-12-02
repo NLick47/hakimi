@@ -10,7 +10,6 @@ use anyhow::{Context, Result};
 use serde_json::json;
 use tracing_subscriber::fmt::MakeWriter;
 
-use crate::config::LogFormat;
 use crate::paths::Paths;
 use crate::util::{atomic_write_json, now, redact_ip, redact_url};
 
@@ -51,17 +50,12 @@ pub struct LoggingOptions {
 
 /// Initialize local-only logging. Logs never leave the machine; catalog/DoH URLs are redacted
 /// before they are written by callers.
-pub fn init(paths: &Paths, level: &str, format: LogFormat) -> Result<()> {
-    init_with(paths, level, format, LoggingOptions::default())
+pub fn init(paths: &Paths, level: &str) -> Result<()> {
+    init_with(paths, level, LoggingOptions::default())
 }
 
 /// [`init`] with an explicit sink policy.
-pub fn init_with(
-    paths: &Paths,
-    level: &str,
-    format: LogFormat,
-    options: LoggingOptions,
-) -> Result<()> {
+pub fn init_with(paths: &Paths, level: &str, options: LoggingOptions) -> Result<()> {
     paths.ensure()?;
     if initialized() {
         // A host that owns its own logging (the CLI) installs the subscriber
@@ -81,9 +75,9 @@ pub fn init_with(
         Ok(sink) => {
             let writer = NonBlockingMakeWriter::new(sink);
             let _ = if options.stderr {
-                install(TeeMakeWriter { file: writer }, level, format, options)
+                install(TeeMakeWriter { file: writer }, level, options)
             } else {
-                install(writer, level, format, options)
+                install(writer, level, options)
             };
         }
         Err(error) => {
@@ -94,9 +88,9 @@ pub fn init_with(
             );
             let writer = std::sync::Mutex::new(open_log_file(&log_path));
             let _ = if options.stderr {
-                install(TeeMakeWriter { file: writer }, level, format, options)
+                install(TeeMakeWriter { file: writer }, level, options)
             } else {
-                install(writer, level, format, options)
+                install(writer, level, options)
             };
         }
     }
@@ -119,7 +113,7 @@ fn open_log_file(path: &Path) -> File {
 }
 
 #[cfg(any(target_os = "android", not(feature = "env-filter")))]
-fn install<W>(writer: W, level: &str, format: LogFormat, _options: LoggingOptions) -> bool
+fn install<W>(writer: W, level: &str, _options: LoggingOptions) -> bool
 where
     W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
 {
@@ -127,28 +121,12 @@ where
         .trim()
         .parse()
         .unwrap_or(tracing::level_filters::LevelFilter::INFO);
-    let installed = match format {
-        LogFormat::Text => {
-            let subscriber = tracing_subscriber::fmt()
-                .with_max_level(filter)
-                .with_writer(writer)
-                .with_ansi(false)
-                .with_target(true);
-            subscriber.try_init().is_ok()
-        }
-        LogFormat::Json => {
-            let subscriber = tracing_subscriber::fmt()
-                .with_max_level(filter)
-                .with_writer(writer)
-                .with_ansi(false)
-                .with_target(true)
-                .json()
-                .flatten_event(true)
-                .with_current_span(false)
-                .with_span_list(false);
-            subscriber.try_init().is_ok()
-        }
-    };
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(filter)
+        .with_writer(writer)
+        .with_ansi(false)
+        .with_target(true);
+    let installed = subscriber.try_init().is_ok();
     if installed {
         INITIALIZED.store(true, Ordering::Relaxed);
     }
@@ -156,7 +134,7 @@ where
 }
 
 #[cfg(all(not(target_os = "android"), feature = "env-filter"))]
-fn install<W>(writer: W, level: &str, format: LogFormat, options: LoggingOptions) -> bool
+fn install<W>(writer: W, level: &str, options: LoggingOptions) -> bool
 where
     W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
 {
@@ -166,30 +144,12 @@ where
         tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(level.to_ascii_lowercase()))
     };
-    let installed = match format {
-        LogFormat::Text => {
-            let subscriber = tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .with_writer(writer)
-                .with_ansi(false)
-                .with_target(true);
-            subscriber.try_init().is_ok()
-        }
-        LogFormat::Json => {
-            // JSONL is append-only and self-describing, which makes it suitable
-            // for local analysis (jq/SQLite/ClickHouse) without a text parser.
-            let subscriber = tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .with_writer(writer)
-                .with_ansi(false)
-                .with_target(true)
-                .json()
-                .flatten_event(true)
-                .with_current_span(false)
-                .with_span_list(false);
-            subscriber.try_init().is_ok()
-        }
-    };
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(writer)
+        .with_ansi(false)
+        .with_target(true);
+    let installed = subscriber.try_init().is_ok();
     if installed {
         INITIALIZED.store(true, Ordering::Relaxed);
     }

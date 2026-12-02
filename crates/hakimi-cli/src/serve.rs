@@ -48,7 +48,6 @@ pub fn init_logging(data_dir: Option<&Path>, args: &ServeArgs) -> Result<()> {
     logging::init_with(
         &paths,
         &level,
-        config.log.format,
         LoggingOptions {
             stderr: args.log_stdout,
             explicit_level: args.log_level.is_some(),
