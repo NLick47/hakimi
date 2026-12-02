@@ -31,7 +31,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: hakimi-release
+  group: hakimi-release-${{ github.ref }}
   cancel-in-progress: false
 
 env:
