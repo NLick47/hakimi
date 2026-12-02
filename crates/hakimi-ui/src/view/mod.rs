@@ -64,6 +64,7 @@ pub fn view(s: UiSignals, tx: Sender<Action>) -> Element {
     let home_tx = tx.clone();
     let settings_tx = tx.clone();
     let fix_tx = tx.clone();
+    let import_tx = tx.clone();
     let editor_tx = tx.clone();
     let transfer_tx = tx;
 
@@ -86,6 +87,7 @@ pub fn view(s: UiSignals, tx: Sender<Action>) -> Element {
         .fill()
         .bg(crate::theme::WINDOW_BG)
         .child(pages)
+        .child(settings::user_ip_import_overlay(s, import_tx))
         .child(editor::view(s, editor_tx))
         .child(transfer::view(s, transfer_tx))
 }

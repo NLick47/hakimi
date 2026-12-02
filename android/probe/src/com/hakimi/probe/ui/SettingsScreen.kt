@@ -40,6 +40,7 @@ class SettingsScreen(private val context: Context, private val host: Host) {
     private lateinit var dohFallbackRow: SettingRow
     private lateinit var ipCatalogRow: SettingRow
     private lateinit var dohCatalogRow: SettingRow
+    private lateinit var userIpRow: SettingRow
     private lateinit var resetCatalogRow: SettingRow
     private lateinit var mirrorRow: SwitchRow
     private lateinit var mirrorSourceRow: SettingRow
@@ -138,6 +139,10 @@ class SettingsScreen(private val context: Context, private val host: Host) {
                 configString("doh", "fallback")
             )
         }
+        content.addView(rowsCard(portRow, dohPrimaryRow, dohFallbackRow))
+        content.addView(space(10f))
+
+        content.addView(section("目录"))
         ipCatalogRow = SettingRow(context, "IP 目录", "留空则停用远程 IP 目录")
         ipCatalogRow.clickOnce {
             host.editSetting(
@@ -156,11 +161,12 @@ class SettingsScreen(private val context: Context, private val host: Host) {
                 configString("catalogs", "doh")
             )
         }
+        userIpRow = SettingRow(context, "自定义 IP", "本机维护的 IP 表，优先于目录")
+        userIpRow.clickOnce { host.openUserIps() }
         resetCatalogRow = SettingRow(context, "恢复默认目录", "把 IP/DoH 目录恢复为内置地址")
         resetCatalogRow.clickOnce { host.resetCatalogs() }
         content.addView(rowsCard(
-            portRow, dohPrimaryRow, dohFallbackRow,
-            ipCatalogRow, dohCatalogRow, resetCatalogRow
+            ipCatalogRow, dohCatalogRow, userIpRow, resetCatalogRow
         ))
         content.addView(space(10f))
 
@@ -382,6 +388,11 @@ class SettingsScreen(private val context: Context, private val host: Host) {
         dohFallbackRow.setValue(shorten(configString("doh", "fallback")).ifEmpty { "未设置" })
         ipCatalogRow.setValue(shorten(configString("catalogs", "ip")).ifEmpty { "未设置" })
         dohCatalogRow.setValue(shorten(configString("catalogs", "doh")).ifEmpty { "未设置" })
+        val userIpCount = host.core.configJson.optJSONObject("userIps")?.length() ?: 0
+        userIpRow.setValue(
+            "$userIpCount 条",
+            if (userIpCount > 0) Palette.ACCENT else Palette.MUTED
+        )
 
         val relay = imageRelayRule()
         if (!host.savingConfig) {
@@ -447,6 +458,7 @@ class SettingsScreen(private val context: Context, private val host: Host) {
         dohFallbackRow.setBusy(host.savingConfig)
         ipCatalogRow.setBusy(host.savingConfig)
         dohCatalogRow.setBusy(host.savingConfig)
+        userIpRow.setBusy(host.savingConfig)
         resetCatalogRow.setBusy(host.savingConfig)
         mirrorRow.setBusy(host.savingConfig)
         mirrorSourceRow.setBusy(host.savingConfig)

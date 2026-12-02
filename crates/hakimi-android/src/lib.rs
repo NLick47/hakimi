@@ -216,6 +216,67 @@ fn import_sites(raw: &str) -> Result<String> {
     serde_json::to_string(&summary).context("serializing the import summary")
 }
 
+fn user_ips_json() -> String {
+    match host() {
+        Ok(host) => host.runtime.user_ips_json().to_string(),
+        Err(_) => "{\"error\":\"not initialized\"}".to_string(),
+    }
+}
+
+fn set_user_ip(raw: &str) -> Result<()> {
+    // `{"host":"github.com","ips":["140.82.121.3", ...]}`
+    let host = host()?;
+    let payload: serde_json::Value = serde_json::from_str(raw).context("parsing user IP JSON")?;
+    let name = payload
+        .get("host")
+        .and_then(|value| value.as_str())
+        .context("missing host")?
+        .to_string();
+    let mut ips = Vec::new();
+    if let Some(list) = payload.get("ips").and_then(|value| value.as_array()) {
+        for value in list {
+            let raw = value.as_str().context("ip must be a string")?;
+            ips.push(
+                raw.parse::<std::net::IpAddr>()
+                    .with_context(|| format!("invalid address `{raw}`"))?,
+            );
+        }
+    }
+    host.runtime.set_user_ip(&name, ips)
+}
+
+fn apply_imported_user_ips(raw: &str) -> String {
+    // `{"text":"...","replace":false}` -> `{"ok":true,"count":N}` / `{"ok":false,"error":...}`
+    let payload: serde_json::Value = match serde_json::from_str(raw) {
+        Ok(value) => value,
+        Err(error) => return format!("{{\"ok\":false,\"error\":\"parsing JSON: {error}\"}}"),
+    };
+    let text = payload.get("text").and_then(|value| value.as_str()).unwrap_or("");
+    let replace = payload.get("replace").and_then(|value| value.as_bool()).unwrap_or(false);
+    match host() {
+        Ok(host) => match host.runtime.apply_imported_user_ips(text, replace) {
+            Ok(count) => format!("{{\"ok\":true,\"count\":{count}}}"),
+            Err(error) => format!("{{\"ok\":false,\"error\":\"{:#}\"}}", error),
+        },
+        Err(_) => "{\"ok\":false,\"error\":\"not initialized\"}".to_string(),
+    }
+}
+
+fn probe_user_ip(host_name: &str, ip: &str) -> String {
+    match host() {
+        Ok(host) => {
+            let Ok(parsed) = ip.parse::<std::net::IpAddr>() else {
+                return format!("{{\"ok\":false,\"reason\":\"invalid\",\"detail\":\"invalid address {ip}\"}}");
+            };
+            host
+                .tokio
+                .block_on(host.runtime.probe_user_ip(host_name, parsed))
+                .to_string()
+        }
+        Err(_) => "{\"error\":\"not initialized\"}".to_string(),
+    }
+}
+
 fn ca_pem() -> String {
     match host() {
         Ok(host) => {
@@ -530,6 +591,16 @@ pub extern "system" fn Java_com_hakimi_probe_Native_exportSites(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_hakimi_probe_Native_userIps(
+    mut env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(user_ips_json))
+        .unwrap_or_else(|_| "{\"error\":\"native panic\"}".to_string());
+    new_string(&mut env, value)
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_hakimi_probe_Native_importSites(
     mut env: JNIEnv,
     _class: JClass,
@@ -547,6 +618,82 @@ pub extern "system" fn Java_com_hakimi_probe_Native_importSites(
         set_error("native panic");
         String::new()
     });
+    new_string(&mut env, value)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hakimi_probe_Native_upsertUserIp(
+    env: JNIEnv,
+    _class: JClass,
+    json: JString,
+) -> jboolean {
+    bool_entry(env, |env| {
+        let json = read_jstring(env, &json)?;
+        set_user_ip(&json)
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hakimi_probe_Native_removeUserIp(
+    env: JNIEnv,
+    _class: JClass,
+    name: JString,
+) -> jboolean {
+    bool_entry(env, |env| {
+        let name = read_jstring(env, &name)?;
+        host()?.runtime.remove_user_ip(&name)?;
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hakimi_probe_Native_importUserIps(
+    mut env: JNIEnv,
+    _class: JClass,
+    text: JString,
+) -> jstring {
+    let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let text = read_jstring(&mut env, &text).unwrap_or_default();
+        match host() {
+            Ok(host) => host.runtime.import_user_ips_preview(&text).to_string(),
+            Err(_) => "{\"error\":\"not initialized\"}".to_string(),
+        }
+    }))
+    .unwrap_or_else(|_| "{\"error\":\"native panic\"}".to_string());
+    new_string(&mut env, value)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hakimi_probe_Native_applyUserIps(
+    mut env: JNIEnv,
+    _class: JClass,
+    json: JString,
+) -> jstring {
+    let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let json = read_jstring(&mut env, &json).unwrap_or_default();
+        apply_imported_user_ips(&json)
+    }))
+    .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"native panic\"}".to_string());
+    new_string(&mut env, value)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hakimi_probe_Native_probeUserIp(
+    mut env: JNIEnv,
+    _class: JClass,
+    host: JString,
+    ip: JString,
+) -> jstring {
+    let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let host_name = read_jstring(&mut env, &host).unwrap_or_default();
+        let ip = read_jstring(&mut env, &ip).unwrap_or_default();
+        if host_name.is_empty() || ip.is_empty() {
+            "{\"error\":\"empty argument\"}".to_string()
+        } else {
+            probe_user_ip(&host_name, &ip)
+        }
+    }))
+    .unwrap_or_else(|_| "{\"error\":\"native panic\"}".to_string());
     new_string(&mut env, value)
 }
 

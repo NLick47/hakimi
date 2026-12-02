@@ -18,6 +18,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor;
 
+use crate::config::RoutingSnapshot;
 use crate::decision::{ConnectPlan, Route, RouteCursor};
 use crate::domain::{is_ip_literal, normalize_hostname_cow};
 use crate::strategy::{FailureReason, TlsMode};
@@ -209,7 +210,7 @@ pub(super) async fn handle_connect(
         }
     };
 
-    let (config, matcher) = ctx.config.snapshot_and_matcher();
+    let RoutingSnapshot { config, matcher, .. } = ctx.config.routing_snapshot();
     let matched = if is_ip {
         None
     } else {

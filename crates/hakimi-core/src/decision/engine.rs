@@ -9,7 +9,7 @@ use http::StatusCode;
 
 use crate::cache::{CacheManager, LastGoodEntry};
 use crate::catalog::RemoteIpProvider;
-use crate::config::{AppConfig, ConfigManager, EchSource, GroupConfig, RoutePolicy};
+use crate::config::{AppConfig, ConfigManager, EchSource, GroupConfig, RoutePolicy, RoutingSnapshot};
 use crate::domain::normalize_hostname;
 use crate::resolver::{DohResolution, IpResolver};
 use crate::status::{AttemptRecord, DomainDiagnostics, State, StatusStore};
@@ -417,7 +417,7 @@ impl DecisionEngine {
         tls: bool,
         probing: bool,
     ) -> Route {
-        let (config, matcher) = self.config.snapshot_and_matcher();
+        let RoutingSnapshot { config, matcher, user_ips } = self.config.routing_snapshot();
         let Some((group_id, rule_index)) = matcher.match_entry_normalized(&normalized) else {
             return Route::Bypass(DecisionOutcome {
                 plan: None,
@@ -492,6 +492,7 @@ impl DecisionEngine {
         );
         // The cursor keeps an index into this immutable config snapshot, so a
         // new connection does not clone the whole group (and all its domains).
+        let user = user_ips.lookup_normalized(&normalized).cloned();
         Route::Group(Box::new(RouteCursor::new(
             self.clone(),
             normalized.into_owned(),
@@ -500,6 +501,7 @@ impl DecisionEngine {
             group_index,
             rule_index,
             config,
+            user,
             !probing,
         )))
     }
@@ -507,7 +509,7 @@ impl DecisionEngine {
     /// Last successful plan for a new connection. Established pooled connections never
     /// consult this, so it only affects cold connections and raw CONNECT tunnels.
     pub fn cached_plan(&self, domain: &str, port: u16, tls: bool) -> Option<Arc<ConnectPlan>> {
-        let (config, matcher) = self.config.snapshot_and_matcher();
+        let RoutingSnapshot { config, matcher, user_ips } = self.config.routing_snapshot();
         let ttl = Duration::from_secs(config.advanced.plan_cache_secs);
         // The key must be spelled the same way the plan was stored, so a
         // caller that passes a raw host still finds its entry.
@@ -528,7 +530,8 @@ impl DecisionEngine {
         // The catalog may have stopped speaking for this address since the
         // plan was cached (an origin host under a CDN wildcard, a refreshed
         // list). Dialling it would reuse a route the catalog refuses.
-        if !self.catalog_still_serves(&plan.domain, plan.ip, plan.source) {
+        let user = user_ips.lookup(&plan.domain).map(|ips| ips.as_ref());
+        if !self.route_still_serves(&plan.domain, plan.ip, plan.source, user) {
             tracing::debug!(
                 domain = %plan.domain,
                 ip = %plan.ip,
@@ -621,18 +624,22 @@ impl DecisionEngine {
         if self.cached_plan(domain, port, true).is_some() {
             return;
         }
-        let config = self.config.snapshot();
+        let snapshot = self.config.routing_snapshot();
+        let config = &snapshot.config;
         let (_, last_good) = self
             .cache
             .route_hints(domain, config.advanced.last_good_days);
         let (remote, _) = self.remote.remote_ips_with_catalog(domain);
+        let user = snapshot.user_ips.lookup(domain);
         // A domain with no known address at all and a domain with exactly one
         // known address need the same thing: a second address to fall back to.
         // The second case is the dangerous one, because a single remembered
         // address that is black-holed leaves the connection with nowhere to
         // go — and the DoH lookup that could have supplied an alternative only
         // starts once the first attempt has already burned its timeout.
-        let known = last_good.is_some() as usize + remote.as_ref().map_or(0, |ips| ips.len());
+        let known = last_good.is_some() as usize
+            + user.map_or(0, |ips| ips.len())
+            + remote.as_ref().map_or(0, |ips| ips.len());
         // A thin list has no fallback. A *full* list is the other dangerous
         // case: the cursor only expands to DoH after one of those candidates
         // has already failed, and all of them may be black-holed. Start the
@@ -899,44 +906,57 @@ impl DecisionEngine {
     /// True while a *remembered* address may still be dialled for `domain`.
     ///
     /// `last_good` and the plan cache remember which source produced an
-    /// address. One that came from the remote catalog is only valid while that
-    /// catalog still gives it for the domain: origin hosts under a CDN
-    /// wildcard are deliberately left to the resolver (see `catalog::ip`), and
-    /// a remembered CDN address for such a host would be dialled forever.
-    /// Fastly answers it with `500 unknown domain` — a response that looks like
-    /// a healthy route, keeps re-saving itself as `last_good` and pushes the
-    /// resolver's correct answer out of the candidate list. That is exactly
-    /// how `objects-origin.githubusercontent.com` uploads stayed broken while
-    /// every handshake "succeeded".
+    /// address, and every source owns the revocation of its own addresses:
     ///
-    /// Only catalog-sourced addresses are checked: cache/DoH addresses were
-    /// never the catalog's to revoke. Without a loaded catalog there is
-    /// nothing to compare against, so the remembered address stays the best
-    /// information available.
-    pub(super) fn catalog_still_serves(&self, domain: &str, ip: IpAddr, source: IpSource) -> bool {
-        if source != IpSource::Remote {
-            return true;
-        }
-        let (ips, available) = self.remote.remote_ips_with_catalog(domain);
-        self.catalog_still_serves_in(ips.as_deref(), available, ip, source)
+    /// - `Remote` — valid only while the catalog still gives it for the
+    ///   domain: origin hosts under a CDN wildcard are deliberately left to
+    ///   the resolver (see `catalog::ip`), and a remembered CDN address for
+    ///   such a host would be dialled forever. Fastly answers it with
+    ///   `500 unknown domain` — a response that looks like a healthy route,
+    ///   keeps re-saving itself as `last_good` and pushes the resolver's
+    ///   correct answer out of the candidate list. That is exactly how
+    ///   `objects-origin.githubusercontent.com` uploads stayed broken while
+    ///   every handshake "succeeded".
+    /// - `User` — valid only while the user's table still lists it: removing
+    ///   the entry must retire the remembered address at once, the same way a
+    ///   catalog rule retiring does.
+    /// - `Cache`/`Doh`/`DohCache` — neither the catalog nor the user table was
+    ///   ever theirs to revoke, so they pass unchecked.
+    ///
+    /// `user` is the domain's list from the snapshot the caller already read;
+    /// the catalog lookup happens here because only the `Remote` branch needs
+    /// it.
+    pub(super) fn route_still_serves(
+        &self,
+        domain: &str,
+        ip: IpAddr,
+        source: IpSource,
+        user: Option<&[IpAddr]>,
+    ) -> bool {
+        let (remote, available) = if source == IpSource::Remote {
+            self.remote.remote_ips_with_catalog(domain)
+        } else {
+            (None, false)
+        };
+        self.route_still_serves_in(user, remote.as_deref(), available, ip, source)
     }
 
-    /// Whether the catalog still serves `ip` for the domain, given a snapshot
-    /// the caller already read.
-    ///
-    /// The routing path reads the catalog once per connection and would
-    /// otherwise read it again for the same domain.
-    pub(super) fn catalog_still_serves_in(
+    /// Snapshot-passing variant for the candidate build, which has already
+    /// read the catalog and the user table for the domain and would otherwise
+    /// read them a second time for the same connection.
+    pub(super) fn route_still_serves_in(
         &self,
-        ips: Option<&[IpAddr]>,
-        available: bool,
+        user: Option<&[IpAddr]>,
+        remote: Option<&[IpAddr]>,
+        remote_available: bool,
         ip: IpAddr,
         source: IpSource,
     ) -> bool {
-        if source != IpSource::Remote {
-            return true;
+        match source {
+            IpSource::Remote => !remote_available || remote.is_some_and(|ips| ips.contains(&ip)),
+            IpSource::User => user.is_some_and(|ips| ips.contains(&ip)),
+            IpSource::Cache | IpSource::Doh | IpSource::DohCache => true,
         }
-        !available || ips.is_some_and(|ips| ips.contains(&ip))
     }
 
     /// True while this fake-SNI name is not worth dialling for `domain`.
@@ -1522,8 +1542,12 @@ impl DecisionEngine {
         current: IpAddr,
         preferred: Option<IpAddr>,
     ) -> Option<IpAddr> {
-        let config = self.config.snapshot();
+        let snapshot = self.config.routing_snapshot();
+        let config = &snapshot.config;
         let mut ips: Vec<IpAddr> = Vec::new();
+        if let Some(user) = snapshot.user_ips.lookup(domain) {
+            ips.extend(user.iter().copied());
+        }
         if let Some(remote) = self.remote.remote_ips(domain) {
             ips.extend(remote.iter().copied());
         }
@@ -1537,9 +1561,10 @@ impl DecisionEngine {
             ips.extend(answer.ips);
         }
         if let Some(entry) = self.cache.last_good(domain, config.advanced.last_good_days) {
-            // A remembered address the catalog no longer serves must not
+            // A remembered address its source no longer serves must not
             // become the challenger either.
-            if self.catalog_still_serves(domain, entry.ip, entry.source) {
+            let user = snapshot.user_ips.lookup(domain).map(|ips| ips.as_ref());
+            if self.route_still_serves(domain, entry.ip, entry.source, user) {
                 ips.push(entry.ip);
             }
         }
@@ -1747,7 +1772,7 @@ impl DecisionEngine {
         config: &AppConfig,
     ) -> Arc<DomainDiagnostics> {
         let cache_status = match plan.source {
-            IpSource::Cache => CacheStatus::Fresh,
+            IpSource::Cache | IpSource::User => CacheStatus::Fresh,
             IpSource::DohCache => CacheStatus::Stale,
             IpSource::Remote | IpSource::Doh => CacheStatus::None,
         };

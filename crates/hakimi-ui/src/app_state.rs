@@ -6,7 +6,7 @@
 //! This replaces Slint's `AppWindow` properties plus the manual per-row
 //! `VecModel` diffing, because windui's reactive lists reuse rows by key.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use hakimi_core::runtime::HakimiRuntime;
@@ -261,6 +261,21 @@ pub(crate) struct UiSignals {
     pub editor_rows: Signal<Vec<EditorRowState>>,
     /// Session-scoped.
     pub sites_hidden_shown: Signal<bool>,
+    // -- 自定义 IP --
+    /// The filtered group view the section renders; derived on every refresh
+    /// from the config table, the search text and the probe verdicts, so the
+    /// list signal stays the view's single source.
+    pub user_ip_groups: Signal<Vec<crate::model::UserIpGroup>>,
+    pub user_ips_search: Signal<String>,
+    /// 命中行 while a search filter is active; empty otherwise.
+    pub user_ips_hit: Signal<String>,
+    pub user_ip_add_open: Signal<bool>,
+    pub user_ip_add_host: Signal<String>,
+    pub user_ip_add_ips: Signal<String>,
+    pub user_ip_import_open: Signal<bool>,
+    pub user_ip_import_text: Signal<String>,
+    pub user_ip_import_replace: Signal<bool>,
+    pub user_ip_import_preview: Signal<Option<crate::model::UserIpsPreview>>,
     pub sites_hidden_count: Signal<i32>,
 }
 
@@ -368,6 +383,16 @@ impl Default for UiSignals {
             editor_rows: signal(Vec::new()),
             sites_hidden_shown: signal(false),
             sites_hidden_count: signal(0),
+            user_ip_groups: signal(Vec::new()),
+            user_ips_search: signal(String::new()),
+            user_ips_hit: signal(String::new()),
+            user_ip_add_open: signal(false),
+            user_ip_add_host: signal(String::new()),
+            user_ip_add_ips: signal(String::new()),
+            user_ip_import_open: signal(false),
+            user_ip_import_text: signal(String::new()),
+            user_ip_import_replace: signal(false),
+            user_ip_import_preview: signal(None),
         }
     }
 }
@@ -379,6 +404,12 @@ pub(crate) struct AppContext {
     pub spawner: tokio::runtime::Handle,
     pub expanded: std::cell::RefCell<HashSet<String>>,
     pub sweep: Arc<SweepState>,
+    /// 自定义 IP probe verdicts, keyed (host, ip); merged into the row data
+    /// on every refresh.
+    pub user_ip_results:
+        std::cell::RefCell<HashMap<(String, String), crate::model::UserIpProbe>>,
+    /// Entries whose 删除 button is armed for the second click.
+    pub user_ip_delete_armed: std::cell::RefCell<HashSet<String>>,
 }
 
 /// Actions sent from widget callbacks / background threads to the single UI
@@ -434,6 +465,22 @@ pub(crate) enum Action {
     // Clipboard lives on EventCtx; the channel callback handles this one.
     TransferCopy,
     TransferImport,
+    // 自定义 IP
+    UserIpSearch(String),
+    UserIpToggleOpen(String),
+    UserIpDelete(String),
+    UserIpDeleteIp { host: String, ip: String },
+    UserIpAddOpen(bool),
+    UserIpSave { host: String, ips: String },
+    UserIpImportOpen(bool),
+    UserIpImportText(String),
+    UserIpImportApply { replace_all: bool },
+    UserIpProbe { host: String, ip: String },
+    UserIpProbeResult {
+        host: String,
+        ip: String,
+        probe: crate::model::UserIpProbe,
+    },
     // background results
     ProbeFinished,
     CaOutcome { message: Option<String> },
@@ -467,4 +514,6 @@ pub(crate) struct UiSnapshot {
     pub net_mirror_tone: i32,
     pub doh_rows: Vec<NetEntry>,
     pub mirror_rows: Vec<NetEntry>,
+    pub user_ip_groups: Vec<crate::model::UserIpGroup>,
+    pub user_ips_hit: String,
 }

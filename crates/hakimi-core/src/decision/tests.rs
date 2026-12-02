@@ -569,6 +569,7 @@ fn ip_score_overflow_keeps_known_good_ips() {
 
 struct Harness {
     _dir: tempfile::TempDir,
+    config: Arc<ConfigManager>,
     engine: Arc<DecisionEngine>,
     cache: Arc<CacheManager>,
     remote: Arc<FakeRemote>,
@@ -602,7 +603,7 @@ fn harness(group_domains: &[&str], default_route: RoutePolicy) -> Harness {
     let resolver = Arc::new(FakeResolver::default());
     let status = Arc::new(StatusStore::new());
     let engine = DecisionEngine::new(
-        config,
+        config.clone(),
         cache.clone(),
         remote.clone(),
         resolver.clone(),
@@ -611,6 +612,7 @@ fn harness(group_domains: &[&str], default_route: RoutePolicy) -> Harness {
     );
     Harness {
         _dir: dir,
+        config,
         engine,
         cache,
         remote,
@@ -667,6 +669,67 @@ async fn cold_route_prefetch_queries_doh_when_catalog_is_full() {
         h.resolver.doh_calls.load(Ordering::SeqCst),
         1,
         "a full catalog cannot expand to DoH until a candidate fails; the lookup must start early"
+    );
+}
+
+/// The user table's addresses count towards the early-DoH budget: one user
+/// address alone is a thin list, exactly like a thin catalog.
+#[tokio::test]
+async fn a_thin_user_list_starts_the_early_doh_lookup() {
+    let h = harness(&["example.com"], RoutePolicy::direct());
+    h.config
+        .mutate(|config| {
+            config
+                .user_ips
+                .insert("example.com".into(), vec!["140.82.121.3".parse().unwrap()]);
+            Ok(())
+        })
+        .unwrap();
+
+    h.engine
+        .prefetch_cold_route("example.com", 443, &RoutePolicy::direct(), true);
+    for _ in 0..50 {
+        if h.resolver.doh_calls.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(
+        h.resolver.doh_calls.load(Ordering::SeqCst),
+        1,
+        "a single user address is a thin list; the lookup must start early"
+    );
+}
+
+/// User and catalog addresses together straddle the early-DoH threshold: the
+/// arithmetic must count both, or a healthy pair would trigger (or miss) the
+/// prewarm.
+#[tokio::test]
+async fn user_and_catalog_addresses_sum_into_the_prefetch_budget() {
+    let h = harness(&["example.com"], RoutePolicy::direct());
+    *h.remote.catalog.lock() = true;
+    let remote: Vec<IpAddr> = (1..=2)
+        .map(|last| format!("203.0.113.{last}").parse().unwrap())
+        .collect();
+    *h.remote.ips.lock() = Some(remote);
+    h.config
+        .mutate(|config| {
+            config
+                .user_ips
+                .insert("example.com".into(), vec!["140.82.121.3".parse().unwrap()]);
+            Ok(())
+        })
+        .unwrap();
+    // known = 1 user + 2 catalog = EARLY_DOH_AFTER: no early lookup.
+    assert_eq!(super::types::EARLY_DOH_AFTER, 3);
+
+    h.engine
+        .prefetch_cold_route("example.com", 443, &RoutePolicy::direct(), true);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        h.resolver.doh_calls.load(Ordering::SeqCst),
+        0,
+        "a list that reaches the threshold must not prewarm DoH"
     );
 }
 
@@ -3400,5 +3463,258 @@ async fn skip_once_forces_the_catalog_ahead_of_a_proven_cache_route() {
         remote_ip,
         "the catalog address must lead while the skip-once hint is set, \
          even though the cached route has the better score"
+    );
+}
+
+// ---- 用户维护的 IP 表（自定义 IP）----
+
+/// The merge contract: the user's entry leads and the catalog keeps racing
+/// behind it. An entry never suppresses the catalog — it only outranks it;
+/// the catalog as a whole is switched off through its source URL instead.
+#[tokio::test]
+async fn user_candidates_lead_and_the_catalog_still_races_behind() {
+    let h = harness(&["example.com"], RoutePolicy::direct());
+    *h.remote.catalog.lock() = true;
+    let user_ip: IpAddr = "140.82.121.3".parse().unwrap();
+    let remote_a: IpAddr = "8.8.8.8".parse().unwrap();
+    let remote_b: IpAddr = "8.8.4.4".parse().unwrap();
+    *h.remote.ips.lock() = Some(vec![remote_a, remote_b]);
+    h.config
+        .mutate(|config| {
+            config.user_ips.insert("example.com".into(), vec![user_ip]);
+            Ok(())
+        })
+        .unwrap();
+
+    let mut cursor = match h.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    let first = cursor.next_plan().await.expect("the user plan");
+    assert_eq!(
+        (first.ip, first.source),
+        (user_ip, IpSource::User),
+        "the user's own address must be the first candidate"
+    );
+    let second = cursor.next_plan().await.expect("the catalog plan");
+    assert_eq!(
+        (second.ip, second.source),
+        (remote_a, IpSource::Remote),
+        "the catalog's addresses must still be candidates behind the user's"
+    );
+    let third = cursor.next_plan().await.expect("the second catalog plan");
+    assert_eq!((third.ip, third.source), (remote_b, IpSource::Remote));
+}
+
+/// A wildcard user entry covers subdomains through the same cursor path the
+/// exact entries use.
+#[tokio::test]
+async fn a_user_wildcard_entry_covers_subdomains() {
+    // A group needs one exact domain as its primary; the wildcard covers the rest.
+    let h = harness(&["sub.example.com", "*.example.com"], RoutePolicy::direct());
+    let user_ip: IpAddr = "140.82.121.3".parse().unwrap();
+    h.config
+        .mutate(|config| {
+            config.user_ips.insert("*.example.com".into(), vec![user_ip]);
+            Ok(())
+        })
+        .unwrap();
+
+    let mut cursor = match h.engine.route("other.example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    let first = cursor.next_plan().await.expect("the user plan");
+    assert_eq!(
+        (first.ip, first.source),
+        (user_ip, IpSource::User),
+        "the wildcard entry must serve the subdomain"
+    );
+    assert!(
+        cursor.next_plan().await.is_none(),
+        "no catalog or cache entry exists for this subdomain"
+    );
+}
+
+/// A dead user address loses the race instead of sinking the connection: the
+/// remaining candidates are still tried, in the user-first order.
+#[tokio::test]
+async fn a_dead_user_address_falls_through_to_the_remaining_candidates() {
+    let h = harness(&["example.com"], RoutePolicy::direct());
+    *h.remote.catalog.lock() = true;
+    let user_ip: IpAddr = "140.82.121.3".parse().unwrap();
+    let remote_ip: IpAddr = "8.8.8.8".parse().unwrap();
+    *h.remote.ips.lock() = Some(vec![remote_ip]);
+    h.prober.dead_tcp.lock().insert(user_ip);
+    h.prober.working.lock().insert(remote_ip);
+    h.config
+        .mutate(|config| {
+            config.user_ips.insert("example.com".into(), vec![user_ip]);
+            Ok(())
+        })
+        .unwrap();
+
+    let outcome = h.engine.decide_https("example.com").await;
+    let plan = outcome
+        .plan
+        .expect("the catalog address must win the race");
+    assert_eq!(
+        plan.ip, remote_ip,
+        "a dead user address must not sink the connection"
+    );
+    assert_eq!(
+        h.prober.calls.lock()[0].0, user_ip,
+        "the user address is dialled first, then falls through"
+    );
+}
+
+/// The user table revokes its own remembered addresses: a `last_good` entry
+/// with `source: User` must be dropped once the entry is gone, exactly like
+/// the catalog's `Remote` verdict.
+#[tokio::test]
+async fn a_user_last_good_the_table_no_longer_serves_is_not_a_candidate() {
+    let h = harness(&["example.com"], RoutePolicy::direct());
+    *h.remote.ips.lock() = None;
+    let stale_ip: IpAddr = "198.51.100.10".parse().unwrap();
+    let doh_ip: IpAddr = "140.82.113.21".parse().unwrap();
+    // The table no longer carries the entry that produced this address.
+    h.cache.put_last_good(LastGoodEntry {
+        domain: "example.com".into(),
+        ip: stale_ip,
+        source: IpSource::User,
+        saved_at: now(),
+        catalog_version: 0,
+    });
+    h.resolver.answers.lock().push_back(Ok(DohResolution {
+        ips: vec![doh_ip],
+        source: DohSource::Primary,
+        endpoint: "primary".into(),
+        stale: false,
+        ttl: 60,
+        fallback_used: false,
+    }));
+
+    let mut cursor = match h.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    let first = cursor
+        .next_plan()
+        .await
+        .expect("the resolver must still offer an address");
+    assert_eq!(
+        (first.ip, first.source),
+        (doh_ip, IpSource::Doh),
+        "a remembered route the user table no longer serves must be dropped"
+    );
+    assert!(
+        cursor.next_plan().await.is_none(),
+        "the stale remembered address must not reappear as a candidate"
+    );
+}
+
+/// The same verdict for the plan cache: a plan remembered from a successful
+/// user-address connect must be forgotten once the entry leaves.
+#[test]
+fn a_cached_user_plan_is_forgotten_when_the_entry_leaves() {
+    let h = harness(&["example.com"], RoutePolicy::direct());
+    *h.remote.ips.lock() = None;
+    let user_ip: IpAddr = "140.82.121.3".parse().unwrap();
+    h.config
+        .mutate(|config| {
+            config.user_ips.insert("example.com".into(), vec![user_ip]);
+            Ok(())
+        })
+        .unwrap();
+    let mut plan = test_plan(TlsMode::Direct, None);
+    plan.ip = user_ip;
+    plan.source = IpSource::User;
+    h.engine.remember_plan_arc(Arc::new(plan));
+    assert!(
+        h.engine.cached_plan("example.com", 443, true).is_some(),
+        "the plan must be served while the user table still offers the address"
+    );
+
+    h.config
+        .mutate(|config| {
+            config.user_ips.clear();
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        h.engine.cached_plan("example.com", 443, true).is_none(),
+        "a plan the user table no longer serves must be forgotten, not reused"
+    );
+    assert_eq!(
+        h.engine.plan_cache_len(),
+        0,
+        "the forgotten plan must be removed from the cache"
+    );
+}
+
+/// The catalog-update nudge pushes the new catalog addresses ahead of the
+/// proven cache, but never ahead of a domain the user vouched for: their
+/// candidates keep the priority the merge contract gives them.
+#[tokio::test]
+async fn skip_once_does_not_push_the_catalog_ahead_of_user_candidates() {
+    let h = harness(&["example.com"], RoutePolicy::direct());
+    *h.remote.catalog.lock() = true;
+    let user_ip: IpAddr = "140.82.121.3".parse().unwrap();
+    let remote_ip: IpAddr = "8.8.8.8".parse().unwrap();
+    *h.remote.ips.lock() = Some(vec![remote_ip]);
+    h.config
+        .mutate(|config| {
+            config.user_ips.insert("example.com".into(), vec![user_ip]);
+            Ok(())
+        })
+        .unwrap();
+    h.cache.mark_skip_once(["example.com"]);
+    h.prober.working.lock().insert(user_ip);
+    h.prober.working.lock().insert(remote_ip);
+
+    let outcome = h.engine.decide_https("example.com").await;
+    assert_eq!(
+        outcome.plan.expect("one of the two addresses must win").ip,
+        user_ip,
+        "the user's address must lead even while the skip-once hint is set"
+    );
+}
+
+/// The rejection filter is source-blind: a black-listed address is out even
+/// when the user typed it themselves, or it would be retried forever.
+#[tokio::test]
+async fn rejected_user_addresses_are_filtered_like_every_other_source() {
+    let h = harness(&["example.com"], RoutePolicy::direct());
+    *h.remote.catalog.lock() = true;
+    let rejected_user: IpAddr = "140.82.121.5".parse().unwrap();
+    let live_remote: IpAddr = "8.8.8.8".parse().unwrap();
+    *h.remote.ips.lock() = Some(vec![live_remote]);
+    h.config
+        .mutate(|config| {
+            config
+                .user_ips
+                .insert("example.com".into(), vec![rejected_user]);
+            Ok(())
+        })
+        .unwrap();
+    h.engine
+        .ip_rejections
+        .write()
+        .entry("example.com".into())
+        .or_default()
+        .insert(rejected_user, Instant::now());
+
+    let mut cursor = match h.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    let mut seen: Vec<(IpAddr, IpSource)> = Vec::new();
+    while let Some(plan) = cursor.next_plan().await {
+        seen.push((plan.ip, plan.source));
+    }
+    assert_eq!(
+        seen,
+        vec![(live_remote, IpSource::Remote)],
+        "a rejected user address must be filtered exactly like the other sources"
     );
 }

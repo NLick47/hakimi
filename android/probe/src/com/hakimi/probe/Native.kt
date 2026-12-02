@@ -45,6 +45,19 @@ object Native {
 
     @JvmStatic external fun importSites(raw: String): String
 
+    // ---- 自定义 IP ----
+    @JvmStatic external fun userIps(): String
+
+    @JvmStatic external fun upsertUserIp(json: String): Boolean
+
+    @JvmStatic external fun removeUserIp(host: String): Boolean
+
+    @JvmStatic external fun importUserIps(text: String): String
+
+    @JvmStatic external fun applyUserIps(json: String): String
+
+    @JvmStatic external fun probeUserIp(host: String, ip: String): String
+
     @JvmStatic external fun probeSweep(): Boolean
 
     @JvmStatic external fun refreshCatalogs(force: Boolean): String

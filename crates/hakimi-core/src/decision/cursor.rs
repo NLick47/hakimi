@@ -112,6 +112,7 @@ impl RouteCursor {
         group_index: usize,
         rule_index: usize,
         config: Arc<AppConfig>,
+        user: Option<Arc<[IpAddr]>>,
         hedge_cold_ech: bool,
     ) -> Self {
         let group = &config.groups[group_index];
@@ -148,16 +149,33 @@ impl RouteCursor {
                 }
             }
         };
+        let add_user = |candidates: &mut Vec<Candidate>| {
+            let Some(ips) = &user else {
+                return;
+            };
+            for ip in ips.iter() {
+                if candidates.len() >= max {
+                    break;
+                }
+                if !contains_ip(candidates, *ip) && !engine.ip_rejected(&domain, *ip) {
+                    candidates.push(Candidate {
+                        ip: *ip,
+                        source: IpSource::User,
+                    });
+                }
+            }
+        };
         let add_cache = |candidates: &mut Vec<Candidate>| {
             let Some(entry) = last_good.as_ref() else {
                 return;
             };
-            // The catalog is the source that produced this address; if it no
-            // longer serves it for the domain, the resolver owns the name now
-            // and the remembered address must not be dialled. The catalog was
-            // already read for the candidate list, so the snapshot is reused
-            // instead of looking the domain up a second time.
-            if !engine.catalog_still_serves_in(
+            // Every source revokes its own remembered addresses: a catalog
+            // entry dies when the catalog stops serving the domain, a user
+            // entry when the table no longer lists it. Both were already read
+            // for the candidate list, so the snapshots are reused instead of
+            // looking the domain up a second time.
+            if !engine.route_still_serves_in(
+                user.as_deref(),
                 remote.as_deref(),
                 remote_available,
                 entry.ip,
@@ -166,7 +184,8 @@ impl RouteCursor {
                 tracing::debug!(
                     domain = %domain,
                     ip = %entry.ip,
-                    "remembered route left the IP catalog; dialling the resolver's addresses instead"
+                    source = %entry.source,
+                    "remembered route left its source; dialling the remaining candidates instead"
                 );
                 return;
             }
@@ -180,13 +199,19 @@ impl RouteCursor {
                 });
             }
         };
-        // 8.1 / 8.2: after a catalog update the new remote IPs are attempted before the
-        // last-good cache; otherwise the cache is tried first.
+        // User entries always slot directly ahead of the catalog's: the user
+        // vouched for them, and the catalog's own addresses keep racing behind
+        // them (the catalog is disabled as a whole through its source URL, not
+        // per host). After a catalog update (8.1 / 8.2) the new remote IPs are
+        // attempted before the last-good cache; otherwise the cache is tried
+        // first.
         if skip_once {
+            add_user(&mut candidates);
             add_remote(&mut candidates);
             add_cache(&mut candidates);
         } else {
             add_cache(&mut candidates);
+            add_user(&mut candidates);
             add_remote(&mut candidates);
         }
 
@@ -200,11 +225,17 @@ impl RouteCursor {
             .into_iter()
             .zip(scores)
             .map(|(candidate, score)| {
-                let score = if skip_once && candidate.source == IpSource::Remote {
-                    0.0
-                } else {
-                    score
-                };
+                // The one-shot nudge after a catalog update pushes the new
+                // catalog addresses ahead of the proven cache. A domain the
+                // user vouched for keeps that priority: the update's new
+                // addresses must not jump the user's own, so the demotion only
+                // applies where no user entry exists.
+                let score =
+                    if skip_once && candidate.source == IpSource::Remote && user.is_none() {
+                        0.0
+                    } else {
+                        score
+                    };
                 (score, candidate)
             })
             .collect();

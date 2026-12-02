@@ -38,6 +38,7 @@ import com.hakimi.probe.ui.Host
 import com.hakimi.probe.ui.Palette
 import com.hakimi.probe.ui.SettingsScreen
 import com.hakimi.probe.ui.Sheet
+import com.hakimi.probe.ui.UserIpsSheet
 import com.hakimi.probe.ui.Sheets
 import com.hakimi.probe.ui.SiteDetailSheet
 import com.hakimi.probe.ui.SiteEditorSheet
@@ -957,6 +958,10 @@ class MainActivity : Activity(), Host {
                 done(ok, error?.ifEmpty { "删除失败" })
             }
         }
+    }
+
+    override fun openUserIps() {
+        UserIpsSheet(this, this).show()
     }
 
     override fun openSite(site: SiteInfo) {

@@ -29,7 +29,7 @@ pub const MAX_IPS_ENTRIES: usize = 4096;
 /// Names under these suffixes therefore never inherit the wildcard list; the
 /// resolver (DoH) answers them correctly, and that is the source that should
 /// own them.
-const ORIGIN_UNDER_CDN_SUFFIX: &[&str] = &["githubusercontent.com"];
+pub(crate) const ORIGIN_UNDER_CDN_SUFFIX: &[&str] = &["githubusercontent.com"];
 
 /// Whether `host` is an origin host that must not inherit the wildcard entry
 /// covering `suffix`.
@@ -38,7 +38,7 @@ const ORIGIN_UNDER_CDN_SUFFIX: &[&str] = &["githubusercontent.com"];
 /// deliberately narrow: a host whose first label ends in `-origin` is an
 /// origin, while `media.githubusercontent.com` and the other CDN names keep
 /// the wildcard addresses.
-fn is_origin_under_cdn(host: &str, suffix: &str) -> bool {
+pub(crate) fn is_origin_under_cdn(host: &str, suffix: &str) -> bool {
     let Some(label_end) = host.find('.') else {
         return false;
     };

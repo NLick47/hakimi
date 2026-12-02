@@ -72,6 +72,7 @@ interface Host {
     fun openUpdate()
     fun openUrl(url: String)
     fun copy(text: String, label: String)
+    fun openUserIps()
     fun openSite(site: SiteInfo)
     fun openEditor(site: SiteInfo?)
     fun setTab(index: Int)

@@ -1,11 +1,11 @@
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use parking_lot::{Mutex, RwLock};
 use serde_json::json;
@@ -18,6 +18,8 @@ use crate::catalog::{CatalogManager, RefreshReport};
 use crate::config::{AppConfig, ConfigManager, GroupConfig, ProxyMode, RoutePolicy, VerifyMode};
 use crate::decision::DecisionEngine;
 use crate::ip_tester::TlsContext;
+use crate::strategy::TlsMode;
+use crate::user_ips;
 use crate::logging;
 use crate::paths::Paths;
 use crate::proxy::{self, ProxyContext, ProxyHandle, UpstreamPool};
@@ -1196,6 +1198,144 @@ impl HakimiRuntime {
         self.config.remove_group(id)
     }
 
+    // ---- 自定义 IP ----
+
+    /// The user table as UI JSON, with the site group derived from the
+    /// config's own matcher. Fetched on demand (a sheet opening), never by
+    /// the status poll — the poll already carries `configJson`, so this map
+    /// must not gain a per-tick serialization cost.
+    pub fn user_ips_json(&self) -> serde_json::Value {
+        let snapshot = self.config.routing_snapshot();
+        let hosts: Vec<serde_json::Value> = snapshot
+            .user_ips
+            .entries()
+            .iter()
+            .map(|(host, ips)| {
+                json!({
+                    "host": host,
+                    "ips": ips.iter().map(|ip| ip.to_string()).collect::<Vec<_>>(),
+                    "count": ips.len(),
+                    "group": user_ips::site_group_for(host, &snapshot.matcher),
+                    "warn": user_ips::warn_for(host),
+                })
+            })
+            .collect();
+        json!({
+            "hosts": hosts,
+            "hostCount": snapshot.user_ips.host_count(),
+            "ipCount": snapshot.user_ips.ip_count(),
+        })
+    }
+
+    pub fn set_user_ip(&self, host: &str, ips: Vec<IpAddr>) -> Result<()> {
+        self.config.mutate(|config| {
+            config.user_ips.insert(host.to_string(), ips);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Removing an absent entry is fine: the UI row is gone either way.
+    pub fn remove_user_ip(&self, host: &str) -> Result<()> {
+        self.config.mutate(|config| {
+            config.user_ips.remove(host);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// The pure import preview: what would change, what would be dropped.
+    /// Reads state only, so a UI can show it before anything is written.
+    pub fn import_user_ips_preview(&self, text: &str) -> serde_json::Value {
+        let parsed = user_ips::parse_text(text);
+        let existing = &self.config.snapshot().user_ips;
+        let mut new_count = 0usize;
+        let mut replace_count = 0usize;
+        // What the table would hold after applying: replaced hosts give back
+        // their old lists before the import adds the new ones, so the cap is
+        // checked against the real end state instead of the raw line count.
+        let mut total_after: usize = existing.values().map(|ips| ips.len()).sum();
+        let entries: Vec<serde_json::Value> = parsed
+            .entries
+            .iter()
+            .map(|entry| {
+                let is_new = !existing.contains_key(&entry.host);
+                if is_new {
+                    new_count += 1;
+                } else {
+                    replace_count += 1;
+                }
+                if let Some(old) = existing.get(&entry.host) {
+                    total_after -= old.len();
+                }
+                total_after += entry.ips.len();
+                json!({
+                    "host": entry.host,
+                    "ips": entry.ips.iter().map(|ip| ip.to_string()).collect::<Vec<_>>(),
+                    "count": entry.ips.len(),
+                    "dropped": entry.dropped,
+                    "isNew": is_new,
+                    "warn": user_ips::warn_for(&entry.host),
+                })
+            })
+            .collect();
+        json!({
+            "entries": entries,
+            "invalid": parsed.invalid,
+            "newCount": new_count,
+            "replaceCount": replace_count,
+            "totalAfter": total_after,
+            "overLimit": total_after > user_ips::MAX_USER_IPS_ENTRIES,
+        })
+    }
+
+    /// Applies a previously previewed import and returns the number of
+    /// applied hosts. `replace_all` empties the table first — the "maintain
+    /// my whole catalog" path.
+    pub fn apply_imported_user_ips(&self, text: &str, replace_all: bool) -> Result<usize> {
+        let parsed = user_ips::parse_text(text);
+        if parsed.entries.is_empty() {
+            bail!("no importable entries");
+        }
+        if !parsed.invalid.is_empty() {
+            bail!("{} line(s) could not be parsed", parsed.invalid.len());
+        }
+        self.config.mutate(|config| {
+            if replace_all {
+                config.user_ips.clear();
+            }
+            for entry in &parsed.entries {
+                config
+                    .user_ips
+                    .insert(entry.host.clone(), entry.ips.clone());
+            }
+            Ok(())
+        })?;
+        Ok(parsed.entries.len())
+    }
+
+    pub fn export_user_ips_text(&self) -> String {
+        user_ips::to_text(&self.config.snapshot().user_ips)
+    }
+
+    /// A one-shot TLS probe of a user-entered address: TCP + a full handshake
+    /// carrying the host's real SNI, verified against the real certificate
+    /// chain. The classification is the route race's own, so the UI's verdict
+    /// words match the connection diagnostics (`cert_invalid` is the
+    /// SNI-filtered fingerprint, `tcp_timeout` the dead address).
+    pub async fn probe_user_ip(&self, host: &str, ip: IpAddr) -> serde_json::Value {
+        let timeout = Duration::from_millis(self.config.snapshot().advanced.ip_timeout_ms);
+        let sni = user_ips::probe_host_for(host);
+        match self
+            .tls
+            .probe(ip, 443, &sni, TlsMode::Direct, None, None, timeout)
+            .await
+        {
+            Ok(success) => json!({ "ok": true, "latencyMs": success.latency_ms }),
+            Err(error) => probe_failure_json(&error),
+        }
+    }
+
     pub fn update_config(&self, config: AppConfig) -> Result<()> {
         let current = self.config.snapshot();
         if self.is_started() {
@@ -1872,6 +2012,17 @@ impl HakimiRuntime {
         // this function returning does not close the window early.
         warmup.disarm();
     }
+}
+
+/// The offline-testable half of [`HakimiRuntime::probe_user_ip`]: every
+/// failure lands in the shared `FailureReason` vocabulary, so both UIs map
+/// one string to their verdict words.
+fn probe_failure_json(error: &crate::ip_tester::ConnectError) -> serde_json::Value {
+    json!({
+        "ok": false,
+        "reason": error.reason().as_str(),
+        "detail": error.detail(),
+    })
 }
 
 #[cfg(test)]
@@ -2558,5 +2709,168 @@ mod status_snapshot_tests {
 
         assert!(runtime.upstream.http1_hosts_match("only.example"));
         assert!(!runtime.upstream.http1_hosts_match("i.pximg.net"));
+    }
+}
+
+#[cfg(test)]
+mod user_ip_api_tests {
+    use super::*;
+    use crate::ip_tester::ConnectError;
+
+    fn runtime() -> (tempfile::TempDir, Arc<HakimiRuntime>) {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = HakimiRuntime::new(Some(dir.path().to_path_buf())).unwrap();
+        (dir, runtime)
+    }
+
+    // Oracle: user_ips_json — the same payload both UIs render.
+    #[test]
+    fn user_ip_crud_round_trips_and_derives_site_groups() {
+        let (dir, runtime) = runtime();
+        runtime
+            .set_user_ip(
+                "github.com",
+                vec!["140.82.121.3".parse().unwrap(), "140.82.121.4".parse().unwrap()],
+            )
+            .unwrap();
+        runtime
+            .set_user_ip("*.pximg.net", vec!["210.140.139.131".parse().unwrap()])
+            .unwrap();
+
+        let payload = runtime.user_ips_json();
+        assert_eq!(payload["hostCount"], 2);
+        assert_eq!(payload["ipCount"], 3);
+        let hosts = payload["hosts"].as_array().unwrap();
+        let github = hosts
+            .iter()
+            .find(|host| host["host"] == "github.com")
+            .expect("the github entry");
+        assert_eq!(github["group"], "github", "the exact key derives from the matcher");
+        assert_eq!(github["count"], 2);
+        let pximg = hosts
+            .iter()
+            .find(|host| host["host"] == "*.pximg.net")
+            .expect("the wildcard entry");
+        assert_eq!(
+            pximg["group"], "pixiv",
+            "a wildcard key derives its group from one synthetic subdomain"
+        );
+
+        // The table survives a restart through the config file.
+        let reloaded = HakimiRuntime::new(Some(dir.path().to_path_buf())).unwrap();
+        assert_eq!(reloaded.user_ips_json()["hostCount"], 2);
+
+        runtime.remove_user_ip("github.com").unwrap();
+        runtime.remove_user_ip("github.com").unwrap();
+        assert_eq!(runtime.user_ips_json()["hostCount"], 1);
+    }
+
+    // Oracle: the preview payload the import dialog renders before anything
+    // is written.
+    #[test]
+    fn import_preview_flags_replacements_and_reports_unparsable_lines() {
+        let (_dir, runtime) = runtime();
+        runtime
+            .set_user_ip("github.com", vec!["140.82.121.3".parse().unwrap()])
+            .unwrap();
+
+        let text = "# shared\n\
+                    github.com 1.1.1.1\n\
+                    *.pximg.net 2.2.2.2\n\
+                    just-a-word\n\
+                    example.org not-an-ip\n";
+        let preview = runtime.import_user_ips_preview(text);
+        assert_eq!(preview["entries"].as_array().unwrap().len(), 2);
+        assert_eq!(preview["newCount"], 1);
+        assert_eq!(preview["replaceCount"], 1);
+        assert_eq!(preview["invalid"].as_array().unwrap().len(), 2);
+        let github = preview["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["host"] == "github.com")
+            .unwrap();
+        assert_eq!(github["isNew"], false, "an existing host is a replacement");
+        assert_eq!(github["count"], 1, "the replacement's own list, not the old one");
+    }
+
+    #[test]
+    fn apply_import_rejects_invalid_lines_and_honours_replace_all() {
+        let (_dir, runtime) = runtime();
+        runtime
+            .set_user_ip("github.com", vec!["140.82.121.3".parse().unwrap()])
+            .unwrap();
+
+        let dirty = "github.com 1.1.1.1\nbroken-line ???\n";
+        assert!(
+            runtime.apply_imported_user_ips(dirty, false).is_err(),
+            "an import with unparsable lines must wait for a confirmed preview"
+        );
+        assert_eq!(
+            runtime.user_ips_json()["hosts"].as_array().unwrap()[0]["count"],
+            1,
+            "the rejected import must not touch the table"
+        );
+
+        let clean = "github.com 1.1.1.1\n*.pximg.net 2.2.2.2\n";
+        assert_eq!(runtime.apply_imported_user_ips(clean, false).unwrap(), 2);
+        assert_eq!(runtime.user_ips_json()["hostCount"], 2);
+
+        let single = "e-hentai.org 104.20.135.22\n";
+        assert_eq!(runtime.apply_imported_user_ips(single, true).unwrap(), 1);
+        let payload = runtime.user_ips_json();
+        let hosts = payload["hosts"].as_array().unwrap();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0]["host"], "e-hentai.org");
+    }
+
+    #[test]
+    fn import_preview_reports_the_end_state_total_and_the_cap() {
+        let (_dir, runtime) = runtime();
+        runtime
+            .set_user_ip("github.com", vec!["140.82.121.3".parse().unwrap()])
+            .unwrap();
+
+        // Replacing the only entry keeps the total at 1; the cap flag is off.
+        let preview = runtime.import_user_ips_preview("github.com 1.1.1.1\n");
+        assert_eq!(preview["totalAfter"], 1);
+        assert_eq!(preview["overLimit"], false);
+
+        // One new host of two addresses lands the total at 3.
+        let preview = runtime.import_user_ips_preview("a.example.org 1.1.1.1, 1.1.1.2\n");
+        assert_eq!(preview["totalAfter"], 3);
+        assert_eq!(preview["overLimit"], false);
+    }
+
+    // The export is the import format: phone and desktop exchange exactly
+    // these bytes over the clipboard.
+    #[test]
+    fn export_round_trips_through_import() {
+        let (_dir, runtime) = runtime();
+        runtime
+            .set_user_ip("github.com", vec!["140.82.121.3".parse().unwrap()])
+            .unwrap();
+        runtime
+            .set_user_ip("*.pximg.net", vec!["210.140.139.131".parse().unwrap()])
+            .unwrap();
+
+        let text = runtime.export_user_ips_text();
+        let other_dir = tempfile::tempdir().unwrap();
+        let other = HakimiRuntime::new(Some(other_dir.path().to_path_buf())).unwrap();
+        assert_eq!(other.apply_imported_user_ips(&text, false).unwrap(), 2);
+        assert_eq!(other.user_ips_json()["ipCount"], 2);
+    }
+
+    // Oracle: probe_failure_json — the verdict vocabulary both UIs display.
+    #[test]
+    fn probe_failures_speak_the_shared_reason_vocabulary() {
+        let refused = probe_failure_json(&ConnectError::TcpRefused);
+        assert_eq!(refused["ok"], false);
+        assert_eq!(refused["reason"], "tcp_refused");
+        assert_eq!(probe_failure_json(&ConnectError::TlsTimeout)["reason"], "tls_timeout");
+        assert_eq!(probe_failure_json(&ConnectError::TcpTimeout)["reason"], "tcp_timeout");
+        let cert = probe_failure_json(&ConnectError::CertInvalid("bad".into()));
+        assert_eq!(cert["reason"], "cert_invalid");
+        assert!(cert["detail"].as_str().unwrap().contains("certificate"));
     }
 }

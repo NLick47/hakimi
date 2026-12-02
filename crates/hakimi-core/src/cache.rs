@@ -643,7 +643,7 @@ impl CacheManager {
     /// The whole entry, not just the address: the cursor has to know *which
     /// source* produced the remembered address before it dials it (an address
     /// from the remote catalog is only valid while that catalog still serves
-    /// it for the domain — see `DecisionEngine::catalog_still_serves`).
+    /// it for the domain — see `DecisionEngine::route_still_serves`).
     pub fn route_hints(&self, domain: &str, max_age_days: i64) -> (bool, Option<LastGoodEntry>) {
         let now = now();
         let data = self.data.read();

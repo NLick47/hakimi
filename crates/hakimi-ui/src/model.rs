@@ -785,3 +785,71 @@ pub(crate) fn icon_key_for(id: &str) -> String {
         .map(|key| key.to_string())
         .unwrap_or_default()
 }
+
+/// One verdict from a 自定义 IP probe. `reason` is the shared `FailureReason`
+/// string, so every UI maps one vocabulary to its verdict words.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UserIpProbe {
+    pub ok: bool,
+    pub latency_ms: Option<u64>,
+    pub reason: Option<String>,
+}
+
+impl UserIpProbe {
+    /// The row's verdict words: 握手 + 延迟，或失败分类词。
+    pub fn verdict_label(&self) -> String {
+        if self.ok {
+            return match self.latency_ms {
+                Some(ms) => format!("✓ 握手 {ms}ms"),
+                None => "✓ 握手".to_string(),
+            };
+        }
+        let reason = self.reason.as_deref().unwrap_or("error");
+        format!("✗ {}", match reason {
+            "tcp_timeout" | "tls_timeout" => "超时",
+            "tcp_refused" => "拒绝",
+            "tcp_unreachable" => "不可达",
+            "tls_reset" => "重置",
+            "cert_invalid" => "证书不符",
+            other => return format!("✗ {other}"),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UserIpEntry {
+    pub host: String,
+    /// Address + last probe verdict; `None` means 未测.
+    pub ips: Vec<(String, Option<UserIpProbe>)>,
+    pub group: Option<String>,
+    pub warn: Option<String>,
+    pub open: bool,
+    /// Two-click delete: the first click arms the row.
+    pub armed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UserIpGroup {
+    /// Site id derived from the config matcher, or 未分组.
+    pub name: String,
+    pub open: bool,
+    pub entries: Vec<UserIpEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UserIpsPreviewEntry {
+    pub host: String,
+    pub count: usize,
+    pub dropped: usize,
+    pub is_new: bool,
+    pub warn: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UserIpsPreview {
+    pub entries: Vec<UserIpsPreviewEntry>,
+    pub invalid: usize,
+    pub new_count: usize,
+    pub replace_count: usize,
+    pub over_limit: bool,
+}

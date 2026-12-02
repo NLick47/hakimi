@@ -1,4 +1,4 @@
-//! Settings page: four sections (常规 / 网络 / 下载 / 数据与更新).
+//! Settings page: five sections (常规 / 网络 / 下载 / 数据与更新 / 自定义 IP).
 //! Port of the `page == 1` tree in app.slint. Text fields bind to draft
 //! signals and commit through `Action::SaveString` on Enter/focus loss; the
 //! field that owns `cfg-error-key` gets the red border.
@@ -12,12 +12,13 @@ use crate::view::common::{
     self, card, choice_pill, pill_button, pill_button_danger, row_line, site_badge, toggle_row,
 };
 
-const SECTIONS: [&str; 4] = ["常规", "网络", "下载", "数据与更新"];
-const SECTION_SUBTITLES: [&str; 4] = [
+const SECTIONS: [&str; 5] = ["常规", "网络", "下载", "数据与更新", "自定义 IP"];
+const SECTION_SUBTITLES: [&str; 5] = [
     "管理站点、证书和启动行为",
     "设置监听端口、加密 DNS、中继与远程目录",
     "GitHub 资产的镜像与并发下载",
     "导入导出配置、打开数据目录与检查更新",
+    "搜索、编辑并测试你维护的 IP 表",
 ];
 
 /// One invalid-flag signal per settings key, shared by the section builders.
@@ -1051,12 +1052,14 @@ pub fn view(s: UiSignals, tx: Sender<Action>) -> Element {
     let sec1 = section;
     let sec2 = section;
     let sec3 = section;
+    let sec4 = section;
     let pages = Element::stack()
         .fill()
         .child(section_general(s, tx.clone()).visible_when(move || sec0.get() == 0))
         .child(section_network(s, tx.clone()).visible_when(move || sec1.get() == 1))
         .child(section_downloads(s, tx.clone()).visible_when(move || sec2.get() == 2))
-        .child(section_data(s, tx.clone()).visible_when(move || sec3.get() == 3));
+        .child(section_data(s, tx.clone()).visible_when(move || sec3.get() == 3))
+        .child(section_user_ips(s, tx.clone()).visible_when(move || sec4.get() == 4));
 
     Element::col()
         .fill()
@@ -1091,4 +1094,401 @@ pub fn view(s: UiSignals, tx: Sender<Action>) -> Element {
                     ),
                 ),
         )
+}
+
+// -- section: 自定义 IP ----------------------------------------------------------
+
+fn user_ips_search_row(s: &UiSignals, tx: Sender<Action>) -> Element {
+    let search_signal = s.user_ips_search;
+    let search_tx = tx;
+    card(
+        Element::row()
+            .width_match()
+            .height(44)
+            .padding_xy(16, 0)
+            .cross(Align::Center)
+            .spacing(10)
+            .child(
+                Element::text_input(s.user_ips_search, "搜索域名或站点，回车过滤")
+                    .width(300)
+                    .height(30)
+                    .font_size(12.5)
+                    .corner(6.0)
+                    .on_commit(move |_| {
+                        let _ = search_tx.send(Action::UserIpSearch(search_signal.get()));
+                    }),
+            )
+            .child(
+                Element::label_signal(s.user_ips_hit)
+                    .font_size(11.0)
+                    .fg(theme::TEXT_MUTED),
+            )
+            .child(Element::flex_spacer()),
+    )
+    .width_match()
+}
+
+fn user_ip_group_card(group: crate::model::UserIpGroup, tx: Sender<Action>) -> Element {
+    let header_tx = tx.clone();
+    let mut col = Element::col().width_match();
+    let mut ok_count = 0usize;
+    let mut tested = 0usize;
+    for entry in &group.entries {
+        for (ip, probe) in &entry.ips {
+            let _ = ip;
+            if let Some(probe) = probe {
+                tested += 1;
+                if probe.ok {
+                    ok_count += 1;
+                }
+            }
+        }
+    }
+    let chevron = if group.open { "▾" } else { "▸" };
+    let summary = if tested > 0 {
+        format!("{}, {} 条", format_args!("✓{ok_count}"), group.entries.len())
+    } else {
+        format!("{} 条", group.entries.len())
+    };
+    let mut header = Element::row()
+        .width_match()
+        .height(40)
+        .padding_xy(14, 0)
+        .cross(Align::Center)
+        .spacing(8)
+        .child(Element::label(chevron).font_size(11.0).fg(theme::TEXT_MUTED))
+        .child(
+            Element::label(group.name.clone())
+                .font_size(13.0)
+                .font_weight(500)
+                .fg(theme::TEXT),
+        )
+        .child(Element::label(summary).font_size(11.0).fg(theme::TEXT_MUTED))
+        .child(Element::flex_spacer());
+    header = header
+        .clickable()
+        .on_click(move |_| {
+            let _ = header_tx.send(Action::UserIpToggleOpen(format!("ipg::{}", group.name)));
+        });
+    col = col.child(header);
+    if group.open {
+        for entry in &group.entries {
+            col = col.child(row_line());
+            col = col.child(user_ip_entry_rows(entry.clone(), tx.clone()));
+        }
+    }
+    card(col).width_match()
+}
+
+fn user_ip_entry_rows(entry: crate::model::UserIpEntry, tx: Sender<Action>) -> Element {
+    let open = entry.open;
+    let mut col = Element::col().width_match();
+    let mut head = Element::row()
+        .width_match()
+        .height(38)
+        .padding_xy(14, 0)
+        .cross(Align::Center)
+        .spacing(8)
+        .child(
+            Element::label(if open { "▾" } else { "▸" })
+                .font_size(10.0)
+                .fg(theme::TEXT_MUTED),
+        )
+        .child(
+            Element::label(entry.host.clone())
+                .font_size(12.5)
+                .font_weight(500)
+                .fg(theme::TEXT)
+                .font_family(theme::mono_font()),
+        )
+        .child(
+            Element::label(format!("{} IP", entry.ips.len()))
+                .font_size(10.5)
+                .fg(theme::TEXT_SOFT),
+        )
+        .child(Element::flex_spacer());
+    let head_tx = tx.clone();
+    let head_id = format!("ipe::{}", entry.host);
+    head = head.clickable().on_click(move |_| {
+        let _ = head_tx.send(Action::UserIpToggleOpen(head_id.clone()));
+    });
+    let armed_label = if entry.armed { "确认删除" } else { "删除条目" };
+    let armed_tx = tx.clone();
+    let armed_host = entry.host.clone();
+    head = head.child(
+        common::pill_button_danger(armed_label).on_click(move |_| {
+            let _ = armed_tx.send(Action::UserIpDelete(armed_host.clone()));
+        }),
+    );
+    col = col.child(head);
+    if open {
+        if let Some(warn) = &entry.warn {
+            col = col.child(
+                Element::label(warn.clone())
+                    .font_size(11.0)
+                    .fg(theme::WARN_BANNER_TEXT)
+                    .margin_xy(14, 0),
+            );
+        }
+        for (ip, probe) in &entry.ips {
+            let del_tx = tx.clone();
+            let del_host = entry.host.clone();
+            let del_ip = ip.clone();
+            let probe_label = match probe {
+                None => "未测".to_string(),
+                Some(probe) => probe.verdict_label(),
+            };
+            let probe_color = match probe {
+                Some(probe) if probe.ok => theme::OK,
+                Some(_) => theme::DANGER,
+                None => theme::TEXT_MUTED,
+            };
+            let mut row = Element::row()
+                .width_match()
+                .height(30)
+                .padding_xy(14, 0)
+                .cross(Align::Center)
+                .spacing(10)
+                .child(
+                    Element::label(ip.clone())
+                        .font_size(12.0)
+                        .fg(theme::TEXT_BODY)
+                        .font_family(theme::mono_font())
+                        .weight(1.0),
+                )
+                .child(
+                    Element::label(probe_label)
+                        .font_size(11.0)
+                        .fg(probe_color),
+                );
+            let test_tx = tx.clone();
+            let test_host = entry.host.clone();
+            let test_ip = ip.clone();
+            row = row.child(
+                common::text_button("测试", true).on_click(move |_| {
+                    let _ = test_tx.send(Action::UserIpProbe {
+                        host: test_host.clone(),
+                        ip: test_ip.clone(),
+                    });
+                }),
+            );
+            // clickable() is container-only: a fixed-size wrapper carries the
+            // hit target (the leaf itself rejects it in debug builds).
+            row = row.child(
+                Element::stack()
+                    .size(18, 18)
+                    .clickable()
+                    .on_click(move |_| {
+                        let _ = del_tx.send(Action::UserIpDeleteIp {
+                            host: del_host.clone(),
+                            ip: del_ip.clone(),
+                        });
+                    })
+                    .child(
+                        Element::label("×")
+                            .font_size(13.0)
+                            .fg(theme::TEXT_MUTED)
+                            .align(Align::Center),
+                    ),
+            );
+            col = col.child(row);
+        }
+    }
+    col
+}
+
+fn section_user_ips(s: UiSignals, tx: Sender<Action>) -> Element {
+    let list_tx = tx.clone();
+    let add_tx = tx.clone();
+    let add_open = s.user_ip_add_open;
+    let import_open = s.user_ip_import_open;
+    Element::col()
+        .width_match()
+        .spacing(12)
+        .child(user_ips_search_row(&s, tx.clone()))
+        .child(
+            Element::list_signal(s.user_ip_groups, |group| group.name.clone(), move |group| {
+                user_ip_group_card(group, list_tx.clone())
+            })
+            .max_height(430)
+            .width_match(),
+        )
+        .child(user_ip_add_form(&s, tx.clone()).visible_signal(add_open))
+        .child(
+            Element::row()
+                .width_match()
+                .cross(Align::Center)
+                .child(
+                    // clickable() is container-only: a fixed-size wrapper
+                    // carries the hit target.
+                    Element::stack()
+                        .size(96, 28)
+                        .clickable()
+                        .on_click(move |_| {
+                            let _ = add_tx.send(Action::UserIpAddOpen(true));
+                        })
+                        .child(
+                            Element::label("＋ 添加条目")
+                                .font_size(13.0)
+                                .fg(theme::ACCENT)
+                                .align(Align::Center),
+                        ),
+                )
+                .child(Element::flex_spacer())
+                .child(pill_button("导入 / 导出").on_click(move |_| {
+                    let _ = tx.send(Action::UserIpImportOpen(!import_open.get()));
+                })),
+        )
+}
+
+fn user_ip_add_form(s: &UiSignals, tx: Sender<Action>) -> Element {
+    // No on_commit on either field: windui fires it on focus loss as well as
+    // Enter, so moving from the host to the IP box would save an empty draft.
+    // Only the explicit 保存并测试 button commits.
+    let save_tx = tx.clone();
+    let save_host = s.user_ip_add_host;
+    let save_ips = s.user_ip_add_ips;
+    let cancel_tx = tx.clone();
+    card(
+        Element::col()
+            .width_match()
+            .spacing(8)
+            .child(
+                Element::text_input(s.user_ip_add_host, "域名（精确或 *.后缀）")
+                    .width_match()
+                    .height(30)
+                    .font_size(12.5)
+                    .corner(6.0),
+            )
+            .child(
+                Element::text_input(s.user_ip_add_ips, "IP 列表（逗号、空格或换行分隔）")
+                    .width_match()
+                    .height(64)
+                    .font_size(12.0)
+                    .corner(6.0)
+                    .multiline(),
+            )
+            .child(
+                Element::row()
+                    .width_match()
+                    .cross(Align::Center)
+                    .child(Element::flex_spacer())
+                    .child(common::text_button("取消", false).on_click(move |_| {
+                        let _ = cancel_tx.send(Action::UserIpAddOpen(false));
+                    }))
+                    .child(pill_button("保存并测试").on_click(move |_| {
+                        let _ = save_tx.send(Action::UserIpSave {
+                            host: save_host.get().trim().to_string(),
+                            ips: save_ips.get(),
+                        });
+                    })),
+            ),
+    )
+    .width_match()
+}
+
+/// The import/export dialog. Opens carrying the current table (the desktop
+/// has no clipboard access, so select-all in this box is the export path);
+/// edits re-preview through `Action::UserIpImportText` on Enter/focus loss.
+pub fn user_ip_import_overlay(s: UiSignals, tx: Sender<Action>) -> Element {
+    let scrim_tx = tx.clone();
+    let text_tx = tx.clone();
+    let text_signal = s.user_ip_import_text;
+    let cancel_tx = tx.clone();
+    let replace_signal = s.user_ip_import_replace;
+    let apply_tx = tx.clone();
+    let preview = s.user_ip_import_preview;
+    let panel = Element::col()
+        .width(540)
+        .max_height(500)
+        .spacing(10)
+        .padding(18)
+        .corner(12.0)
+        .bg(theme::CARD_BG)
+        .child(
+            Element::label("导入 / 导出")
+                .font_size(14.0)
+                .font_weight(500)
+                .fg(theme::TEXT),
+        )
+        .child(
+            Element::label("一行一条：域名 IP1, IP2 · # 开头为注释 · 桌面无剪贴板，复制即导出")
+                .font_size(11.0)
+                .fg(theme::TEXT_SOFT),
+        )
+        .child(
+            Element::text_input(s.user_ip_import_text, "github.com 140.82.121.3")
+                .width_match()
+                .height(150)
+                .font_size(12.0)
+                .corner(8.0)
+                .multiline()
+                .on_commit(move |_| {
+                    let _ = text_tx.send(Action::UserIpImportText(text_signal.get()));
+                }),
+        )
+        .child(
+            Element::label_signal(preview.map(|preview| match preview {
+                None => String::new(),
+                Some(preview) => {
+                    let mut lines = if preview.over_limit {
+                        format!(
+                            "新增 {} · 替换 {} · 超出 4096 上限，应用会被拒绝",
+                            preview.new_count, preview.replace_count
+                        )
+                    } else if preview.invalid > 0 {
+                        format!(
+                            "新增 {} · 替换 {} · {} 行无法解析",
+                            preview.new_count, preview.replace_count, preview.invalid
+                        )
+                    } else {
+                        format!("新增 {} · 替换 {}", preview.new_count, preview.replace_count)
+                    };
+                    // Node-unique verdicts must reach the operator before the
+                    // apply, exactly like the add form's inline warning.
+                    for entry in &preview.entries {
+                        if let Some(warn) = &entry.warn {
+                            lines.push_str(&format!("\n⚠ {}: {}", entry.host, warn));
+                        }
+                    }
+                    lines
+                }
+            }))
+            .font_size(11.5)
+            .fg(theme::TEXT_SOFT),
+        )
+        .child(
+            Element::row()
+                .width_match()
+                .cross(Align::Center)
+                .spacing(8)
+                .child(Element::checkbox("", s.user_ip_import_replace))
+                .child(
+                    Element::label("清空现有条目后导入（整表替换）")
+                        .font_size(12.0)
+                        .fg(theme::TEXT_BODY),
+                )
+                .child(Element::flex_spacer())
+                .child(common::text_button("取消", false).on_click(move |_| {
+                    let _ = cancel_tx.send(Action::UserIpImportOpen(false));
+                }))
+                .child(pill_button("确认导入").on_click(move |_| {
+                    let _ = apply_tx.send(Action::UserIpImportApply {
+                        replace_all: replace_signal.get(),
+                    });
+                })),
+        );
+    Element::stack()
+        .fill()
+        .visible_signal(s.user_ip_import_open)
+        .child(
+            Element::stack()
+                .fill()
+                .bg(theme::SCRIM)
+                .clickable()
+                .on_click(move |_| {
+                    let _ = scrim_tx.send(Action::UserIpImportOpen(false));
+                }),
+        )
+        .child(panel.align(Align::Center))
 }

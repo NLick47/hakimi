@@ -33,6 +33,7 @@ impl fmt::Display for TlsMode {
 #[serde(rename_all = "kebab-case")]
 pub enum IpSource {
     Cache,
+    User,
     Remote,
     Doh,
     DohCache,
@@ -42,6 +43,7 @@ impl IpSource {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Cache => "cache",
+            Self::User => "user",
             Self::Remote => "remote",
             Self::Doh => "doh",
             Self::DohCache => "doh-cache",
@@ -252,6 +254,8 @@ mod tests {
             serde_json::to_string(&IpSource::DohCache).unwrap(),
             "\"doh-cache\""
         );
+        assert_eq!(serde_json::to_string(&IpSource::User).unwrap(), "\"user\"");
+        assert_eq!(IpSource::User.as_str(), "user");
         assert_eq!(
             serde_json::to_string(&FailureReason::CertInvalid).unwrap(),
             "\"cert_invalid\""

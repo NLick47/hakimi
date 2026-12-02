@@ -16,7 +16,7 @@ import android.widget.TextView
 import com.hakimi.probe.R
 
 /** A rounded, edge-to-edge bottom sheet built from framework views only. */
-class Sheet(
+open class Sheet(
     context: Context,
     title: String? = null,
     subtitle: String? = null,
@@ -37,6 +37,13 @@ class Sheet(
         isFillViewport = false
         isVerticalScrollBarEnabled = false
         overScrollMode = View.OVER_SCROLL_NEVER
+    }
+
+    /// Full re-renders reset scroll; callers save and restore around them.
+    fun scrollOffset(): Int = scroll.scrollY
+
+    fun scrollTo(offset: Int) {
+        scroll.post { scroll.smoothScrollTo(0, offset) }
     }
 
     // The dialog window spans the whole screen so an outside tap is consumed

@@ -47,6 +47,7 @@ pub mod runtime;
 pub mod status;
 pub mod strategy;
 pub mod system_proxy;
+pub mod user_ips;
 pub mod util;
 
 pub use config::{AppConfig, DomainRule, GroupConfig, RouteAttempt, RoutePolicy};

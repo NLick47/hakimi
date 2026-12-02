@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::domain::{normalize_hostname, DomainMatcher, DomainPattern};
 use crate::paths::Paths;
 use crate::strategy::TlsMode;
+use crate::user_ips::{canonicalize_entries, validate_entries, UserIpTable};
 use crate::util::{atomic_write_json, decode_key_material, now, read_json};
 
 mod migrate;
@@ -53,6 +54,12 @@ pub struct AppConfig {
     /// Monotonic local catalog revision. Incremented when accepted remote IP catalog content
     /// changes; cached IPs remember the revision that produced them.
     pub catalog_version: u64,
+    /// The user-maintained IP table: host pattern -> ordered addresses.
+    /// Candidates from here rank ahead of the remote catalog's for the same
+    /// name; the catalog itself keeps racing behind them. Serialized as
+    /// `userIps`; an empty table writes nothing so old files stay clean.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub user_ips: BTreeMap<String, Vec<IpAddr>>,
     pub advanced: AdvancedConfig,
     pub log: LogConfig,
     /// Shape version of this file. Missing on old files (reads as 0);
@@ -74,6 +81,7 @@ impl Default for AppConfig {
             groups: default_groups(),
             group_index: HashMap::new(),
             catalog_version: 0,
+            user_ips: BTreeMap::new(),
             advanced: AdvancedConfig::default(),
             log: LogConfig::default(),
             schema_version: migrate::SCHEMA_VERSION,
@@ -1017,7 +1025,7 @@ pub fn default_groups() -> Vec<GroupConfig> {
         ),
         group(
             "gmail",
-            "Gmail",
+            "谷歌邮箱",
             vec![
                 DomainRule::routed(
                     "accounts.google.com",
@@ -1051,7 +1059,7 @@ pub fn default_groups() -> Vec<GroupConfig> {
         ),
         group(
             "chrome-web-store",
-            "Chrome Web Store",
+            "谷歌应用商店",
             vec![
                 DomainRule::routed(
                     "chromewebstore.google.com",
@@ -1140,6 +1148,7 @@ impl AppConfig {
                 };
             }
         }
+        canonicalize_entries(&mut self.user_ips);
         // Rebuild the group index. A duplicated id keeps the first group, the
         // same one a linear scan would have found.
         self.group_index =
@@ -1465,6 +1474,8 @@ impl AppConfig {
             bail!("more than {MAX_TOTAL_DOMAINS} domains across all groups");
         }
 
+        validate_entries(&self.user_ips, crate::hooks::allow_private_catalog_ips())?;
+
         if !matches!(
             self.log.level.to_ascii_lowercase().as_str(),
             "trace" | "debug" | "info" | "warn" | "error" | "off"
@@ -1594,6 +1605,15 @@ struct Inner {
     /// (every new connection) never deep-clones the whole configuration.
     config: Arc<AppConfig>,
     matcher: Arc<DomainMatcher>,
+    user_table: Arc<UserIpTable>,
+}
+
+/// The three derived routing inputs, read under one lock so a poller can
+/// never pair a config with a matcher or user table from another revision.
+pub struct RoutingSnapshot {
+    pub config: Arc<AppConfig>,
+    pub matcher: Arc<DomainMatcher>,
+    pub user_ips: Arc<UserIpTable>,
 }
 
 /// One entry of a fake-SNI candidate list, normalized the way the dialer wants
@@ -1781,11 +1801,13 @@ impl ConfigManager {
             }
         }
         let matcher = Arc::new(config.matcher()?);
+        let user_table = Arc::new(UserIpTable::new(&config.user_ips));
         Ok(Self {
             path,
             inner: RwLock::new(Inner {
                 config: Arc::new(config),
                 matcher,
+                user_table,
             }),
             write_gate: Mutex::new(()),
             revision: AtomicU64::new(1),
@@ -1827,17 +1849,26 @@ impl ConfigManager {
         Arc::clone(&self.inner.read().matcher)
     }
 
-    /// Snapshot the config and matcher under one read lock. Routing needs both
-    /// on every cold connection; taking the lock twice is unnecessary.
-    pub fn snapshot_and_matcher(&self) -> (Arc<AppConfig>, Arc<DomainMatcher>) {
+    pub fn user_ips(&self) -> Arc<UserIpTable> {
+        Arc::clone(&self.inner.read().user_table)
+    }
+
+    /// Snapshot the routing inputs under one read lock. Routing needs all
+    /// three on every cold connection; taking the lock twice is unnecessary.
+    pub fn routing_snapshot(&self) -> RoutingSnapshot {
         let inner = self.inner.read();
-        (Arc::clone(&inner.config), Arc::clone(&inner.matcher))
+        RoutingSnapshot {
+            config: Arc::clone(&inner.config),
+            matcher: Arc::clone(&inner.matcher),
+            user_ips: Arc::clone(&inner.user_table),
+        }
     }
 
     pub fn update(&self, mut config: AppConfig) -> Result<()> {
         config.canonicalize();
         config.validate()?;
         let matcher = Arc::new(config.matcher()?);
+        let user_table = Arc::new(UserIpTable::new(&config.user_ips));
         // One writer at a time, so disk order and memory order agree. Readers
         // are not gated: they keep using the previous snapshot until the swap.
         let _gate = self.write_gate.lock();
@@ -1846,6 +1877,7 @@ impl ConfigManager {
         let mut guard = self.inner.write();
         guard.config = Arc::new(config);
         guard.matcher = matcher;
+        guard.user_table = user_table;
         // Publish the revision while the new config is still write-locked, so
         // `snapshot_with_revision` can never pair a new config with an old
         // revision (or vice versa).
@@ -1871,11 +1903,13 @@ impl ConfigManager {
         config.canonicalize();
         config.validate()?;
         let matcher = Arc::new(config.matcher()?);
+        let user_table = Arc::new(UserIpTable::new(&config.user_ips));
         atomic_write_json(&self.path, &sanitized_persisted_value(&config))?;
         {
             let mut guard = self.inner.write();
             guard.config = Arc::new(config.clone());
             guard.matcher = matcher;
+            guard.user_table = user_table;
             self.revision.fetch_add(1, Ordering::Relaxed);
             self.revision_watch
                 .send_replace(self.revision.load(Ordering::Relaxed));
@@ -3301,5 +3335,122 @@ mod tests {
             corrupt,
             "the original config must be left untouched for manual recovery"
         );
+    }
+
+    fn user_ips_manager() -> (tempfile::TempDir, Paths, ConfigManager) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        paths.ensure().unwrap();
+        let manager = ConfigManager::load_or_create(&paths).unwrap();
+        (dir, paths, manager)
+    }
+
+    fn sample_user_ips() -> BTreeMap<String, Vec<IpAddr>> {
+        BTreeMap::from([(
+            "github.com".to_string(),
+            vec![
+                IpAddr::V4(std::net::Ipv4Addr::new(140, 82, 121, 3)),
+                IpAddr::V4(std::net::Ipv4Addr::new(140, 82, 121, 4)),
+            ],
+        )])
+    }
+
+    // Oracle: the file bytes on disk and a reloaded manager — what survives a
+    // restart is the behavior that matters, not the in-memory snapshot.
+    #[test]
+    fn user_ips_persist_across_a_reload() {
+        let (_dir, paths, manager) = user_ips_manager();
+        manager
+            .mutate(|config| {
+                config.user_ips = sample_user_ips();
+                Ok(())
+            })
+            .unwrap();
+
+        let on_disk = std::fs::read_to_string(paths.config_file()).unwrap();
+        assert!(on_disk.contains("\"userIps\""), "{on_disk}");
+
+        let reloaded = ConfigManager::load_or_create(&paths).unwrap();
+        assert_eq!(reloaded.snapshot().user_ips, sample_user_ips());
+        let table = reloaded.user_ips();
+        assert_eq!(table.host_count(), 1);
+        assert!(table.lookup_normalized("github.com").is_some());
+    }
+
+    #[test]
+    fn an_empty_user_table_writes_nothing_to_disk() {
+        let (_dir, paths, _manager) = user_ips_manager();
+        let on_disk = std::fs::read_to_string(paths.config_file()).unwrap();
+        assert!(!on_disk.contains("userIps"), "{on_disk}");
+    }
+
+    // Performance invariant, stated behaviorally: reads share one table and
+    // never rebuild it; only a mutation swaps in a new one.
+    #[test]
+    fn the_user_table_is_shared_across_reads_and_rebuilt_on_mutation() {
+        let (_dir, _paths, manager) = user_ips_manager();
+        let first = manager.user_ips();
+        let second = manager.user_ips();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "reads must hand out the same table, not rebuild it"
+        );
+
+        manager
+            .mutate(|config| {
+                config.user_ips = sample_user_ips();
+                Ok(())
+            })
+            .unwrap();
+        let third = manager.user_ips();
+        assert!(!Arc::ptr_eq(&first, &third));
+        assert!(third.lookup_normalized("github.com").is_some());
+    }
+
+    // The catalog refresh path writes the config (`set_catalog_version`); it
+    // must leave the user's table exactly as it was.
+    #[test]
+    fn a_catalog_version_write_keeps_user_ips() {
+        let (_dir, _paths, manager) = user_ips_manager();
+        manager
+            .mutate(|config| {
+                config.user_ips = sample_user_ips();
+                Ok(())
+            })
+            .unwrap();
+        manager.set_catalog_version(7).unwrap();
+
+        assert_eq!(manager.snapshot().user_ips, sample_user_ips());
+        assert_eq!(manager.snapshot().catalog_version, 7);
+        assert!(manager.user_ips().lookup_normalized("github.com").is_some());
+    }
+
+    // `update` is the whole-config replace path (the desktop FFI's
+    // updateConfig); the table must swap with it, not only through `mutate`.
+    #[test]
+    fn update_swaps_the_user_table_too() {
+        let (_dir, _paths, manager) = user_ips_manager();
+        let mut next = manager.snapshot().as_ref().clone();
+        next.user_ips = sample_user_ips();
+        manager.update(next).unwrap();
+
+        let table = manager.user_ips();
+        assert!(table.lookup_normalized("github.com").is_some());
+        assert_eq!(manager.snapshot().user_ips, sample_user_ips());
+    }
+
+    #[test]
+    fn a_hand_edited_user_table_that_fails_validation_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path());
+        paths.ensure().unwrap();
+        std::fs::write(
+            paths.config_file(),
+            r#"{"userIps":{"lab.local":["127.0.0.1"]}}"#,
+        )
+        .unwrap();
+        let result = ConfigManager::load_or_create(&paths);
+        let error = result.err().expect("non-routable user IPs must not load");
+        assert!(error.to_string().contains("non-routable"), "{error}");
     }
 }
