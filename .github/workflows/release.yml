@@ -116,13 +116,16 @@ jobs:
     needs: prepare
     runs-on: windows-latest
     env:
-      # aws-lc-rs needs NASM on Windows. Use its checked-in prebuilt objects
-      # instead of installing an assembler on the runner.
-      AWS_LC_SYS_PREBUILT_NASM: "1"
       # Link the VC runtime statically so the zip is a self-contained exe.
       RUSTFLAGS: "-C target-feature=+crt-static"
     steps:
       - uses: actions/checkout@v7
+
+      - name: Install NASM
+        shell: powershell
+        run: |
+          choco install nasm -y
+          echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - uses: dtolnay/rust-toolchain@nightly
         with:
@@ -141,6 +144,12 @@ jobs:
       - name: Build desktop UI
         shell: bash
         run: bash ./scripts/build-desktop.sh
+
+      - name: Report exe size
+        shell: bash
+        run: |
+          bytes=$(wc -c < target/desktop/hakimi-ui.exe | tr -d '[:space:]')
+          echo "hakimi-ui.exe bytes: $bytes"
 
       - name: Package zip
         shell: bash
