@@ -14,9 +14,12 @@ cd "$(dirname "$0")/.."
 profile="desktop-release"
 target="${HAKIMI_TARGET:-}"
 
+export CARGO_UNSTABLE_PANIC_IMMEDIATE_ABORT=true
+
 args=(
     +nightly
     build
+    --config 'profile.desktop-release.panic="immediate-abort"'
     -Z build-std=std,panic_abort
     -Z build-std-features=optimize_for_size
     --profile "$profile"
