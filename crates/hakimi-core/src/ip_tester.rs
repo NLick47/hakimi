@@ -126,12 +126,20 @@ impl TlsContext {
         // filtered SNI as `tcp_timeout`: the address had answered, only the
         // handshake stalled, and the operator was pointed at the wrong layer.
         let tcp = Self::open_tcp_with(ip, port, tcp_phase_budget(timeout)).await?;
+        let tcp_ms = started.elapsed().as_millis() as u64;
         let stream = tokio::time::timeout(
             tls_phase_budget(timeout, started.elapsed()),
             self.handshake_with_verify(tcp, domain, mode, sni, ech, verify, false),
         )
         .await
         .map_err(|_| ConnectError::TlsTimeout)??;
+        tracing::debug!(
+            ip = %ip,
+            mode = %mode,
+            tcp_ms,
+            tls_ms = started.elapsed().as_millis() as u64 - tcp_ms,
+            "probe connected"
+        );
         let alpn = stream
             .get_ref()
             .1

@@ -1811,6 +1811,8 @@ impl RouteConnector {
             Result(PlanAttempt),
         }
 
+        let started_at = Instant::now();
+        let mut dials = 0usize;
         let mut gate = IpGate::new();
         let mut pending: FuturesUnordered<PlanFuture> = FuturesUnordered::new();
         // Reused across the turns of the race loop: most turns find no plan
@@ -1832,6 +1834,7 @@ impl RouteConnector {
         // longer hold the request for its full timeout before fallback.
         if let Some(plan) = cached_plan {
             if let Some(plan) = gate.admit((*plan).clone()) {
+                dials += 1;
                 launch(
                     self,
                     &mut pending,
@@ -1852,6 +1855,7 @@ impl RouteConnector {
             let window = RACE_SIZE.saturating_sub(pending.len());
             gate.drain_ready(window, &mut ready);
             for plan in ready.drain(..) {
+                dials += 1;
                 launch(
                     self,
                     &mut pending,
@@ -1863,6 +1867,13 @@ impl RouteConnector {
                 );
             }
             if exhausted && pending.is_empty() && gate.is_idle() {
+                tracing::debug!(
+                    domain = %cursor.domain(),
+                    dials,
+                    discarded = gate.discarded(),
+                    elapsed_ms = started_at.elapsed().as_millis() as u64,
+                    "route discovery failed"
+                );
                 return Err(discovery_failure_detail(&mut cursor, gate.discarded()));
             }
 
@@ -1885,6 +1896,7 @@ impl RouteConnector {
                     // The gate decides whether this plan may dial now, has to
                     // wait for its address' probe, or is already moot.
                     if let Some(plan) = gate.admit(plan) {
+                        dials += 1;
                         let delay = match first_start {
                             None => {
                                 first_start = Some(Instant::now());
@@ -1910,13 +1922,22 @@ impl RouteConnector {
                 Event::Plan(None) => exhausted = true,
                 Event::Result(result) => match result {
                     Ok((plan, io, latency)) => {
+                        tracing::debug!(
+                            domain = %plan.domain,
+                            dials,
+                            discarded = gate.discarded(),
+                            elapsed_ms = started_at.elapsed().as_millis() as u64,
+                            ip = %plan.ip,
+                            mode = %plan.mode,
+                            "route discovery succeeded"
+                        );
                         cursor.note_success(plan.clone(), latency);
                         // Dropping `pending` cancels the losing handshakes mid-flight.
                         return Ok((plan, io));
                     }
-                    Err((plan, reason, detail)) => {
+                    Err((plan, reason, detail, latency)) => {
                         self.engine.forget_plan(&plan.domain, plan.port, plan.tls);
-                        cursor.note_failure(&plan, reason, detail);
+                        cursor.note_failure(&plan, reason, detail, Some(latency));
                         // An address-level failure retires every variant that
                         // has not started yet, instead of dialling each one for
                         // a full timeout against a silent address.
@@ -1952,6 +1973,14 @@ impl RouteConnector {
         let tcp = TlsContext::open_tcp(plan.ip, plan.port, tcp_phase_budget(timeout))
             .await
             .map_err(|error| {
+                tracing::debug!(
+                    ip = %plan.ip,
+                    mode = %plan.mode,
+                    sni = ?plan.sni,
+                    tcp_ms = started.elapsed().as_millis() as u64,
+                    reason = %error.reason(),
+                    "upstream tcp failed"
+                );
                 (
                     error.reason(),
                     format!("connecting to {address}: {error}"),
@@ -1964,6 +1993,7 @@ impl RouteConnector {
             });
         }
 
+        let tcp_ms = started.elapsed().as_millis() as u64;
         let remaining = tls_phase_budget(timeout, started.elapsed());
         let result = tokio::time::timeout(
             remaining,
@@ -1980,17 +2010,44 @@ impl RouteConnector {
         .await;
         match result {
             Ok(Ok(stream)) => {
+                tracing::debug!(
+                    ip = %plan.ip,
+                    mode = %plan.mode,
+                    tcp_ms,
+                    tls_ms = started.elapsed().as_millis() as u64 - tcp_ms,
+                    "upstream connected"
+                );
                 let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
                 Ok(PooledIo {
                     io: Transport::Tls(Box::new(stream)),
                     h2,
                 })
             }
-            Ok(Err(error)) => Err((error.reason(), error.detail())),
-            Err(_) => Err((
-                FailureReason::TlsTimeout,
-                format!("TLS handshake with {address} timed out"),
-            )),
+            Ok(Err(error)) => {
+                tracing::debug!(
+                    ip = %plan.ip,
+                    mode = %plan.mode,
+                    sni = ?plan.sni,
+                    tcp_ms,
+                    tls_ms = started.elapsed().as_millis() as u64 - tcp_ms,
+                    reason = %error.reason(),
+                    "upstream handshake failed after TCP connected"
+                );
+                Err((error.reason(), error.detail()))
+            }
+            Err(_) => {
+                tracing::debug!(
+                    ip = %plan.ip,
+                    mode = %plan.mode,
+                    sni = ?plan.sni,
+                    tcp_ms,
+                    "upstream handshake stalled after TCP connected"
+                );
+                Err((
+                    FailureReason::TlsTimeout,
+                    format!("TLS handshake with {address} timed out"),
+                ))
+            }
         }
     }
 
@@ -2122,7 +2179,8 @@ fn discovery_failure_detail(cursor: &mut RouteCursor, discarded: usize) -> Strin
 }
 
 /// One plan attempt inside a cold-route race.
-type PlanAttempt = Result<(Arc<ConnectPlan>, PooledIo, u64), (ConnectPlan, FailureReason, String)>;
+type PlanAttempt =
+    Result<(Arc<ConnectPlan>, PooledIo, u64), (ConnectPlan, FailureReason, String, u64)>;
 type PlanFuture = Pin<Box<dyn Future<Output = PlanAttempt> + Send>>;
 
 /// Start one plan as a race member.
@@ -2147,9 +2205,10 @@ fn launch(
             }
         }
         let started = Instant::now();
+        let elapsed = || started.elapsed().as_millis() as u64;
         match this.connect_plan(&plan, force_http1, timeout).await {
-            Ok(io) => Ok((Arc::new(plan), io, started.elapsed().as_millis() as u64)),
-            Err((reason, detail)) => Err((plan, reason, detail)),
+            Ok(io) => Ok((Arc::new(plan), io, elapsed())),
+            Err((reason, detail)) => Err((plan, reason, detail, elapsed())),
         }
     }));
 }

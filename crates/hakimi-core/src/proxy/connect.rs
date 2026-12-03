@@ -409,7 +409,7 @@ pub(super) async fn race_tcp_plans(
     // a stalled DoH expansion on itself.
     let deadline = tokio::time::Instant::now() + (timeout + doh_budget) * 2;
     type RaceResult =
-        Result<(Arc<ConnectPlan>, TcpStream, u64), (Arc<ConnectPlan>, FailureReason, String)>;
+        Result<(Arc<ConnectPlan>, TcpStream, u64), (Arc<ConnectPlan>, FailureReason, String, u64)>;
     enum Event {
         Plan(Option<Arc<ConnectPlan>>),
         Result(RaceResult),
@@ -442,11 +442,13 @@ pub(super) async fn race_tcp_plans(
                     failed_plan,
                     FailureReason::TcpRefused,
                     format!("connecting to {address} failed: {error}"),
+                    started.elapsed().as_millis() as u64,
                 )),
                 Err(_) => Err((
                     failed_plan,
                     FailureReason::TcpTimeout,
                     format!("connecting to {address} timed out"),
+                    started.elapsed().as_millis() as u64,
                 )),
             }
         }));
@@ -507,11 +509,13 @@ pub(super) async fn race_tcp_plans(
                             plan,
                             FailureReason::TcpRefused,
                             format!("connecting to {address} failed: {error}"),
+                            started.elapsed().as_millis() as u64,
                         )),
                         Err(_) => Err((
                             plan,
                             FailureReason::TcpTimeout,
                             format!("connecting to {address} timed out"),
+                            started.elapsed().as_millis() as u64,
                         )),
                     }
                 }));
@@ -519,9 +523,9 @@ pub(super) async fn race_tcp_plans(
             Event::Plan(None) => exhausted = true,
             Event::Result(result) => match result {
                 Ok((plan, stream, latency)) => return Some((plan, stream, latency)),
-                Err((plan, reason, detail)) => {
+                Err((plan, reason, detail, latency)) => {
                     cursor.forget_plan(&plan);
-                    cursor.note_failure(&plan, reason, detail);
+                    cursor.note_failure(&plan, reason, detail, Some(latency));
                     // Same rule as the pooled race: once a candidate has
                     // failed, the fallback is no longer speculative and should
                     // not wait for the rest of the initial hedge window.

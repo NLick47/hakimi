@@ -22,6 +22,7 @@ use super::cursor::{Route, RouteCursor};
 use super::plan::{ConnectPlan, DecisionOutcome, Prober};
 use super::score::{IpOutcome, IpScore, IP_SCORE_CAP, IP_SCORE_PRUNE_TO, UNSEEN_RANK};
 use super::types::{Candidate, DohExpansion, EARLY_DOH_AFTER};
+use super::verdict::AddressVerdicts;
 
 pub struct DecisionEngine {
     pub config: Arc<ConfigManager>,
@@ -145,30 +146,6 @@ fn plan_cache_domain(domain: &str) -> std::borrow::Cow<'_, str> {
         std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
     } else {
         std::borrow::Cow::Borrowed(trimmed)
-    }
-}
-
-/// Addresses retired during one serial route discovery.
-///
-/// The pooled race keeps the same verdict in `IpGate`, including the queued
-/// variants and the "an address that answered is open for its other variants"
-/// state. A serial probe needs none of that: it never has two plans of one
-/// address in flight, so the whole policy collapses to "this address is dead".
-#[derive(Default)]
-struct DeadAddresses(std::collections::HashSet<IpAddr>);
-
-impl DeadAddresses {
-    fn contains(&self, ip: IpAddr) -> bool {
-        self.0.contains(&ip)
-    }
-
-    /// Record a failure verdict. Only an address-level failure retires the IP;
-    /// a stalled or rejected handshake proves the address answered and leaves
-    /// its other variants eligible.
-    fn record(&mut self, ip: IpAddr, reason: FailureReason) {
-        if reason.is_ip_level() {
-            self.0.insert(ip);
-        }
     }
 }
 
@@ -334,17 +311,8 @@ impl DecisionEngine {
         match self.route_inner(domain, port, tls, true, only_ip) {
             Route::Bypass(outcome) | Route::Blocked(outcome) => outcome,
             Route::Group(mut cursor) => {
-                // A serial probe has to apply the same address verdict the
-                // pooled race applies through `IpGate`: once the TCP handshake
-                // failed, no other (mode, SNI) variant on that address can
-                // succeed, and dialling each of them only spends one full
-                // timeout per variant. The rule itself lives in
-                // `FailureReason::is_ip_level`, so the two paths cannot drift.
-                //
-                // This is deliberately local to the serial caller: the race
-                // cannot use it because its plans are already in flight when
-                // the first verdict arrives.
-                let mut dead = DeadAddresses::default();
+                // The same verdict the race uses.
+                let mut verdicts = AddressVerdicts::default();
                 let mut skipped = 0usize;
                 loop {
                     let Some(plan) = cursor.next_plan().await else {
@@ -360,10 +328,12 @@ impl DecisionEngine {
                             .cloned()
                             .unwrap_or_else(|| self.internal_failure(domain));
                     };
-                    if dead.contains(plan.ip) {
+                    if verdicts.is_retired(plan.ip) {
                         skipped += 1;
                         continue;
                     }
+                    verdicts.begin(plan.ip);
+                    let attempt_started = std::time::Instant::now();
                     let result = if plan.tls {
                         self.prober
                             .probe_tls(
@@ -384,8 +354,13 @@ impl DecisionEngine {
                     match result {
                         Ok(latency_ms) => return cursor.note_success(Arc::new(plan), latency_ms),
                         Err(error) => {
-                            dead.record(plan.ip, error.reason());
-                            cursor.note_failure(&plan, error.reason(), error.detail());
+                            verdicts.failed(plan.ip, error.reason());
+                            cursor.note_failure(
+                                &plan,
+                                error.reason(),
+                                error.detail(),
+                                Some(attempt_started.elapsed().as_millis() as u64),
+                            );
                         }
                     }
                 }
@@ -529,7 +504,7 @@ impl DecisionEngine {
         // The cursor keeps an index into this immutable config snapshot, so a
         // new connection does not clone the whole group (and all its domains).
         let user = user_ips.lookup_normalized(&normalized).cloned();
-        let mut cursor = RouteCursor::new(
+        let cursor = RouteCursor::new(
             self.clone(),
             normalized.into_owned(),
             port,
@@ -538,11 +513,8 @@ impl DecisionEngine {
             rule_index,
             config,
             user,
-            !probing,
+            only_ip,
         );
-        if let Some(ip) = only_ip {
-            cursor.restrict_to_ip(ip);
-        }
         Route::Group(Box::new(cursor))
     }
 
@@ -1099,6 +1071,7 @@ impl DecisionEngine {
     /// may no longer exist.
     pub fn on_network_change(&self) {
         self.forget_all_plans();
+        self.cache.clear_route_modes();
         self.clear_route_rejections();
         self.ip_rejections.write().clear();
         self.sni_rejections.write().clear();
@@ -1805,6 +1778,7 @@ impl DecisionEngine {
             Vec::new(),
             &DohExpansion::default(),
             &config,
+            true,
         );
     }
 
@@ -1815,6 +1789,7 @@ impl DecisionEngine {
         attempts: Vec<AttemptRecord>,
         doh: &DohExpansion,
         config: &AppConfig,
+        remember: bool,
     ) -> Arc<DomainDiagnostics> {
         let cache_status = match plan.source {
             IpSource::Cache | IpSource::User => CacheStatus::Fresh,
@@ -1879,12 +1854,18 @@ impl DecisionEngine {
             Some(latency_ms),
             IpOutcome::Connected,
         );
+        if !remember {
+            // A forced-address diagnostic is an observation, not the route:
+            // writing it here would pin real traffic to the tested address.
+            return diagnostics;
+        }
         self.cache.put_last_good(LastGoodEntry {
             domain: plan.domain.clone(),
             ip: plan.ip,
             source: plan.source,
             saved_at: now(),
             catalog_version: config.catalog_version,
+            mode: Some(plan.mode),
         });
         self.remember_plan_arc(plan.clone());
         self.record_quality(plan);
@@ -1930,6 +1911,7 @@ impl DecisionEngine {
         doh: &DohExpansion,
         detail: Option<String>,
         candidates: &[Candidate],
+        remember: bool,
     ) -> Arc<DomainDiagnostics> {
         let mut suggestions = vec![reason.suggestion().to_string()];
         if !self.remote.has_ip_catalog() {
@@ -1970,7 +1952,9 @@ impl DecisionEngine {
             attempts,
             suggestions,
         });
-        self.status.record_arc(diagnostics.clone());
+        if remember {
+            self.status.record_arc(diagnostics.clone());
+        }
         // The aggregate `reason` alone cannot explain a total failure: it says
         // that every strategy died, not which address died, in which mode and
         // with what error. The attempt trace is already in the diagnostics
@@ -2207,11 +2191,16 @@ fn format_attempt(attempt: &AttemptRecord) -> String {
         .filter(|value| !value.is_empty())
         .map(|value| format!("#{value}"))
         .unwrap_or_default();
+    let elapsed = attempt
+        .latency_ms
+        .map(|ms| format!("({ms}ms)"))
+        .unwrap_or_default();
     format!(
-        "{}@{}#{}:{}{}",
+        "{}@{}#{}{}:{}{}",
         attempt.strategy.as_str(),
         attempt.ip,
         error,
+        elapsed,
         attempt.source.as_str(),
         sni
     )

@@ -362,10 +362,11 @@ def hakimi_sni_ladder(domain: str, configured: list[str], explicit: list[str] | 
             push(normalize_sni(host))
         return out
 
-    push(None)
-    push(domain + ".")
     for candidate in configured:
         push(normalize_sni(candidate))
+    push(None)
+    push(domain + ".")
+    push(normalize_sni(domain))
     return out
 
 
@@ -391,20 +392,22 @@ def route_probes(meta: dict[str, Any], config: dict[str, Any]) -> list[dict[str,
     if isinstance(route, dict):
         attempts = route.get("attempts")
     if not isinstance(attempts, list) or not attempts:
-        if explicit_snis:
-            return [
+        if not explicit_snis:
+            steps = [
+                *[
+                    {"mode": "sni", "sni": normalize_sni(s), "approx": True}
+                    for s in ["cloudflare-ech.com", "g.cn"]
+                ],
+                {"mode": "sni", "sni": domain + ".", "approx": False},
+                {"mode": "sni", "sni": None, "approx": False},
+                {"mode": "sni", "sni": domain, "approx": False},
+            ]
+        else:
+            steps = [
                 {"mode": "sni", "sni": normalize_sni(s), "approx": False}
                 for s in explicit_snis
             ]
-        return [
-            {"mode": "direct", "sni": domain, "approx": False},
-            {"mode": "ech:own", "sni": domain, "approx": True, "echSource": "own"},
-            {"mode": "ech:shared", "sni": "cloudflare-ech.com", "approx": True, "echSource": "shared"},
-            *[
-                {"mode": "sni", "sni": sni, "approx": False}
-                for sni in hakimi_sni_ladder(domain, global_candidates, None)
-            ],
-        ]
+        return steps
 
     steps: list[dict[str, Any]] = []
     for attempt in attempts:
@@ -432,8 +435,8 @@ def route_probes(meta: dict[str, Any], config: dict[str, Any]) -> list[dict[str,
                 hosts = explicit_snis
             if isinstance(hosts, str):
                 hosts = [hosts]
-            if not isinstance(hosts, list):
-                hosts = []
+            if not isinstance(hosts, list) or not hosts:
+                hosts = None
             for sni in hakimi_sni_ladder(domain, global_candidates, hosts):
                 steps.append({"mode": "sni", "sni": sni, "approx": False})
     return steps
@@ -545,7 +548,8 @@ def probe_target(
                 or bool(step.get("approx"))
                 or (step.get("sni") is not None and step.get("sni") != meta["domain"])
             )
-            if handshake(ip, step["sni"], scan_timeout, step_insecure) is not None:
+            value = handshake(ip, step["sni"], scan_timeout, step_insecure)
+            if value is not None:
                 chosen_step = step
                 break
         if chosen_step is None:
@@ -753,7 +757,7 @@ def guess_snis(domain: str, explicit: list[str] | None) -> list[str | None]:
         return [normalize_sni(value) for value in explicit]
     host = normalized_host(domain)
     out: list[str | None] = []
-    for value in [host, "cloudflare-ech.com", "g.cn", host + ".", None]:
+    for value in ["cloudflare-ech.com", "g.cn", host + ".", None, host]:
         if value not in out:
             out.append(value)
     return out

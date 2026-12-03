@@ -1228,7 +1228,7 @@ pub(crate) fn diagnostics_error_page(
     let ca = ctx.ca.status_cached();
     let mut attempts = String::new();
     if !diagnostics.attempts.is_empty() {
-        attempts.push_str("<h2>Attempts</h2><table><tr><th>Strategy</th><th>IP</th><th>Source</th><th>SNI</th><th>Error</th><th>Detail</th></tr>");
+        attempts.push_str("<h2>Attempts</h2><table><tr><th>Strategy</th><th>IP</th><th>Source</th><th>SNI</th><th>Error</th><th>Elapsed</th><th>Detail</th></tr>");
         for attempt in &diagnostics.attempts {
             attempts.push_str(&attempt_row(attempt));
         }
@@ -1333,13 +1333,18 @@ pub(crate) fn diagnostics_error_page(
 }
 
 fn attempt_row(attempt: &AttemptRecord) -> String {
+    let elapsed = attempt
+        .latency_ms
+        .map(|ms| format!("{ms} ms"))
+        .unwrap_or_else(|| "-".into());
     format!(
-        "<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+        "<tr><td>{}</td><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
         attempt.strategy,
         escape_html(&attempt.ip.to_string()),
         attempt.source,
         escape_html(attempt.sni.as_deref().unwrap_or("(none)")),
         escape_html(attempt.error.map(|error| error.as_str()).unwrap_or("")),
+        elapsed,
         escape_html(attempt.detail.as_deref().unwrap_or("")),
     )
 }

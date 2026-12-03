@@ -1,126 +1,76 @@
-//! Address gate for one route discovery.
-//!
-//! TCP reachability is a property of the address; TLS success is a property of
-//! the (address, SNI, ECH) triple. The race used to treat every plan as an
-//! independent candidate, so a silent address paid one full timeout per fake
-//! SNI variant: with an eight-slot race window and five plans per address the
-//! whole variant list of an address was already in flight before the first
-//! timeout could retire it. Cursor-level bookkeeping could only skip plans that
-//! had not been generated yet, which never happened.
-//!
-//! The gate keeps the two levels apart. The first plan of an address probes it;
-//! the remaining variants wait for that attempt to report back:
-//!
-//! - an address-level failure (`tcp_timeout`, `tcp_refused`, `tcp_unreachable`)
-//!   retires the address and drops the queue without spending a timeout each;
-//! - a variant-level failure (`tls_reset`, `cert_invalid`, `tls_timeout`, ...)
-//!   proves TCP came up, so the whole queue is released in one batch.
-//!
-//! A successful probe ends the race, so the queue is discarded with it: the
-//! variants only cost a connection when the first one actually failed.
+//! Plan scheduling for one route discovery: dial it, queue it behind the
+//! address' first probe, or drop it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::net::IpAddr;
 
-use crate::decision::ConnectPlan;
+use crate::decision::{AddressVerdicts, Admission, ConnectPlan};
 use crate::strategy::FailureReason;
 
-/// What the race knows about one address within a single discovery.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AddressState {
-    /// One plan is dialling the address; its variants wait for the verdict.
-    Probing,
-    /// The address answered and the first variant failed: the rest may race.
-    Open,
-    /// A TCP-level failure retired the address for the rest of the discovery.
-    Dead,
-}
-
+#[derive(Default)]
 pub(super) struct IpGate {
-    states: HashMap<IpAddr, AddressState>,
+    verdicts: AddressVerdicts,
     waiting: VecDeque<ConnectPlan>,
     discarded: usize,
 }
 
 impl IpGate {
     pub fn new() -> Self {
-        Self {
-            states: HashMap::new(),
-            waiting: VecDeque::new(),
-            discarded: 0,
-        }
+        Self::default()
     }
 
-    /// Hand a generated plan to the gate.
-    ///
-    /// `Some` starts the plan now. `None` means it was queued behind its
-    /// address' probe, or discarded because the address is already dead.
+    /// `Some` starts the plan now; `None` queued or discarded it.
     pub fn admit(&mut self, plan: ConnectPlan) -> Option<ConnectPlan> {
-        match self.states.get(&plan.ip).copied() {
-            Some(AddressState::Open) => Some(plan),
-            Some(AddressState::Probing) => {
+        match self.verdicts.admission(plan.ip) {
+            Admission::Start => {
+                self.verdicts.begin(plan.ip);
+                Some(plan)
+            }
+            Admission::Queue => {
                 self.waiting.push_back(plan);
                 None
             }
-            Some(AddressState::Dead) => {
+            Admission::Retired => {
                 self.discarded += 1;
                 None
             }
-            None => {
-                self.states.insert(plan.ip, AddressState::Probing);
-                Some(plan)
-            }
         }
     }
 
-    /// A plan finished with `reason`.
-    ///
-    /// The reason carries the stage: only an address-level failure retires the
-    /// address, anything else means the address answered and only this variant
-    /// did not, which releases the queue.
     pub fn record_failure(&mut self, ip: IpAddr, reason: FailureReason) {
-        if reason.is_ip_level() {
-            self.states.insert(ip, AddressState::Dead);
+        self.verdicts.failed(ip, reason);
+        if self.verdicts.is_retired(ip) {
             let before = self.waiting.len();
             self.waiting.retain(|plan| plan.ip != ip);
             self.discarded += before - self.waiting.len();
-            return;
-        }
-        if self.states.get(&ip) != Some(&AddressState::Dead) {
-            self.states.insert(ip, AddressState::Open);
         }
     }
 
-    /// Plans that may start now, capped at `limit`. Queued plans of a dead
-    /// address are dropped here as a safety net.
-    ///
-    /// The result is appended to `out`, which the caller reuses: the race loop
-    /// asks for plans on every turn, and most turns find nothing to start.
+    /// Plans that may start now, capped at `limit`; `out` is reused by the caller.
     pub fn drain_ready(&mut self, limit: usize, out: &mut Vec<ConnectPlan>) {
         out.clear();
         let mut index = 0;
         while index < self.waiting.len() && out.len() < limit {
-            match self.states.get(&self.waiting[index].ip).copied() {
-                Some(AddressState::Open) => {
+            match self.verdicts.admission(self.waiting[index].ip) {
+                Admission::Start => {
                     if let Some(plan) = self.waiting.remove(index) {
+                        self.verdicts.begin(plan.ip);
                         out.push(plan);
                     }
                 }
-                Some(AddressState::Dead) => {
+                Admission::Retired => {
                     self.waiting.remove(index);
                     self.discarded += 1;
                 }
-                _ => index += 1,
+                Admission::Queue => index += 1,
             }
         }
     }
 
-    /// True when no queued plan can ever start again.
     pub fn is_idle(&self) -> bool {
         self.waiting.is_empty()
     }
 
-    /// Variants dropped because their address was retired before they started.
     pub fn discarded(&self) -> usize {
         self.discarded
     }
@@ -171,7 +121,6 @@ mod tests {
         let first = gate.admit(plan("1.1.1.1", "a")).unwrap();
         gate.admit(plan("1.1.1.1", "b"));
         gate.admit(plan("1.1.1.1", "c"));
-        // The first variant failed after TCP came up, so the address is usable.
         gate.record_failure(first.ip, FailureReason::TlsReset);
         let mut ready = Vec::new();
         gate.drain_ready(8, &mut ready);
@@ -181,7 +130,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tcp_failure_retires_the_address_and_its_queue() {
+    fn a_tcp_failure_of_a_non_direct_probe_retires_the_address_and_its_queue() {
         let mut gate = IpGate::new();
         let first = gate.admit(plan("1.1.1.1", "a")).unwrap();
         gate.admit(plan("1.1.1.1", "b"));
@@ -196,6 +145,44 @@ mod tests {
         let mut ready = Vec::new();
         gate.drain_ready(8, &mut ready);
         assert!(ready.is_empty());
+    }
+
+    #[test]
+    fn a_real_domain_handshake_failure_keeps_the_masked_variants() {
+        let mut gate = IpGate::new();
+        let first = gate.admit(direct("1.1.1.1")).unwrap();
+        gate.admit(plan("1.1.1.1", "b"));
+        gate.admit(plan("1.1.1.1", "c"));
+        gate.record_failure(first.ip, FailureReason::TlsReset);
+        let mut ready = Vec::new();
+        gate.drain_ready(8, &mut ready);
+        assert_eq!(ready.len(), 2, "a real-SNI reset must not kill ECH/SNI");
+        assert!(gate.admit(direct("1.1.1.1")).is_some());
+    }
+
+    #[test]
+    fn a_silent_direct_probe_retires_the_whole_address() {
+        let mut gate = IpGate::new();
+        let first = gate.admit(direct("1.1.1.1")).unwrap();
+        gate.admit(plan("1.1.1.1", "b"));
+        gate.admit(plan("1.1.1.1", "c"));
+        gate.record_failure(first.ip, FailureReason::TcpTimeout);
+        assert!(gate.is_idle());
+        assert_eq!(gate.discarded(), 2);
+    }
+
+    #[test]
+    fn a_tcp_timeout_after_an_answer_does_not_retire_the_address() {
+        let mut gate = IpGate::new();
+        let first = gate.admit(plan("1.1.1.1", "a")).unwrap();
+        gate.admit(plan("1.1.1.1", "b"));
+        gate.record_failure(first.ip, FailureReason::TlsReset);
+        let mut ready = Vec::new();
+        gate.drain_ready(8, &mut ready);
+        assert_eq!(ready.len(), 1);
+        gate.record_failure(first.ip, FailureReason::TcpTimeout);
+        assert!(gate.admit(plan("1.1.1.1", "c")).is_some());
+        assert_eq!(gate.discarded(), 0);
     }
 
     #[test]

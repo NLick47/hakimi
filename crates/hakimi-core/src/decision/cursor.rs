@@ -68,19 +68,16 @@ pub struct RouteCursor {
     /// cursors are constructed but never race, and must not steal the marker
     /// from the connection that actually produces plans.
     skip_consumed: bool,
+    remember: bool,
     remote_available: bool,
     /// Ordered attempts of the matched domain rule.
     route_attempts: Vec<RouteAttempt>,
     attempt_index: usize,
-    ech_primary: bool,
     current: Option<Candidate>,
     /// ECHConfigList cache per source (own / shared).
     ech_configs: [Option<Vec<u8>>; 2],
     ech_checked: [bool; 2],
     ech_errors: [Option<String>; 2],
-    /// A deferred ECH lookup is not a connection failure; it must not replace
-    /// the real reason from a direct/SNI attempt.
-    ech_deferred: [bool; 2],
     /// Fake SNI candidates for the current SNI attempt.
     sni_candidates: Vec<Option<String>>,
     sni_attempt: Option<usize>,
@@ -115,7 +112,7 @@ impl RouteCursor {
         rule_index: usize,
         config: Arc<AppConfig>,
         user: Option<Arc<[IpAddr]>>,
-        hedge_cold_ech: bool,
+        only_ip: Option<IpAddr>,
     ) -> Self {
         let group = &config.groups[group_index];
         let max = config.advanced.max_candidates_per_domain;
@@ -250,36 +247,25 @@ impl RouteCursor {
         } else {
             vec![RouteAttempt::Direct]
         };
-        // Keep the configured priority before the cold-route hedge below moves
-        // Direct in front of ECH. Only a route that *chose* ECH first may make
-        // the cursor wait for the HTTPS RR; ECH in the second position is a
-        // fallback and can be looked up in the background.
-        let ech_primary = route_attempts
-            .first()
-            .is_some_and(|attempt| attempt.ech_source().is_some());
-        // A cold ECH-first route used to block the whole cursor on the HTTPS RR
-        // lookup even when the route explicitly allows Direct fallback. In the
-        // connection race, move that fallback ahead of the lookup so the first
-        // TCP connection can open immediately; the ECH plan is still generated
-        // (and raced) on the next `next_plan` call once the lookup has a value.
-        // Diagnostic probes keep the configured priority, and a fresh cached
-        // config keeps ECH in its configured first position.
-        if tls && hedge_cold_ech {
-            let cold_ech = route_attempts
-                .iter()
-                .position(|attempt| attempt.ech_source().is_some());
-            let direct = route_attempts
-                .iter()
-                .position(|attempt| matches!(attempt, RouteAttempt::Direct));
-            if let (Some(cold_ech), Some(direct)) = (cold_ech, direct) {
-                if direct > cold_ech && engine.cache.ech(&domain, true).is_none() {
-                    let direct = route_attempts.remove(direct);
-                    route_attempts.insert(cold_ech, direct);
-                }
+        // Lead with the mode that last worked: the configured first attempt is
+        // often the handshake this network resets.
+        if let Some(mode) = last_good.as_ref().and_then(|entry| entry.mode) {
+            if let Some(index) = route_attempts.iter().position(|attempt| attempt.mode() == mode) {
+                let attempt = route_attempts.remove(index);
+                route_attempts.insert(0, attempt);
+                tracing::debug!(
+                    domain = %domain,
+                    learned_mode = %mode,
+                    configured_first = %route
+                        .attempts
+                        .first()
+                        .map(|attempt| attempt.mode().as_str())
+                        .unwrap_or("-"),
+                    "cold route leads with the learned mode"
+                );
             }
         }
-
-        Self {
+        let mut cursor = Self {
             engine,
             domain,
             port,
@@ -298,16 +284,15 @@ impl RouteCursor {
             remote_available,
             route_attempts,
             attempt_index: 0,
-            ech_primary,
             current: None,
             ech_configs: [None, None],
             ech_checked: [false, false],
             ech_errors: [None, None],
-            ech_deferred: [false, false],
             sni_candidates: Vec::new(),
             sni_attempt: None,
             sni_index: 0,
             network: network_id_arc(),
+            remember: only_ip.is_none(),
             attempts: Vec::new(),
             last_reason: None,
             last_detail: None,
@@ -316,7 +301,11 @@ impl RouteCursor {
             exhausted: false,
             succeeded: false,
             failure: None,
+        };
+        if let Some(ip) = only_ip {
+            cursor.restrict_to_ip(ip);
         }
+        cursor
     }
 
     fn group(&self) -> &GroupConfig {
@@ -545,10 +534,6 @@ impl RouteCursor {
                 RouteAttempt::Ech { ech } => {
                     let slot = ech_slot(ech);
                     if !self.ech_checked[slot] {
-                        if self.defer_ech(ech) {
-                            self.attempt_index += 1;
-                            continue;
-                        }
                         match self
                             .engine
                             .resolver
@@ -577,23 +562,8 @@ impl RouteCursor {
                         self.ech_checked[slot] = true;
                     }
                     self.attempt_index += 1;
+                    // A missing config never dialled; keep the real reason.
                     let Some(config) = self.ech_configs[slot].clone() else {
-                        // A deferred lookup is a scheduling decision, not a
-                        // connection failure. Leave the reason from the real
-                        // direct/SNI attempt in place.
-                        if !self.ech_deferred[slot] {
-                            self.last_reason = Some(FailureReason::EchUnavailable);
-                            self.last_detail = self.ech_errors[slot].clone().or_else(|| {
-                                Some(format!(
-                                    "no ECHConfig available ({})",
-                                    if ech == EchSource::Shared {
-                                        "own + shared"
-                                    } else {
-                                        "own"
-                                    }
-                                ))
-                            });
-                        }
                         continue;
                     };
                     let plan = self.build_plan(candidate, TlsMode::Ech, None, Some(config));
@@ -624,50 +594,6 @@ impl RouteCursor {
                 }
             }
         }
-    }
-
-    /// Start a non-primary ECH lookup without putting it on the connection's
-    /// critical path.
-    ///
-    /// `auto` routes put Direct first and ECH second. Waiting for the HTTPS RR
-    /// before the next plan made a cold connection pay 200-700 ms even when the
-    /// first direct attempt had already failed and the SNI fallback was ready.
-    /// If a later non-ECH attempt exists, spawn the lookup and let the cursor
-    /// produce that plan now; the lookup still populates the cache for the next
-    /// cold connection. A route whose configured first attempt is ECH keeps the
-    /// old blocking behavior, and ECH is still awaited when it is the only
-    /// remaining fallback.
-    fn defer_ech(&mut self, ech: EchSource) -> bool {
-        if self.ech_primary || self.engine.cache.ech(&self.domain, true).is_some() {
-            return false;
-        }
-        let has_later_non_ech = self
-            .route_attempts
-            .iter()
-            .skip(self.attempt_index + 1)
-            .any(|attempt| attempt.ech_source().is_none());
-        if !has_later_non_ech {
-            return false;
-        }
-
-        let slot = ech_slot(ech);
-        self.ech_checked[slot] = true;
-        self.ech_deferred[slot] = true;
-        self.ech_errors[slot] =
-            Some("config lookup deferred; a later direct/SNI attempt is available".into());
-        let resolver = self.engine.resolver.clone();
-        let domain = self.domain.clone();
-        let allow_shared = ech == EchSource::Shared;
-        tokio::spawn(async move {
-            if let Err(error) = resolver.doh_ech_config(&domain, allow_shared).await {
-                tracing::debug!(
-                    domain = %domain,
-                    error = %error,
-                    "deferred ECH lookup failed"
-                );
-            }
-        });
-        true
     }
 
     fn build_plan(
@@ -754,7 +680,13 @@ impl RouteCursor {
     }
 
     /// Record a failed real connection attempt. The caller then asks for the next plan.
-    pub fn note_failure(&mut self, plan: &ConnectPlan, reason: FailureReason, detail: String) {
+    pub fn note_failure(
+        &mut self,
+        plan: &ConnectPlan,
+        reason: FailureReason,
+        detail: String,
+        latency_ms: Option<u64>,
+    ) {
         // Per candidate, so it stays at debug level: a race that fails
         // completely emits one line per candidate, and the trace is already
         // published twice at a higher level - by "failed candidate before
@@ -768,11 +700,16 @@ impl RouteCursor {
             source = %plan.source,
             sni = ?plan.sni,
             reason = %reason,
+            latency_ms = latency_ms.unwrap_or_default(),
             detail = %detail,
             "upstream candidate failed"
         );
-        self.last_reason = Some(reason);
-        self.last_detail = Some(detail.clone());
+        // Masked names only prove reachability, so they explain a failure last.
+        let masked = plan.mode == TlsMode::FakeSni;
+        if !masked || self.last_reason.is_none() {
+            self.last_reason = Some(reason);
+            self.last_detail = Some(detail.clone());
+        }
         self.attempts.push(AttemptRecord {
             strategy: plan.mode,
             ip: plan.ip,
@@ -780,7 +717,7 @@ impl RouteCursor {
             sni: plan.sni.clone(),
             error: Some(reason),
             detail: Some(detail),
-            latency_ms: None,
+            latency_ms,
         });
         if reason.is_ip_level() {
             self.engine
@@ -807,6 +744,7 @@ impl RouteCursor {
             std::mem::take(&mut self.attempts),
             &self.doh,
             &self.config,
+            self.remember,
         );
         if plan.mode == TlsMode::FakeSni {
             self.engine
@@ -910,6 +848,7 @@ impl RouteCursor {
                 Some(detail.join("; "))
             },
             &self.candidates,
+            self.remember,
         );
         self.failure = Some(DecisionOutcome {
             plan: None,

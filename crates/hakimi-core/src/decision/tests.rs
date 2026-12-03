@@ -71,6 +71,7 @@ struct FakeProber {
     dead_tcp: Mutex<HashSet<IpAddr>>,
     /// Variants whose TCP leg connects but whose handshake never completes.
     stalled_tls: Mutex<Vec<(IpAddr, TlsMode)>>,
+    tcp_dead_names: Mutex<Vec<(IpAddr, Option<String>)>>,
     /// Variants that answer with a certificate which cannot cover the domain.
     bad_cert: Mutex<Vec<(IpAddr, Option<String>)>>,
     calls: Mutex<Vec<(IpAddr, TlsMode, Option<String>)>>,
@@ -93,7 +94,13 @@ impl Prober for FakeProber {
         self.calls
             .lock()
             .push((ip, mode, sni.map(ToOwned::to_owned)));
-        if self.dead_tcp.lock().contains(&ip) {
+        if self.dead_tcp.lock().contains(&ip)
+            || self
+                .tcp_dead_names
+                .lock()
+                .iter()
+                .any(|(dead_ip, dead_sni)| *dead_ip == ip && dead_sni.as_deref() == sni)
+        {
             return Err(ConnectError::TcpTimeout);
         }
         if self.stalled_tls.lock().iter().any(|(stalled_ip, stalled_mode)| *stalled_ip == ip && *stalled_mode == mode)
@@ -513,7 +520,7 @@ async fn variant_failure_does_not_punish_the_ip() {
         Route::Group(cursor) => cursor,
         _ => panic!("expected a group route"),
     };
-    cursor.note_failure(&plan, FailureReason::TlsReset, "reset".into());
+    cursor.note_failure(&plan, FailureReason::TlsReset, "reset".into(), None);
 
     assert_eq!(
         h.engine.score_ip("example.com", ip),
@@ -535,7 +542,7 @@ async fn tcp_failure_still_punishes_the_ip() {
         Route::Group(cursor) => cursor,
         _ => panic!("expected a group route"),
     };
-    cursor.note_failure(&plan, FailureReason::TcpTimeout, "timed out".into());
+    cursor.note_failure(&plan, FailureReason::TcpTimeout, "timed out".into(), None);
 
     assert!(
         h.engine.score_ip("example.com", ip) > before,
@@ -1480,10 +1487,122 @@ async fn falls_back_to_second_remote_ip_in_order() {
     assert_eq!(calls[1].0.to_string(), "8.8.8.8");
 }
 
-/// A TCP-level failure belongs to the address, not to the variant. The pooled
-/// race prunes it through `IpGate`; the serial probe must prune it too, or
-/// `doctor` spends one full `ipTimeoutMs` per configured variant on a silent
-/// address before reporting the same `tcp_timeout` for each of them.
+/// Masked failures must not become the headline reason.
+#[tokio::test]
+async fn masked_attempts_do_not_mask_the_real_failure() {
+    let harness = harness(&["example.com"], RoutePolicy::auto());
+    let ip: IpAddr = "203.0.113.11".parse().unwrap();
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec![ip]);
+    harness
+        .prober
+        .stalled_tls
+        .lock()
+        .push((ip, TlsMode::FakeSni));
+
+    let outcome = harness.engine.decide_https("example.com").await;
+
+    assert!(outcome.plan.is_none());
+    assert_eq!(
+        outcome.diagnostics.error,
+        Some(FailureReason::TlsReset),
+        "the real-domain reset must stay the headline"
+    );
+}
+
+/// A forced-address diagnostic must not become the remembered route: it would
+/// pin real traffic (and the plan cache) to whichever IP the user just tested.
+#[tokio::test]
+async fn a_forced_ip_probe_does_not_change_the_remembered_route() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    *harness.remote.catalog.lock() = true;
+    let remembered: IpAddr = "203.0.113.1".parse().unwrap();
+    let tested: IpAddr = "203.0.113.2".parse().unwrap();
+    harness.cache.put_last_good(LastGoodEntry {
+        domain: "example.com".into(),
+        ip: remembered,
+        source: IpSource::Remote,
+        saved_at: now(),
+        catalog_version: 0,
+        mode: None,
+    });
+    harness.prober.working.lock().insert(tested);
+
+    let outcome = harness.engine.decide_https_for_ip("example.com", tested).await;
+    assert_eq!(outcome.plan.expect("the tested ip works").ip, tested);
+
+    let stored = harness.cache.last_good("example.com", 7).expect("still stored");
+    assert_eq!(stored.ip, remembered, "a diagnostic must not rewrite the route");
+    assert!(harness.engine.cached_plan("example.com", 443, true).is_none());
+}
+
+/// The learned mode leads the next cold route.
+#[tokio::test]
+async fn a_learned_mode_leads_the_next_cold_route() {
+    let harness = harness(&["example.com"], RoutePolicy::auto());
+    let ip: IpAddr = "203.0.113.12".parse().unwrap();
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec![ip]);
+    harness
+        .prober
+        .working_fake_sni
+        .lock()
+        .insert((ip, Some("www.bing.com".into())));
+
+    let outcome = harness.engine.decide_https("example.com").await;
+    assert_eq!(
+        outcome.plan.expect("the masked route works").mode,
+        TlsMode::FakeSni
+    );
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group cursor"),
+    };
+    let first = cursor.next_plan().await.expect("a plan");
+    assert_eq!(first.mode, TlsMode::FakeSni, "the learned mode must lead");
+}
+
+/// A timeout after the address answered is transient.
+#[tokio::test]
+async fn a_tcp_timeout_after_an_answer_keeps_the_next_variant() {
+    let harness = harness(
+        &["example.com"],
+        RoutePolicy::new(vec![
+            RouteAttempt::Direct,
+            RouteAttempt::Sni {
+                sni: vec!["www.bing.com".into(), "www.apple.com".into()],
+            },
+        ]),
+    );
+    let ip: IpAddr = "203.0.113.9".parse().unwrap();
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec![ip]);
+    harness
+        .prober
+        .working_fake_sni
+        .lock()
+        .insert((ip, Some("www.apple.com".into())));
+    harness
+        .prober
+        .tcp_dead_names
+        .lock()
+        .push((ip, Some("www.bing.com".into())));
+
+    let outcome = harness.engine.decide_https("example.com").await;
+
+    let plan = outcome.plan.expect("the ladder must continue after the timeout");
+    assert_eq!(plan.mode, TlsMode::FakeSni);
+    assert_eq!(plan.sni.as_deref(), Some("www.apple.com"));
+    let calls = harness.prober.calls.lock().clone();
+    assert_eq!(
+        calls.len(),
+        3,
+        "direct, the timed-out name, then the working one: {calls:?}"
+    );
+}
+
+/// A TCP-level failure belongs to the address, so it retires every variant.
 #[tokio::test]
 async fn a_tcp_dead_address_is_probed_once_not_once_per_variant() {
     let harness = harness(&["example.com"], RoutePolicy::auto());
@@ -1498,7 +1617,7 @@ async fn a_tcp_dead_address_is_probed_once_not_once_per_variant() {
     assert_eq!(
         calls.len(),
         1,
-        "the first TCP verdict must retire the address for every variant, got {calls:?}"
+        "the first TCP verdict must retire the address for every variant: {calls:?}"
     );
     assert_eq!(outcome.diagnostics.error, Some(FailureReason::TcpTimeout));
 }
@@ -1748,6 +1867,7 @@ async fn skip_once_prefers_new_remote_ip() {
         source: IpSource::Remote,
         saved_at: now(),
         catalog_version: 1,
+        mode: None,
     });
     harness.cache.mark_skip_once(["example.com"]);
     harness
@@ -1776,6 +1896,7 @@ async fn skip_once_is_consumed_by_the_first_planner_not_by_construction() {
         source: IpSource::Remote,
         saved_at: now(),
         catalog_version: 1,
+        mode: None,
     });
     harness.cache.mark_skip_once(["example.com"]);
 
@@ -1929,6 +2050,7 @@ async fn a_timed_out_fake_sni_still_allows_the_direct_fallback() {
             &plan,
             FailureReason::TlsTimeout,
             "TLS handshake with 1.1.1.1:443 timed out".into(),
+            None,
         );
     }
     assert_eq!(
@@ -2003,7 +2125,7 @@ async fn a_certificate_mismatch_retires_the_name_for_that_domain() {
     };
     let first = cursor.next_plan().await.expect("a fake-SNI plan");
     assert_eq!(first.sni, None);
-    cursor.note_failure(&first, FailureReason::CertInvalid, "foreign cert".into());
+    cursor.note_failure(&first, FailureReason::CertInvalid, "foreign cert".into(), None);
 
     let mut cursor = match harness.engine.route("example.com", 443, true) {
         Route::Group(cursor) => cursor,
@@ -2049,7 +2171,7 @@ async fn a_handshake_failure_keeps_the_name_in_the_sweep() {
         _ => panic!("expected a group cursor"),
     };
     let first = cursor.next_plan().await.expect("a fake-SNI plan");
-    cursor.note_failure(&first, FailureReason::TlsTimeout, "handshake stalled".into());
+    cursor.note_failure(&first, FailureReason::TlsTimeout, "handshake stalled".into(), None);
 
     let mut cursor = match harness.engine.route("example.com", 443, true) {
         Route::Group(cursor) => cursor,
@@ -2127,7 +2249,7 @@ async fn a_rejected_sni_name_returns_after_the_ttl() {
         _ => panic!("expected a group cursor"),
     };
     let first = cursor.next_plan().await.expect("a fake-SNI plan");
-    cursor.note_failure(&first, FailureReason::CertInvalid, "foreign cert".into());
+    cursor.note_failure(&first, FailureReason::CertInvalid, "foreign cert".into(), None);
     assert!(harness.engine.sni_rejected("example.com", None));
 
     {
@@ -2190,7 +2312,7 @@ async fn a_fully_rejected_sweep_plans_no_fake_sni_attempt() {
     };
     let first = cursor.next_plan().await.expect("a fake-SNI plan");
     assert_eq!(first.mode, TlsMode::FakeSni);
-    cursor.note_failure(&first, FailureReason::CertInvalid, "foreign cert".into());
+    cursor.note_failure(&first, FailureReason::CertInvalid, "foreign cert".into(), None);
 
     let mut cursor = match harness.engine.route("example.com", 443, true) {
         Route::Group(cursor) => cursor,
@@ -2537,7 +2659,7 @@ async fn a_failure_is_published_only_after_the_attempts_reported_back() {
     );
 
     // Now the connection fails.
-    cursor.note_failure(&plan, FailureReason::TcpTimeout, "timed out".into());
+    cursor.note_failure(&plan, FailureReason::TcpTimeout, "timed out".into(), None);
 
     let outcome = cursor.outcome().expect("a failure outcome");
     assert_eq!(
@@ -2578,7 +2700,7 @@ async fn an_exhausted_cursor_reports_the_last_attempt_error() {
     }
     assert_eq!(plans.len(), addresses.len());
     for plan in &plans {
-        cursor.note_failure(plan, FailureReason::TcpTimeout, "timed out".into());
+        cursor.note_failure(plan, FailureReason::TcpTimeout, "timed out".into(), None);
     }
 
     let outcome = cursor.outcome().expect("a failure outcome");
@@ -3172,6 +3294,7 @@ async fn default_order_tries_the_last_good_cache_before_the_catalog() {
         source: IpSource::Cache,
         saved_at: now(),
         catalog_version: 0,
+        mode: None,
     });
 
     let mut cursor = match h.engine.route("example.com", 443, true) {
@@ -3212,6 +3335,7 @@ async fn an_expired_last_good_is_not_a_candidate() {
         source: IpSource::Remote,
         saved_at: now() - chrono::Duration::days(8),
         catalog_version: 0,
+        mode: None,
     });
     assert!(
         h.cache.route_hints("example.com", 7).1.is_none(),
@@ -3256,6 +3380,7 @@ async fn a_remote_last_good_the_catalog_no_longer_serves_is_not_a_candidate() {
         source: IpSource::Remote,
         saved_at: now(),
         catalog_version: 0,
+        mode: None,
     });
     h.resolver.answers.lock().push_back(Ok(DohResolution {
         ips: vec![doh_ip],
@@ -3331,6 +3456,7 @@ async fn rejected_addresses_are_filtered_from_every_candidate_source() {
         source: IpSource::Cache,
         saved_at: now(),
         catalog_version: 0,
+        mode: None,
     });
     h.resolver.answers.lock().push_back(Ok(DohResolution {
         ips: vec![rejected_doh, live_doh],
@@ -3419,6 +3545,7 @@ async fn skip_once_forces_the_catalog_ahead_of_a_proven_cache_route() {
         source: IpSource::Remote,
         saved_at: now(),
         catalog_version: 1,
+        mode: None,
     });
     h.cache.mark_skip_once(["example.com"]);
     h.prober.working.lock().insert(cache_ip);
@@ -3606,6 +3733,7 @@ async fn a_user_last_good_the_table_no_longer_serves_is_not_a_candidate() {
         source: IpSource::User,
         saved_at: now(),
         catalog_version: 0,
+        mode: None,
     });
     h.resolver.answers.lock().push_back(Ok(DohResolution {
         ips: vec![doh_ip],

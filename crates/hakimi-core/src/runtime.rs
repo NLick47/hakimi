@@ -1395,7 +1395,9 @@ impl HakimiRuntime {
             .map(|plan| plan.mode.as_str())
             .or_else(|| diagnostics.strategy.map(|mode| mode.as_str()));
         let ok = outcome.plan.is_some();
-        let latency_ms = if ok { diagnostics.latency_ms } else { None };
+        let latency_ms = diagnostics
+            .latency_ms
+            .or_else(|| diagnostics.attempts.last().and_then(|attempt| attempt.latency_ms));
         let reason = if ok {
             None
         } else {
@@ -1406,6 +1408,21 @@ impl HakimiRuntime {
                     .unwrap_or("not_routed"),
             )
         };
+        tracing::info!(
+            group = %diagnostics.group.as_deref().unwrap_or("-"),
+            domain = %domain,
+            ip = %ip,
+            ok,
+            mode = %won.unwrap_or("-"),
+            sni = %outcome
+                .plan
+                .as_deref()
+                .and_then(|plan| plan.sni.as_deref())
+                .unwrap_or("-"),
+            latency_ms = latency_ms.unwrap_or_default(),
+            reason = %reason.unwrap_or("-"),
+            "manual ip probe"
+        );
         json!({
             "ok": ok,
             "latencyMs": latency_ms,
@@ -2400,6 +2417,7 @@ mod status_snapshot_tests {
             source: crate::strategy::IpSource::Cache,
             saved_at: crate::util::now(),
             catalog_version: 0,
+            mode: None,
         });
 
         runtime.warm_groups().await;
@@ -2477,6 +2495,7 @@ mod status_snapshot_tests {
                 source: crate::strategy::IpSource::Cache,
                 saved_at: crate::util::now(),
                 catalog_version: 0,
+                mode: None,
             });
         }
 

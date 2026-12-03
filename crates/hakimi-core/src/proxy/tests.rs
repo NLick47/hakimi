@@ -175,11 +175,9 @@ impl IpResolver for SlowDohResolver {
     }
 }
 
-/// An ECH-first route with a Direct fallback must not keep the cursor from
-/// starting the fallback while the HTTPS RR lookup is slow. The ECH plan is
-/// still offered on the next round, so both can race.
+/// An ECH-first route waits for the HTTPS RR instead of dialling the real name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cold_ech_route_hedges_direct_before_doh_finishes() {
+async fn cold_ech_route_waits_for_ech_before_direct_fallback() {
     let dir = tempfile::tempdir().unwrap();
     let resolver = Arc::new(SlowEchResolver::default());
     let engine = engine_for_test(
@@ -194,68 +192,15 @@ async fn cold_ech_route_hedges_direct_before_doh_finishes() {
         _ => panic!("expected a group route"),
     };
 
-    let started = Instant::now();
-    let plan = tokio::time::timeout(Duration::from_millis(500), cursor.next_plan())
-        .await
-        .expect("the direct fallback waited for the cold ECH lookup")
-        .expect("a direct plan");
-    assert_eq!(plan.mode, TlsMode::Direct);
+    let early = tokio::time::timeout(Duration::from_millis(500), cursor.next_plan()).await;
     assert!(
-        started.elapsed() < Duration::from_millis(500),
-        "the direct fallback was held behind the ECH lookup"
+        early.is_err(),
+        "a direct fallback must not be produced before the ECH lookup answers"
     );
-    assert_eq!(
-        resolver.ech_calls.load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "the first plan must not start the ECH lookup"
-    );
-}
-
-/// An `auto` route puts Direct first and ECH second. When the first direct
-/// attempt fails, the SNI fallback must not wait for the ECH HTTPS-RR lookup:
-/// the lookup is opportunistic and belongs in the background.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn non_primary_ech_lookup_does_not_hold_the_next_plan() {
-    let dir = tempfile::tempdir().unwrap();
-    let resolver = Arc::new(SlowEchResolver::default());
-    let engine = engine_for_test(
-        dir.path(),
-        RoutePolicy::auto(),
-        "203.0.113.10".parse().unwrap(),
-        Vec::new(),
-        resolver.clone(),
-    );
-    let mut cursor = match engine.route("upstream.test", 443, true) {
-        Route::Group(cursor) => cursor,
-        _ => panic!("expected a group route"),
-    };
-
-    let first = cursor.next_plan().await.expect("a direct plan");
-    assert_eq!(first.mode, TlsMode::Direct);
-
-    let started = Instant::now();
-    let second = tokio::time::timeout(Duration::from_millis(500), cursor.next_plan())
-        .await
-        .expect("the non-primary ECH lookup blocked the SNI fallback")
-        .expect("an SNI fallback plan");
-    assert_eq!(second.mode, TlsMode::FakeSni);
-    assert!(
-        started.elapsed() < Duration::from_millis(500),
-        "the SNI fallback was held behind the ECH lookup"
-    );
-
-    // The lookup still runs in the background and fills the cache for the
-    // next cold connection.
-    for _ in 0..50 {
-        if resolver.ech_calls.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
     assert_eq!(
         resolver.ech_calls.load(std::sync::atomic::Ordering::SeqCst),
         1,
-        "the deferred ECH lookup must still start"
+        "the first plan must start the ECH lookup"
     );
 }
 
@@ -288,6 +233,7 @@ fn engine_for_test(
         source: IpSource::Cache,
         saved_at: now(),
         catalog_version: 0,
+        mode: None,
     });
     let tls = TlsContext::new().unwrap();
     let status = Arc::new(StatusStore::new());

@@ -139,10 +139,10 @@ where
     W: for<'writer> MakeWriter<'writer> + Send + Sync + 'static,
 {
     let filter = if options.explicit_level {
-        tracing_subscriber::EnvFilter::new(level.to_ascii_lowercase())
+        tracing_subscriber::EnvFilter::new(scoped_level(level))
     } else {
         tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(level.to_ascii_lowercase()))
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(scoped_level(level)))
     };
     let subscriber = tracing_subscriber::fmt()
         .with_env_filter(filter)
@@ -154,6 +154,30 @@ where
         INITIALIZED.store(true, Ordering::Relaxed);
     }
     installed
+}
+
+/// `debug` enables hyper/h2/rustls internals too; keep those at `info`.
+#[cfg(all(not(target_os = "android"), feature = "env-filter"))]
+fn scoped_level(level: &str) -> String {
+    let level = level.trim().to_ascii_lowercase();
+    if level != "debug" && level != "trace" {
+        return level;
+    }
+    let quiet = [
+        "hyper",
+        "hyper_util",
+        "h2",
+        "rustls",
+        "tokio",
+        "hickory_resolver",
+        "hickory_proto",
+        "aws_lc_rs",
+    ];
+    let mut filter = level;
+    for target in quiet {
+        filter.push_str(&format!(",{target}=info"));
+    }
+    filter
 }
 
 #[derive(Clone)]

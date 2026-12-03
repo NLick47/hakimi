@@ -2147,6 +2147,7 @@ mod tests {
             source: IpSource::Cache,
             saved_at: now(),
             catalog_version: 0,
+            mode: None,
         });
         let tls = TlsContext::new().unwrap();
         let status = Arc::new(StatusStore::new());

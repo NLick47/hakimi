@@ -243,6 +243,7 @@ fn build_context(dir: &Path) -> Arc<ProxyContext> {
         source: IpSource::Cache,
         saved_at: now(),
         catalog_version: 0,
+        mode: None,
     });
     let catalogs = CatalogManager::load(&paths, config.clone(), cache.clone()).unwrap();
     let ca = CertificateAuthority::load_or_create(&paths).unwrap();

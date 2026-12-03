@@ -102,6 +102,7 @@ fn engine_for_with_resolver(
         source: IpSource::Cache,
         saved_at: now(),
         catalog_version: 0,
+        mode: None,
     });
     let catalogs = CatalogManager::load(&paths, config.clone(), cache.clone()).unwrap();
     let status = Arc::new(StatusStore::new());
@@ -233,6 +234,7 @@ async fn cancelled_discovery_does_not_poison_the_domain() {
         source: IpSource::Cache,
         saved_at: now(),
         catalog_version: 0,
+        mode: None,
     });
     config
         .mutate(|c| {
@@ -1272,6 +1274,7 @@ async fn refused_candidate_releases_the_hedge_window() {
         source: IpSource::Cache,
         saved_at: now(),
         catalog_version: 0,
+        mode: None,
     });
     let engine = DecisionEngine::new(
         config.clone(),
@@ -1378,6 +1381,7 @@ async fn a_stalled_discovery_releases_its_followers() {
         source: IpSource::Cache,
         saved_at: now(),
         catalog_version: 0,
+        mode: None,
     });
     config
         .mutate(|c| {
@@ -1491,6 +1495,7 @@ async fn the_recovery_connector_races_on_its_own() {
         source: IpSource::Cache,
         saved_at: now(),
         catalog_version: 0,
+        mode: None,
     });
     config
         .mutate(|c| {
@@ -1546,6 +1551,7 @@ async fn the_recovery_connector_races_on_its_own() {
         source: IpSource::Cache,
         saved_at: now(),
         catalog_version: 0,
+        mode: None,
     });
     pool.mark_slow("upstream.test");
 
@@ -1636,6 +1642,7 @@ async fn concurrent_cold_connections_share_one_discovery() {
         source: IpSource::Cache,
         saved_at: now(),
         catalog_version: 0,
+        mode: None,
     });
     // The remote catalog offers the working address.
     let engine = DecisionEngine::new(
@@ -1771,6 +1778,7 @@ async fn concurrent_recovery_requests_share_one_race() {
         source: IpSource::Cache,
         saved_at: now(),
         catalog_version: 0,
+        mode: None,
     });
     let engine = DecisionEngine::new(
         engine.config.clone(),

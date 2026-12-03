@@ -64,14 +64,17 @@ python3 tools/ip_probe.py www.google.com --sni g.cn
 python3 tools/ip_probe.py x.com --sni cloudflare-ech.com
 ```
 
-不指定也可以，脚本默认会自动尝试：
+不指定也可以，脚本默认会自动尝试（安全的外层名在前，真实域名最后）：
 
 ```text
+cloudflare-ech.com
+g.cn
+域名.
+<no SNI>
 真实域名
-ECH own
-ECH shared
-SNI 回退
 ```
+
+按顺序试，第一个能完成握手的步骤就是它的结果，再用这条重复采样 `rounds` 次。
 
 ## 手动 IP
 

@@ -10,7 +10,7 @@ use chrono::{DateTime, Duration, Utc};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
-use crate::strategy::IpSource;
+use crate::strategy::{IpSource, TlsMode};
 use crate::util::{atomic_write_private, now, read_json};
 
 const MAX_STALE_AGE_DAYS: i64 = 7;
@@ -42,6 +42,9 @@ pub struct LastGoodEntry {
     pub source: IpSource,
     pub saved_at: DateTime<Utc>,
     pub catalog_version: u64,
+    /// Mode that last worked; a cold connection starts here.
+    #[serde(default)]
+    pub mode: Option<TlsMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,6 +182,8 @@ struct PersistedLastGood {
     source: IpSource,
     saved_at: DateTime<Utc>,
     catalog_version: u64,
+    #[serde(default)]
+    mode: Option<TlsMode>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -303,6 +308,7 @@ impl CacheManager {
                             source: entry.source,
                             saved_at: entry.saved_at,
                             catalog_version: entry.catalog_version,
+                            mode: entry.mode,
                         },
                     )
                 })
@@ -410,6 +416,7 @@ impl CacheManager {
                                 source: entry.source,
                                 saved_at: entry.saved_at,
                                 catalog_version: entry.catalog_version,
+                                mode: entry.mode,
                             },
                         )
                     })
@@ -675,11 +682,28 @@ impl CacheManager {
         self.mark_routes_dirty();
     }
 
+    /// Drop every learned mode; the addresses stay as a first guess.
+    pub fn clear_route_modes(&self) {
+        let mut changed = false;
+        {
+            let mut data = self.data.write();
+            for entry in data.last_good.values_mut() {
+                if entry.mode.take().is_some() {
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.mark_routes_dirty();
+        }
+    }
+
     fn route_is_fresh(data: &CacheData, entry: &LastGoodEntry, timestamp: DateTime<Utc>) -> bool {
         data.last_good.get(&entry.domain).is_some_and(|existing| {
             let age = timestamp.signed_duration_since(existing.saved_at);
             existing.ip == entry.ip
                 && existing.source == entry.source
+                && existing.mode == entry.mode
                 && existing.catalog_version == entry.catalog_version
                 && age >= Duration::seconds(-1)
                 && age < Duration::seconds(60)
@@ -1009,6 +1033,7 @@ mod tests {
             source: IpSource::Remote,
             saved_at: now() - Duration::days(8),
             catalog_version: 3,
+            mode: None,
         });
         assert!(cache.last_good("github.com", 7).is_none());
         cache.put_last_good(LastGoodEntry {
@@ -1017,6 +1042,7 @@ mod tests {
             source: IpSource::Remote,
             saved_at: now() - Duration::days(2),
             catalog_version: 3,
+            mode: None,
         });
         let entry = cache.last_good("github.com", 7).unwrap();
         assert_eq!(entry.ip.to_string(), "20.205.243.166");
@@ -1096,6 +1122,39 @@ mod tests {
         assert!(cache.doh_answer("host4999.example.com", 1).is_some());
         assert!(cache.doh_answer("host0.example.com", 1).is_none());
         assert!(cache.ech("host4999.example.com", false).is_some());
+    }
+
+    #[test]
+    fn a_network_change_keeps_the_address_and_forgets_the_mode() {
+        let (_dir, cache) = manager();
+        let mut entry = sample_entry("example.com", "203.0.113.5");
+        entry.mode = Some(TlsMode::Ech);
+        cache.put_last_good(entry);
+
+        cache.clear_route_modes();
+
+        let stored = cache.last_good("example.com", 7).unwrap();
+        assert_eq!(stored.mode, None);
+        assert_eq!(stored.ip.to_string(), "203.0.113.5");
+    }
+
+    #[test]
+    fn the_learned_mode_survives_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        {
+            let cache = CacheManager::load(&path).unwrap();
+            let mut entry = sample_entry("example.com", "203.0.113.5");
+            entry.mode = Some(TlsMode::Ech);
+            cache.put_last_good(entry);
+            assert!(cache.flush_if_dirty());
+        }
+
+        let cache = CacheManager::load(&path).unwrap();
+        assert_eq!(
+            cache.last_good("example.com", 7).unwrap().mode,
+            Some(TlsMode::Ech)
+        );
     }
 
     /// Fake-SNI choices have their own dirty flag and file: a learned SNI is
@@ -1314,6 +1373,7 @@ mod tests {
             source: IpSource::Remote,
             saved_at: now(),
             catalog_version: 1,
+            mode: None,
         }
     }
 
