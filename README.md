@@ -112,6 +112,7 @@ VPN 模式把代理提供给接管范围内的 App，某个 App 如果读了代�
 
 - [图片中转](docs/image-relay.md)：参数、匹配规则、全站图片加速与隐私说明
 - [自建图片中转 Worker](docs/self-hosted-relay.md)：用自己的 Cloudflare 账号部署一份，做全站加速时推荐
+- [IP 探测技巧](docs/ip-probe-tool.md)：用 `tools/ip_probe.py` 找可用 IP，并生成可粘贴到手动 IP 的结果
 
 ## 许可
 
