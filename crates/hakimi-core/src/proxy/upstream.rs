@@ -510,15 +510,20 @@ async fn forward_with_uri(
         mirror_plan = Some(plan);
         match try_mirrors(
             ctx,
-            &mirror_plan.as_ref().unwrap(),
+            mirror_plan.as_ref().unwrap(),
+            &rule_uri,
             &method,
             &mirror_headers,
             upgrade_requested,
         )
         .await
         {
-            Some((mirrored_response, uri, prefix)) => {
+            Some((mut mirrored_response, uri, prefix)) => {
                 tracing::debug!(mirror = %prefix, path = %rule_uri.path(), "served through a mirror");
+                // The mirror is a transport, not the origin: drop anything that
+                // would let it speak for github.com (cookies, cache policy,
+                // security headers) before the response reaches the browser.
+                super::download::sanitize_mirror_response(mirrored_response.headers_mut());
                 response = mirrored_response;
                 response_uri = uri;
                 served_by_mirror = true;
@@ -749,6 +754,17 @@ async fn forward_with_uri(
                     .await;
                     let response = match attempt {
                         Ok(Ok(response)) if !mirror_failed(response.status()) => {
+                            // Same trust gate as the first attempt: a page in
+                            // place of the file must not become the download.
+                            if super::download::mirror_html_mismatch(&rule_uri, &response) {
+                                ctx.download.mirrors.cool_down(&prefix);
+                                tracing::warn!(
+                                    mirror = %prefix,
+                                    path = %rule_uri.path(),
+                                    "mirror answered a file request with html, trying the next one"
+                                );
+                                continue;
+                            }
                             ctx.download.mirrors.note_success(&prefix);
                             response
                         }
@@ -849,6 +865,7 @@ const MIRROR_TOTAL_BUDGET: Duration = Duration::from_secs(10);
 async fn try_mirrors(
     ctx: &ProxyContext,
     plan: &super::download::MirrorPlan,
+    requested: &Uri,
     method: &Method,
     headers: &HeaderMap,
     upgrade_requested: bool,
@@ -869,7 +886,23 @@ async fn try_mirrors(
         )
         .await;
         match attempt {
-            Ok(Ok(response)) if !mirror_failed(response.status()) => {
+            Ok(Ok(mut response)) if !mirror_failed(response.status()) => {
+                if super::download::mirror_html_mismatch(requested, &response) {
+                    ctx.download.mirrors.cool_down(prefix);
+                    tracing::warn!(
+                        mirror = %prefix,
+                        path = %requested.path(),
+                        "mirror answered a file request with html, trying the next one"
+                    );
+                    continue;
+                }
+                // A root-relative Location from a mirror would resolve against
+                // the original host in the browser, and gh-proxy embeds the
+                // signed asset URL in its redirect. Repair both before the
+                // browser follows them.
+                if super::download::rewrite_mirror_redirect(prefix, &mut response) {
+                    tracing::debug!(mirror = %prefix, "rewrote the mirror redirect");
+                }
                 ctx.download.mirrors.note_success(prefix);
                 return Some((response, uri, prefix.clone()));
             }

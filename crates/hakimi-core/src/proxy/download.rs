@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header;
-use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use http_body_util::Full;
 use hyper::body::{Frame, Incoming, SizeHint};
 use parking_lot::Mutex;
@@ -219,6 +219,28 @@ fn host_header(uri: &Uri) -> Option<HeaderValue> {
     HeaderValue::from_str(&value).ok()
 }
 
+/// True when a GitHub path names a file: a release asset, its
+/// `latest/download` shorthand, or a source archive. Every other shape under
+/// github.com is a web page, including `/releases/latest`, which 302s to a tag
+/// page and must stay direct: a mirror answers it with its own html instead.
+fn github_file_path(path: &str) -> bool {
+    let mut segments = path.split('/').filter(|segment| !segment.is_empty());
+    let (Some(_owner), Some(_repo), Some(kind)) =
+        (segments.next(), segments.next(), segments.next())
+    else {
+        return false;
+    };
+    match kind {
+        "releases" => match segments.next() {
+            Some("download") => true,
+            Some("latest") => matches!(segments.next(), Some("download")),
+            _ => false,
+        },
+        "archive" => true,
+        _ => false,
+    }
+}
+
 /// Built-in download host rules (hardcoded in v1)
 ///
 /// Runs on every request, so it compares without allocating: lowercasing the
@@ -236,8 +258,7 @@ pub(crate) fn candidate_uri(uri: &Uri) -> bool {
         return true;
     }
     if host.eq_ignore_ascii_case("github.com") {
-        let path = uri.path();
-        return path.contains("/releases/download/") || path.contains("/releases/latest/download/");
+        return github_file_path(uri.path());
     }
     const SUFFIX: &str = ".githubusercontent.com";
     // `str::get` returns `None` for an index that is not a character
@@ -291,18 +312,136 @@ pub(crate) fn mirror_candidate(uri: &Uri) -> bool {
     // /{owner}/{repo}/releases/download/… or /{owner}/{repo}/archive/…
     // matching on segments, not substrings: a blob path such as
     // /owner/repo/blob/main/archive/x.md is a web page and must stay direct
-    let mut segments = uri.path().split('/').filter(|segment| !segment.is_empty());
-    let (Some(_owner), Some(_repo), Some(kind)) =
-        (segments.next(), segments.next(), segments.next())
-    else {
+    github_file_path(uri.path())
+}
+
+/// A mirror that cannot find a file sometimes answers with its own front page
+/// and a `200` instead of a `404` (gh-proxy.com does exactly that for
+/// page-shaped paths). Serving html where a release asset or archive was
+/// requested is always wrong: the download is lost and the browser may cache
+/// that page under the GitHub URL. An explicit `.html`/`.htm` asset is the only
+/// case where html can be the requested file.
+pub(crate) fn mirror_html_mismatch<B>(requested: &Uri, response: &Response<B>) -> bool {
+    if !response.status().is_success() {
+        return false;
+    }
+    let Some(value) = response.headers().get(header::CONTENT_TYPE) else {
         return false;
     };
-    match kind {
-        // releases/latest/download is the shorthand form of the same asset
-        "releases" => matches!(segments.next(), Some("download" | "latest")),
-        "archive" => true,
-        _ => false,
+    let Ok(value) = value.to_str() else {
+        return false;
+    };
+    let mime = value.split(';').next().unwrap_or_default().trim();
+    if !mime.eq_ignore_ascii_case("text/html") {
+        return false;
     }
+    let path = requested.path().to_ascii_lowercase();
+    !(path.ends_with(".html") || path.ends_with(".htm"))
+}
+
+/// Mirror redirects need two corrections before they reach the browser.
+///
+/// The browser believes it is talking to the original host, so a root-relative
+/// `Location` such as ghfast.top's `/https://github.com/…` would resolve against
+/// github.com and become `https://github.com/https://github.com/…`. Those are
+/// absolutized against the mirror that produced them.
+///
+/// gh-proxy instead answers with
+/// `302 https://gh-proxy.com/https://release-assets…?sig=…&jwt=…`; passing that
+/// through would make the browser hand the signed URL — the asset credential —
+/// to the mirror as part of the next request. An embedded signed target is
+/// rewritten to the absolute URL and fetched directly. Absolute unsigned
+/// redirects are left alone: those are how a mirror hands the bytes back
+/// through itself. Site-relative paths that are not embedded URLs (`/login`)
+/// are left for the browser to resolve against the original host.
+pub(crate) fn rewrite_mirror_redirect<B>(prefix: &str, response: &mut Response<B>) -> bool {
+    if !response.status().is_redirection() {
+        return false;
+    }
+    let Some(location) = response.headers().get(header::LOCATION) else {
+        return false;
+    };
+    let Ok(location) = location.to_str() else {
+        return false;
+    };
+    let rewritten = match location.strip_prefix('/') {
+        Some(relative) => {
+            // Only the embedded `/{absolute url}` form is the mirror's; a plain
+            // site-relative path such as `/login` belongs to the original host
+            // and is left for the browser to resolve.
+            let Some(target) = embedded_absolute(relative) else {
+                return false;
+            };
+            if is_signed(target) {
+                // a credential must not travel through the mirror
+                target.to_string()
+            } else {
+                // keep the mirror's own path, absolute to its origin
+                format!("{prefix}{location}")
+            }
+        }
+        None => {
+            let Some(rest) = location.strip_prefix(prefix) else {
+                return false;
+            };
+            let Some(target) = embedded_absolute(rest.trim_start_matches('/')) else {
+                return false;
+            };
+            if !is_signed(target) {
+                return false;
+            }
+            target.to_string()
+        }
+    };
+    let Ok(value) = HeaderValue::from_str(&rewritten) else {
+        return false;
+    };
+    response.headers_mut().insert(header::LOCATION, value);
+    true
+}
+
+fn embedded_absolute(candidate: &str) -> Option<&str> {
+    (candidate.starts_with("https://") || candidate.starts_with("http://")).then_some(candidate)
+}
+
+fn is_signed(target: &str) -> bool {
+    target.parse::<Uri>().is_ok_and(|uri| signed_url(&uri))
+}
+
+/// Headers a mirror may contribute to a client response.
+///
+/// The client believes it is talking to github.com; the bytes come from a third
+/// party. A mirror therefore cannot be allowed to set cookies (they would be
+/// stored for github.com), to choose a cache policy (it would govern a github.com
+/// URL), or to send security headers for a site it does not own. Only file
+/// metadata survives the boundary, plus `Location` for the redirects handled by
+/// [`rewrite_mirror_redirect`]. The client cache policy is ours: a response that
+/// travelled through a mirror is never stored by the browser, so a misbehaving
+/// mirror cannot poison the cache under the original URL.
+const MIRROR_RESPONSE_HEADERS: &[HeaderName] = &[
+    header::CONTENT_TYPE,
+    header::CONTENT_LENGTH,
+    header::CONTENT_RANGE,
+    header::CONTENT_ENCODING,
+    header::CONTENT_DISPOSITION,
+    header::ACCEPT_RANGES,
+    header::ETAG,
+    header::LAST_MODIFIED,
+    header::LOCATION,
+];
+
+pub(crate) fn sanitize_mirror_response(headers: &mut HeaderMap) {
+    // `HeaderMap` has no retain, so collect first; this runs once per mirrored
+    // response, not per byte.
+    let foreign: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| !MIRROR_RESPONSE_HEADERS.contains(name))
+        .cloned()
+        .collect();
+    for name in foreign {
+        headers.remove(&name);
+    }
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
 }
 
 /// Signed URLs are never rewritten: the signature is the credential, and it
@@ -1210,6 +1349,9 @@ pub(crate) async fn segment(
         );
         let (mut parts, body) = response.into_parts();
         super::upstream::sanitize_response_headers(&mut parts.headers, false);
+        if mirrored {
+            sanitize_mirror_response(&mut parts.headers);
+        }
         return Response::from_parts(
             parts,
             ProxyBody::upstream(body, uri, StatusCode::OK, ctx.upstream.clone(), None),
@@ -1242,6 +1384,9 @@ pub(crate) async fn segment(
         );
         let (mut parts, body) = response.into_parts();
         super::upstream::sanitize_response_headers(&mut parts.headers, false);
+        if mirrored {
+            sanitize_mirror_response(&mut parts.headers);
+        }
         return Response::from_parts(
             parts,
             ProxyBody::upstream(body, uri, StatusCode::OK, ctx.upstream.clone(), None),
@@ -1250,6 +1395,9 @@ pub(crate) async fn segment(
 
     let (mut parts, body) = response.into_parts();
     super::upstream::sanitize_response_headers(&mut parts.headers, false);
+    if mirrored {
+        sanitize_mirror_response(&mut parts.headers);
+    }
 
     let (order_tx, order_rx) = mpsc::channel(512);
     let (out_tx, out_rx) = mpsc::channel::<Result<Bytes, String>>(8);
@@ -1371,9 +1519,10 @@ impl hyper::body::Body for SegmentedBody {
 mod tests {
     use super::{
         candidate_uri, claim, content_encoded, credential_headers, expected_chunk_len,
-        github_artifact_entry, headers_eligible, host_header, mirror_candidate, mirror_origins,
-        parse_content_range, plan_download, range_request_headers, response_eligible,
-        response_eligible_from, run_merger, signed_url, Shared, Source, Worker, MIB,
+        github_artifact_entry, headers_eligible, host_header, mirror_candidate,
+        mirror_html_mismatch, mirror_origins, parse_content_range, plan_download,
+        range_request_headers, response_eligible, response_eligible_from, rewrite_mirror_redirect,
+        run_merger, sanitize_mirror_response, signed_url, Shared, Source, Worker, MIB,
         NEXT_AFTER_STREAM_CHUNK,
     };
     use crate::cache::{CacheManager, LastGoodEntry};
@@ -1655,6 +1804,195 @@ mod tests {
     }
 
     #[test]
+    fn releases_latest_page_is_not_a_download() {
+        let page: Uri = "https://github.com/o/r/releases/latest".parse().unwrap();
+        assert!(!mirror_candidate(&page), "releases/latest is a web page");
+
+        let list: Uri = "https://github.com/o/r/releases".parse().unwrap();
+        assert!(!mirror_candidate(&list), "releases list is a web page");
+
+        let trailing: Uri = "https://github.com/o/r/releases/latest/".parse().unwrap();
+        assert!(!mirror_candidate(&trailing));
+        let tag: Uri = "https://github.com/o/r/releases/tag/v1".parse().unwrap();
+        assert!(!mirror_candidate(&tag), "a release tag page is not a file");
+        let assets: Uri = "https://github.com/o/r/releases/expanded_assets/v1"
+            .parse()
+            .unwrap();
+        assert!(!mirror_candidate(&assets));
+
+        let dl: Uri = "https://github.com/o/r/releases/latest/download/x.zip"
+            .parse()
+            .unwrap();
+        assert!(mirror_candidate(&dl), "latest/download is a file");
+    }
+
+    #[test]
+    fn a_mirror_page_is_not_the_download() {
+        let build = |status: StatusCode, content_type: Option<&'static str>| {
+            let mut response = Response::new(Full::new(Bytes::new()));
+            *response.status_mut() = status;
+            if let Some(value) = content_type {
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_TYPE, HeaderValue::from_static(value));
+            }
+            response
+        };
+
+        let asset: Uri = "https://github.com/o/r/releases/download/v1/x.zip"
+            .parse()
+            .unwrap();
+        assert!(mirror_html_mismatch(
+            &asset,
+            &build(StatusCode::OK, Some("text/html"))
+        ));
+        assert!(mirror_html_mismatch(
+            &asset,
+            &build(StatusCode::OK, Some("text/html; charset=utf-8"))
+        ));
+        assert!(!mirror_html_mismatch(
+            &asset,
+            &build(StatusCode::OK, Some("application/zip"))
+        ));
+        assert!(!mirror_html_mismatch(&asset, &build(StatusCode::OK, None)));
+        // a 404 page is a status failure, handled before this check
+        assert!(!mirror_html_mismatch(
+            &asset,
+            &build(StatusCode::NOT_FOUND, Some("text/html"))
+        ));
+
+        // a release asset that really is html stays eligible
+        let html: Uri = "https://github.com/o/r/releases/download/v1/page.html"
+            .parse()
+            .unwrap();
+        assert!(!mirror_html_mismatch(
+            &html,
+            &build(StatusCode::OK, Some("text/html"))
+        ));
+    }
+
+    #[test]
+    fn a_mirror_redirect_is_repaired_before_the_browser_sees_it() {
+        let redirect = |location: &'static str| {
+            let mut response = Response::new(Full::new(Bytes::new()));
+            *response.status_mut() = StatusCode::FOUND;
+            response
+                .headers_mut()
+                .insert(header::LOCATION, HeaderValue::from_static(location));
+            response
+        };
+
+        // gh-proxy embeds the signed URL behind its own origin: fetch it direct
+        let mut signed_absolute = redirect(
+            "https://gh-proxy.com/https://release-assets.githubusercontent.com/a/b?sig=abc&jwt=def",
+        );
+        assert!(rewrite_mirror_redirect(
+            "https://gh-proxy.com",
+            &mut signed_absolute
+        ));
+        assert_eq!(
+            signed_absolute.headers()[header::LOCATION],
+            "https://release-assets.githubusercontent.com/a/b?sig=abc&jwt=def"
+        );
+
+        // an absolute unsigned redirect is how the mirror hands the bytes back
+        let mut unsigned =
+            redirect("https://gh-proxy.com/https://github.com/o/r/releases/download/v1/x.zip");
+        assert!(!rewrite_mirror_redirect(
+            "https://gh-proxy.com",
+            &mut unsigned
+        ));
+
+        // ghfast.top's root-relative form must not resolve against github.com
+        let mut relative = redirect("/https://github.com/o/r/releases/download/v1/x.zip");
+        assert!(rewrite_mirror_redirect("https://ghfast.top", &mut relative));
+        assert_eq!(
+            relative.headers()[header::LOCATION],
+            "https://ghfast.top/https://github.com/o/r/releases/download/v1/x.zip"
+        );
+
+        // a root-relative signed target still goes direct, not through the mirror
+        let mut relative_signed =
+            redirect("/https://release-assets.githubusercontent.com/a/b?sig=abc");
+        assert!(rewrite_mirror_redirect(
+            "https://ghfast.top",
+            &mut relative_signed
+        ));
+        assert_eq!(
+            relative_signed.headers()[header::LOCATION],
+            "https://release-assets.githubusercontent.com/a/b?sig=abc"
+        );
+
+        // a plain relative path belongs to the original host and is untouched
+        let mut plain = redirect("/some/path");
+        assert!(!rewrite_mirror_redirect("https://ghfast.top", &mut plain));
+        assert_eq!(plain.headers()[header::LOCATION], "/some/path");
+
+        // a redirect that is not embedded, and a non-redirect response
+        let mut foreign = redirect("https://example.com/x?sig=1");
+        assert!(!rewrite_mirror_redirect(
+            "https://gh-proxy.com",
+            &mut foreign
+        ));
+        let mut ok = Response::new(Full::new(Bytes::new()));
+        *ok.status_mut() = StatusCode::OK;
+        assert!(!rewrite_mirror_redirect("https://gh-proxy.com", &mut ok));
+    }
+
+    #[test]
+    fn a_mirror_cannot_speak_for_github() {
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("content-type", "application/zip"),
+            ("content-length", "12345"),
+            ("content-range", "bytes 0-10/12345"),
+            ("content-encoding", "identity"),
+            ("content-disposition", "attachment; filename=x.zip"),
+            ("accept-ranges", "bytes"),
+            ("etag", "\"abc\""),
+            ("last-modified", "Thu, 03 Dec 2026 02:04:34 GMT"),
+            ("location", "https://example.com/x"),
+            // everything below must not reach the browser
+            ("set-cookie", "session=evil; Domain=github.com; Path=/"),
+            ("cache-control", "public, max-age=86400"),
+            ("content-security-policy", "default-src 'none'"),
+            ("x-frame-options", "DENY"),
+            ("server", "evil-mirror"),
+            ("cf-ray", "abc123"),
+            ("alt-svc", "h3=\":443\""),
+            ("report-to", "{}"),
+        ] {
+            headers.insert(name, value.parse().unwrap());
+        }
+        sanitize_mirror_response(&mut headers);
+        for kept in [
+            "content-type",
+            "content-length",
+            "content-range",
+            "content-encoding",
+            "content-disposition",
+            "accept-ranges",
+            "etag",
+            "last-modified",
+            "location",
+        ] {
+            assert!(headers.contains_key(kept), "{kept} must survive");
+        }
+        for dropped in [
+            "set-cookie",
+            "content-security-policy",
+            "x-frame-options",
+            "server",
+            "cf-ray",
+            "alt-svc",
+            "report-to",
+        ] {
+            assert!(!headers.contains_key(dropped), "{dropped} must be dropped");
+        }
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    }
+
+    #[test]
     fn mirror_candidate_is_narrower_than_segment_rules() {
         let codeload: Uri = "https://codeload.github.com/o/r/zip/1".parse().unwrap();
         let dl: Uri = "https://github.com/o/r/releases/download/v1/x"
@@ -1797,6 +2135,12 @@ mod tests {
         let uri: Uri = "https://github.com/owner/repo".parse().unwrap();
         assert!(!candidate_uri(&uri));
         let uri: Uri = "https://github.com/owner/repo/blob/main/x.zip"
+            .parse()
+            .unwrap();
+        assert!(!candidate_uri(&uri));
+        // segment rules now use the same segment shapes as the mirror: a page
+        // that merely contains the words is not a download
+        let uri: Uri = "https://github.com/owner/repo/blob/main/releases/download/x.md"
             .parse()
             .unwrap();
         assert!(!candidate_uri(&uri));
