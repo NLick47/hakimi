@@ -276,6 +276,39 @@ def handshake(ip: str, sni: str | None, timeout: float, insecure: bool) -> float
                 pass
 
 
+MAX_CANDIDATES = 48
+MAX_SEED_SUBNETS = 2
+
+COMMON_LAST_OCTETS = [
+    1, 2, 17, 18, 19, 20, 65, 66, 67, 83, 84, 85,
+    100, 101, 102, 103, 113, 114, 115, 132, 133, 134, 135, 136, 137, 138, 139, 149, 150,
+    155, 156, 161, 162, 167, 170, 177, 199, 200, 225, 226, 232, 238, 241, 249,
+]
+
+
+def expand_subnet_ips(seed_ips: Iterable[str], max_subnets: int = MAX_SEED_SUBNETS) -> set[str]:
+    octets = COMMON_LAST_OCTETS
+    out: set[str] = set()
+    prefixes: list[str] = []
+    for value in seed_ips:
+        try:
+            addr = ipaddress.ip_address(value)
+        except ValueError:
+            continue
+        if addr.version != 4:
+            continue
+        parts = str(addr).split(".")
+        prefix = ".".join(parts[:3])
+        if prefix not in prefixes:
+            prefixes.append(prefix)
+    buckets = [[f"{prefix}.{last}" for last in octets] for prefix in prefixes[:max_subnets]]
+    for index in range(max((len(bucket) for bucket in buckets), default=0)):
+        for bucket in buckets:
+            if index < len(bucket):
+                out.add(bucket[index])
+    return out
+
+
 def parse_manual_ip(value: Any) -> tuple[str | None, str | None, str | None]:
     if isinstance(value, str):
         return normalize_ip(value), None, None
@@ -455,9 +488,15 @@ def candidates_for_target(
         else:
             warnings.append(f"{domain}: invalid candidate ignored: {value}")
 
+    resolved: set[str] = set()
     if use_doh and target.get("doh", True):
         resolved = resolve_doh(domain, doh_endpoints, include_ipv6, doh_timeout, workers)
         candidates |= resolved
+    seed_ips = sorted(candidates | resolved, key=lambda ip: ipaddress.ip_address(ip))
+    candidates |= expand_subnet_ips(seed_ips)
+    if len(candidates) > MAX_CANDIDATES:
+        ordered = sorted(candidates, key=lambda ip: ipaddress.ip_address(ip))
+        candidates = set(ordered[:MAX_CANDIDATES])
 
     probe_snis = target.get("probeSnis")
     if not isinstance(probe_snis, list) or not probe_snis:
@@ -473,6 +512,7 @@ def candidates_for_target(
         "probeSnis": probe_snis,
         "maxIps": int(target.get("maxIps", 16)),
         "currentIps": current,
+        "seedIps": sorted(resolved),
         "raw": target,
     }
     return sorted(candidates, key=lambda ip: (ipaddress.ip_address(ip).version, ip)), meta, warnings
@@ -496,45 +536,73 @@ def probe_target(
     ]
     scores: dict[str, dict[str, Any]] = {}
 
-    def one(ip: str) -> tuple[str, list[tuple[str, float | None]]]:
-        values: list[tuple[str, float | None]] = []
+    def one(ip: str) -> tuple[str, dict[str, Any]]:
+        scan_timeout = min(timeout, 1.2)
+        chosen_step = None
         for step in steps:
-            for _ in range(rounds):
-                step_insecure = insecure or bool(step.get("approx"))
-                values.append((step["mode"], handshake(ip, step["sni"], timeout, step_insecure)))
-        return ip, values
+            step_insecure = (
+                insecure
+                or bool(step.get("approx"))
+                or (step.get("sni") is not None and step.get("sni") != meta["domain"])
+            )
+            if handshake(ip, step["sni"], scan_timeout, step_insecure) is not None:
+                chosen_step = step
+                break
+        if chosen_step is None:
+            return ip, {
+                "success": 0,
+                "rounds": len(steps),
+                "medianMs": None,
+                "minMs": None,
+                "maxMs": None,
+                "steps": step_labels,
+                "bestMode": None,
+                "bestModeMedianMs": None,
+                "byMode": {},
+            }
+        step_insecure = (
+            insecure
+            or bool(chosen_step.get("approx"))
+            or (chosen_step.get("sni") is not None and chosen_step.get("sni") != meta["domain"])
+        )
+        samples: list[float] = []
+        for _ in range(rounds):
+            value = handshake(ip, chosen_step["sni"], timeout, step_insecure)
+            if value is not None:
+                samples.append(value)
+        if not samples:
+            return ip, {
+                "success": 0,
+                "rounds": rounds,
+                "medianMs": None,
+                "minMs": None,
+                "maxMs": None,
+                "steps": step_labels,
+                "bestMode": None,
+                "bestModeMedianMs": None,
+                "byMode": {},
+            }
+        median = statistics.median(samples)
+        return ip, {
+            "success": len(samples),
+            "rounds": rounds,
+            "medianMs": round(median, 1),
+            "minMs": round(min(samples), 1),
+            "maxMs": round(max(samples), 1),
+            "steps": step_labels,
+            "bestMode": chosen_step["mode"],
+            "bestModeMedianMs": round(median, 1),
+            "byMode": {
+                chosen_step["mode"]: {
+                    "success": len(samples),
+                    "medianMs": round(median, 1),
+                }
+            },
+        }
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        for ip, values in pool.map(one, candidates):
-            ok = [v for _, v in values if v is not None]
-            by_mode: dict[str, list[float]] = defaultdict(list)
-            for mode, value in values:
-                if value is not None:
-                    by_mode[mode].append(value)
-            best_mode = None
-            best_median = None
-            for mode, samples in by_mode.items():
-                med = statistics.median(samples)
-                if best_median is None or med < best_median:
-                    best_median = med
-                    best_mode = mode
-            scores[ip] = {
-                "success": len(ok),
-                "rounds": rounds * len(steps),
-                "medianMs": round(statistics.median(ok), 1) if ok else None,
-                "minMs": round(min(ok), 1) if ok else None,
-                "maxMs": round(max(ok), 1) if ok else None,
-                "steps": step_labels,
-                "bestMode": best_mode,
-                "bestModeMedianMs": round(best_median, 1) if best_median is not None else None,
-                "byMode": {
-                    mode: {
-                        "success": len(samples),
-                        "medianMs": round(statistics.median(samples), 1),
-                    }
-                    for mode, samples in by_mode.items()
-                },
-            }
+        for ip, score in pool.map(one, candidates):
+            scores[ip] = score
     return {"meta": meta, "scores": scores}
 
 
@@ -710,14 +778,6 @@ def standalone_config(domains: list[str], args: argparse.Namespace) -> dict[str,
             "doh": not args.no_doh,
             "standalone": True,
         }
-        if not args.sni:
-            target["defaultRoute"] = {
-                "attempts": [
-                    {"mode": "direct"},
-                    {"mode": "ech", "ech": "shared"},
-                    {"mode": "sni", "sni": []},
-                ]
-            }
         targets.append(target)
     if not targets:
         raise ValueError("no valid domains supplied")
@@ -730,22 +790,22 @@ def main(argv: list[str] | None = None) -> int:
         description="独立 IP 探测：直接输入域名，输出可粘贴到 hakimi 的手动 IP 文本。"
     )
     parser.add_argument("domains", nargs="+", help="要探测的域名，例如 duckduckgo.com www.google.com")
-    parser.add_argument("--rounds", type=int, default=3, help="每个 IP 的握手次数，默认 3")
-    parser.add_argument("--timeout", type=float, default=2.0, help="连接超时秒数")
-    parser.add_argument("--doh-timeout", type=float, default=8.0, help="DoH 超时秒数")
-    parser.add_argument("--workers", type=int, default=16, help="并发数")
-    parser.add_argument("--min-success", type=int, default=2, help="判定存活所需的成功次数")
-    parser.add_argument("--max-add-ms", type=float, default=1500.0, help="没有当前 IP 时建议新增 IP 的最大中位延迟")
-    parser.add_argument("--no-doh", action="store_true", help="不通过 DoH 发现新 IP")
-    parser.add_argument("--include-ipv6", action="store_true", help="包含 AAAA 记录")
-    parser.add_argument("--insecure", action="store_true", help="跳过 TLS 证书校验")
-    parser.add_argument("--sni", action="append", default=[], help="覆盖自动 SNI 阶梯，可重复")
-    parser.add_argument("--doh-url", action="append", default=None, help="DoH 端点，可重复")
-    parser.add_argument("--manual-ip", action="append", default=[], help="额外探测 IP，可重复")
-    parser.add_argument("--manual-site", help="限制 --manual-ip 的站点，独立模式站点名为 cli")
+    parser.add_argument("--sni", action="append", default=[], help="指定 SNI，可重复")
+    parser.add_argument("--manual-ip", action="append", default=[], help="手动加入 IP，可重复")
     parser.add_argument("--verbose", action="store_true", help="打印完整技术报告")
     parser.add_argument("--out-dir", help="写入报告文件，而不是打印到控制台")
     args = parser.parse_args(argv)
+    args.rounds = 3
+    args.timeout = 2.0
+    args.doh_timeout = 8.0
+    args.workers = 64
+    args.min_success = 1
+    args.max_add_ms = 1500.0
+    args.no_doh = False
+    args.include_ipv6 = False
+    args.insecure = False
+    args.manual_site = None
+    args.doh_url = None
 
     if args.rounds < 1:
         parser.error("--rounds must be >= 1")

@@ -98,28 +98,44 @@ Applied Privacy  https://doh.applied-privacy.net/query
 DeCloudUs        https://dns.decloudus.com/dns-query
 ```
 
-这些和 `gitee-catalog/doh.json` 保持一致。
+这些和 `gitee-catalog/doh.json` 保持一致，脚本会自动合并它们的解析结果。
 
-如果不想用 DoH，只测手动或已有 IP：
+## 自动扩展
 
-```bash
-python3 tools/ip_probe.py 域名 --no-doh
+DoH 往往只能给出很少的种子地址，所以脚本会做一轮同网段扩展：
+
+```text
+DoH 种子 IP + 手动 IP
+  ↓
+取每个种子的 /24
+  ↓
+探测该网段内的常见边缘尾号
+  ↓
+用多 SNI 阶梯逐个握手验证
 ```
 
-## 常用参数
+整个过程自动完成，不需要额外参数。候选总数有上限，探测时间通常在十秒级。
+
+一个实际例子：
 
 ```bash
---rounds N       每个 IP 探测几轮，默认 3
---timeout N      连接超时秒数，默认 2
---doh-timeout N  DoH 超时秒数，默认 8
---workers N      并发数，默认 16
+python3 tools/ip_probe.py www.google.com --manual-ip 58.63.233.101
+```
+
+会以 `58.63.233.101` 为种子扩展整段，输出该网段内可用的 Google 边缘地址。
+
+## 参数
+
+只有四个可选参数：
+
+```bash
 --sni SNI        指定 SNI，可重复
---manual-ip IP   手动加入 IP，可重复
---no-doh         不通过 DoH 发现新 IP
---insecure       跳过证书校验
+--manual-ip IP   手动加入 IP（同时作为扩展种子），可重复
 --verbose        打印完整技术报告
 --out-dir DIR    写入报告文件，而不是只打印到控制台
 ```
+
+其余参数（探测轮数、超时、并发、存活阈值）都由脚本内置，不需要调整。
 
 ## 输出到文件
 
@@ -160,12 +176,12 @@ hakimi-user-ips.txt
 1. DoH 拿不到目标域名的可用地址
 2. DoH 虽然返回了地址，但这些地址在当前网络下无法连通
 
-脚本探测的是候选 IP 是否能完成 TCP + TLS 握手，不等于真实页面一定可用。
+脚本先用较短超时快速扫一遍，再对通过握手的地址复测延迟。它证明的是这个 IP 的 TCP + TLS 可达，不等于真实页面一定可用。
 
 尤其注意：
 
-- `ECH own` / `ECH shared` 是近似探测，Python 标准库不能完整执行 ECH
-- `--insecure` 只适合找候选 IP，不能证明线路可用
+- ECH 相关步骤是近似探测，Python 标准库不能完整执行 ECH
+- 伪装 SNI 和 ECH 步骤无法校验证书，只代表外层握手成功
 - `*.googlevideo.com` 这类节点唯一域名不要写手动 IP，会导致 404 类故障
 - 最终请在 hakimi 里用真实线路再验证一次
 
