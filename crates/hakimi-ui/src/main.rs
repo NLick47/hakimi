@@ -1114,19 +1114,28 @@ fn refresh_snapshot(ctx: &AppContext, include_user_ips: bool) -> app_state::UiSn
     let user_ip_working;
     let user_ip_failed;
     let user_ip_pending;
+    let user_ip_groups;
     let user_ip_entries = if include_user_ips {
         let user_ip_results = ctx.user_ip_results.borrow();
         let armed = ctx.user_ip_delete_armed.borrow();
         let armed_ips = ctx.user_ip_delete_ip_armed.borrow();
+        let collapsed = ctx.user_ip_collapsed.borrow();
         let user_view = runtime.user_ips_view();
-        let list =
-            user_ips_ui::derive_entries(&user_view, &query, &user_ip_results, &armed, &armed_ips);
+        let list = user_ips_ui::derive_entries(
+            &user_view,
+            &query,
+            &user_ip_results,
+            &armed,
+            &armed_ips,
+            &collapsed,
+        );
         user_ip_total = list.host_count;
         user_ip_hits = list.hits;
         user_ip_addresses = list.ip_count;
         user_ip_working = list.working;
         user_ip_failed = list.failed;
         user_ip_pending = list.pending;
+        user_ip_groups = list.groups;
         list.entries
     } else {
         user_ip_total = 0;
@@ -1135,6 +1144,7 @@ fn refresh_snapshot(ctx: &AppContext, include_user_ips: bool) -> app_state::UiSn
         user_ip_working = 0;
         user_ip_failed = 0;
         user_ip_pending = 0;
+        user_ip_groups = Vec::new();
         Vec::new()
     };
     let user_ips_hit = if include_user_ips && !query.is_empty() {
@@ -1178,6 +1188,15 @@ fn refresh_snapshot(ctx: &AppContext, include_user_ips: bool) -> app_state::UiSn
     } else {
         String::new()
     };
+    let user_ip_toggle_all = if include_user_ips && !user_ip_groups.is_empty() {
+        if user_ip_groups.iter().all(|group| !group.open) {
+            "全部展开".to_string()
+        } else {
+            "全部收起".to_string()
+        }
+    } else {
+        String::new()
+    };
     let user_ip_domains = if include_user_ips {
         existing_domains(runtime)
     } else {
@@ -1199,8 +1218,10 @@ fn refresh_snapshot(ctx: &AppContext, include_user_ips: bool) -> app_state::UiSn
         doh_rows: net.doh_entries,
         mirror_rows: net.mirror_entries,
         user_ip_entries,
+        user_ip_groups,
         user_ip_empty,
         user_ip_summary,
+        user_ip_toggle_all,
         user_ips_hit,
         user_ip_domains,
     }
@@ -1358,8 +1379,12 @@ impl Ui {
         if s.user_ip_entries.get() != snap.user_ip_entries {
             s.user_ip_entries.set(snap.user_ip_entries);
         }
+        if s.user_ip_groups.get() != snap.user_ip_groups {
+            s.user_ip_groups.set(snap.user_ip_groups);
+        }
         set_str(s.user_ip_empty, snap.user_ip_empty);
         set_str(s.user_ip_summary, snap.user_ip_summary);
+        set_str(s.user_ip_toggle_all, snap.user_ip_toggle_all);
         set_str(s.user_ips_hit, snap.user_ips_hit);
         if s.user_ip_domains.get() != snap.user_ip_domains {
             s.user_ip_domains.set(snap.user_ip_domains);
@@ -1952,6 +1977,30 @@ impl Ui {
                 set_user_ip_search(s, &text);
                 self.refresh();
             }
+            Action::UserIpToggle(host) => {
+                let mut collapsed = self.ctx.user_ip_collapsed.borrow_mut();
+                if !collapsed.remove(&host) {
+                    collapsed.insert(host);
+                }
+                drop(collapsed);
+                self.refresh();
+            }
+            Action::UserIpToggleAll => {
+                let keys: Vec<String> = s
+                    .user_ip_groups
+                    .get()
+                    .iter()
+                    .map(|group| group.key.clone())
+                    .collect();
+                let mut collapsed = self.ctx.user_ip_collapsed.borrow_mut();
+                if !keys.is_empty() && keys.iter().all(|key| collapsed.contains(key)) {
+                    collapsed.clear();
+                } else {
+                    collapsed.extend(keys);
+                }
+                drop(collapsed);
+                self.refresh();
+            }
             Action::UserIpDelete(host) => {
                 if !self
                     .ctx
@@ -1972,6 +2021,7 @@ impl Ui {
                                 .user_ip_delete_ip_armed
                                 .borrow_mut()
                                 .retain(|(armed_host, _)| armed_host != &host);
+                            self.ctx.user_ip_collapsed.borrow_mut().remove(&host);
                             set_user_ip_notice(s, format!("已删除 {host}"), 1);
                             self.refresh();
                         }
@@ -3163,6 +3213,7 @@ fn main() -> Result<()> {
         expanded: RefCell::new(expanded),
         sweep: sweep.clone(),
         user_ip_results: RefCell::new(HashMap::new()),
+        user_ip_collapsed: RefCell::new(HashSet::new()),
         user_ip_delete_armed: RefCell::new(HashSet::new()),
         user_ip_delete_ip_armed: RefCell::new(HashSet::new()),
     };

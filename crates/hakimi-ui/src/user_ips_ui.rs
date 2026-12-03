@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use hakimi_core::user_ips::{ImportPreview, UserIpListView};
 
-use crate::model::{UserIpEntry, UserIpProbe};
+use crate::model::{UserIpEntry, UserIpGroup, UserIpProbe};
 
 /// The filtered list plus list-wide numbers.
 ///
@@ -11,6 +11,7 @@ use crate::model::{UserIpEntry, UserIpProbe};
 /// contradict the unscoped counts.
 pub(crate) struct UserIpsList {
     pub entries: Vec<UserIpEntry>,
+    pub groups: Vec<UserIpGroup>,
     pub host_count: usize,
     pub ip_count: usize,
     pub hits: usize,
@@ -27,6 +28,7 @@ pub(crate) fn derive_entries(
     results: &HashMap<(String, String), UserIpProbe>,
     armed: &HashSet<String>,
     armed_ips: &HashSet<(String, String)>,
+    collapsed: &HashSet<String>,
 ) -> UserIpsList {
     let query = query.trim().to_lowercase();
     let mut entries = Vec::new();
@@ -73,8 +75,30 @@ pub(crate) fn derive_entries(
             first: hits == 1,
         });
     }
+    let mut groups: Vec<UserIpGroup> = Vec::new();
+    for entry in &entries {
+        let key = entry.site.clone().unwrap_or_default();
+        if let Some(group) = groups.iter_mut().find(|group| group.key == key) {
+            group.entries.push(entry.clone());
+        } else {
+            groups.push(UserIpGroup {
+                key: key.clone(),
+                site: if key.is_empty() {
+                    "未分组".to_string()
+                } else {
+                    key.clone()
+                },
+                open: !collapsed.contains(&key),
+                entries: vec![entry.clone()],
+            });
+        }
+    }
+    groups.sort_by(|a, b| {
+        (a.key.is_empty(), a.site.to_lowercase()).cmp(&(b.key.is_empty(), b.site.to_lowercase()))
+    });
     UserIpsList {
         entries,
+        groups,
         host_count: view.host_count,
         ip_count,
         hits,
@@ -168,7 +192,7 @@ mod tests {
             ("b.example", None, false),
             ("c.example", Some("site"), true),
         ]);
-        let list = derive_entries(&view, "", &HashMap::new(), &HashSet::new(), &HashSet::new());
+        let list = derive_entries(&view, "", &HashMap::new(), &HashSet::new(), &HashSet::new(), &HashSet::new());
         assert_eq!(list.host_count, 3);
         assert_eq!(list.ip_count, 3);
         assert_eq!(list.hits, 3);
@@ -184,6 +208,7 @@ mod tests {
             &HashMap::new(),
             &HashSet::new(),
             &HashSet::new(),
+            &HashSet::new(),
         );
         assert_eq!(list.hits, 1);
         assert_eq!(list.entries.len(), 1);
@@ -193,12 +218,46 @@ mod tests {
     }
 
     #[test]
+    fn collapsed_sites_are_closed_but_still_searchable() {
+        let view = view(&[
+            ("a.example", Some("site"), true),
+            ("b.example", Some("site"), true),
+        ]);
+        let mut collapsed = HashSet::new();
+        collapsed.insert("site".to_string());
+        let list = derive_entries(
+            &view,
+            "",
+            &HashMap::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &collapsed,
+        );
+        assert_eq!(list.groups.len(), 1);
+        assert!(!list.groups[0].open);
+        assert_eq!(list.groups[0].entries.len(), 2);
+
+        let list = derive_entries(
+            &view,
+            "a.example",
+            &HashMap::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &collapsed,
+        );
+        assert_eq!(list.entries.len(), 1);
+        assert_eq!(list.groups[0].entries.len(), 1);
+        assert!(!list.groups[0].open);
+    }
+
+    #[test]
     fn a_search_term_only_matches_domains_not_site_names() {
         let view = view(&[("a.example", Some("site"), true)]);
         let list = derive_entries(
             &view,
             "site",
             &HashMap::new(),
+            &HashSet::new(),
             &HashSet::new(),
             &HashSet::new(),
         );
@@ -236,6 +295,7 @@ mod tests {
             &results,
             &HashSet::new(),
             &HashSet::new(),
+            &HashSet::new(),
         );
         assert_eq!(list.entries.len(), 1);
         assert_eq!(
@@ -251,7 +311,7 @@ mod tests {
         let view = view(&[("a.example", None, false), ("b.example", None, false)]);
         let mut armed = HashSet::new();
         armed.insert(("a.example".to_string(), "1.1.1.1".to_string()));
-        let list = derive_entries(&view, "", &HashMap::new(), &HashSet::new(), &armed);
+        let list = derive_entries(&view, "", &HashMap::new(), &HashSet::new(), &armed, &HashSet::new());
         assert!(list.entries[0].armed_ips.contains("1.1.1.1"));
         assert!(list.entries[1].armed_ips.is_empty());
     }

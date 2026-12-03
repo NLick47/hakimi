@@ -1,9 +1,9 @@
 use windui::prelude::*;
 
 use crate::app_state::{Action, UiSignals};
-use crate::model::{UserIpDomain, UserIpEntry, UserIpProbe};
+use crate::model::{UserIpDomain, UserIpEntry, UserIpGroup, UserIpProbe};
 use crate::theme;
-use crate::view::common::{card, ghost_button, pill_button, text_button};
+use crate::view::common::{ghost_button, pill_button, text_button};
 
 fn primary(label: &'static str) -> Element {
     Element::button(label)
@@ -45,47 +45,37 @@ fn verdict(probe: Option<&UserIpProbe>) -> (String, Color) {
     }
 }
 
-fn footer_row(entry: &UserIpEntry, s: UiSignals, tx: Sender<Action>) -> Element {
+fn inline_add_row(entry: &UserIpEntry, s: UiSignals, tx: Sender<Action>) -> Element {
     let host = entry.host.clone();
-    let inline_host = s.user_ip_inline_host;
+    let inline_ip = s.user_ip_inline_ip;
     let active_host = host.clone();
-    let active = inline_host.map(move |current| current == &active_host);
-    let inactive = active.map(|shown| !shown);
-    let open_tx = tx.clone();
-    let open_host = host.clone();
+    let active = s.user_ip_inline_host.map(move |current| current == &active_host);
     let add_tx = tx.clone();
     let add_host = host.clone();
     let commit_tx = add_tx.clone();
+    let commit_ip = inline_ip;
     let commit_host = add_host.clone();
     let cancel_tx = tx.clone();
-    let inline_ip = s.user_ip_inline_ip;
-    let test_tx = tx.clone();
-    let test_host = host.clone();
-    let test_ips: Vec<String> = entry.ips.iter().map(|(ip, _)| ip.clone()).collect();
-    let edit_tx = tx.clone();
-    let edit_host = host.clone();
-    let del_tx = tx.clone();
-    let del_host = host.clone();
     Element::row()
         .width_match()
         .height(34)
         .padding_edges(Insets {
-            left: 28,
-            right: 16,
+            left: 2,
+            right: 2,
             top: 3,
-            bottom: 7,
+            bottom: 0,
         })
         .cross(Align::Center)
         .spacing(6)
+        .visible_signal(active)
         .child(
             Element::text_input(inline_ip, "输入 IP")
                 .weight(1.0)
-                .height(26)
+                .height(28)
                 .font_size(11.5)
                 .corner(5.0)
-                .visible_signal(active)
                 .on_commit(move |_| {
-                    let ip = inline_ip.get().trim().to_string();
+                    let ip = commit_ip.get().trim().to_string();
                     if !ip.is_empty() {
                         let _ = commit_tx.send(Action::UserIpInlineAdd {
                             host: commit_host.clone(),
@@ -95,66 +85,93 @@ fn footer_row(entry: &UserIpEntry, s: UiSignals, tx: Sender<Action>) -> Element 
                 }),
         )
         .child(
-            action("添加", theme::ACCENT)
-                .visible_signal(active)
-                .on_click(move |_| {
-                    let ip = inline_ip.get().trim().to_string();
-                    if !ip.is_empty() {
-                        let _ = add_tx.send(Action::UserIpInlineAdd {
-                            host: add_host.clone(),
-                            ip: ip.clone(),
-                        });
-                    }
-                }),
-        )
-        .child(
-            action("取消", theme::TEXT_MUTED)
-                .visible_signal(active)
-                .on_click(move |_| {
-                    let _ = cancel_tx.send(Action::UserIpInlineOpen(String::new()));
-                }),
-        )
-        .child(
-            Element::row()
-                .height(24)
-                .padding_edges(Insets {
-                    left: 0,
-                    right: 8,
-                    top: 0,
-                    bottom: 0,
-                })
-                .cross(Align::Center)
-                .corner(5.0)
-                .clickable()
-                .visible_signal(inactive)
-                .on_click(move |_| {
-                    let _ = open_tx.send(Action::UserIpInlineOpen(open_host.clone()));
-                })
-                .child(
-                    Element::label("＋ 添加一个 IP")
-                        .font_size(12.5)
-                        .fg(theme::ACCENT),
-                ),
-        )
-        .child(Element::flex_spacer().visible_signal(inactive))
-        .child(
-            action("测试", theme::TEXT_SECONDARY)
-                .visible_signal(inactive)
-                .on_click(move |_| {
-                    let _ = test_tx.send(Action::UserIpProbeAll {
-                        host: test_host.clone(),
-                        ips: test_ips.clone(),
+            action("添加", theme::ACCENT).on_click(move |_| {
+                let ip = inline_ip.get().trim().to_string();
+                if !ip.is_empty() {
+                    let _ = add_tx.send(Action::UserIpInlineAdd {
+                        host: add_host.clone(),
+                        ip,
                     });
-                }),
+                }
+            }),
         )
         .child(
-            action("编辑", theme::TEXT_SECONDARY)
-                .visible_signal(inactive)
+            action("取消", theme::TEXT_MUTED).on_click(move |_| {
+                let _ = cancel_tx.send(Action::UserIpInlineOpen(String::new()));
+            }),
+        )
+}
+
+fn entry_card(entry: UserIpEntry, s: UiSignals, tx: Sender<Action>) -> Element {
+    let host = entry.host.clone();
+    let add_tx = tx.clone();
+    let add_host = host.clone();
+    let edit_tx = tx.clone();
+    let edit_host = host.clone();
+    let edit_action_tx = tx.clone();
+    let edit_action_host = host.clone();
+    let test_tx = tx.clone();
+    let test_host = host.clone();
+    let test_ips: Vec<String> = entry.ips.iter().map(|(ip, _)| ip.clone()).collect();
+    let del_tx = tx.clone();
+    let del_host = host.clone();
+
+    let mut warning = entry.warn.clone().unwrap_or_default();
+    if warning.is_empty() && !entry.routed {
+        warning = if entry.site.is_some() {
+            "站点未启用".to_string()
+        } else {
+            "未路由".to_string()
+        };
+    }
+    let short_warning = !warning.is_empty() && warning.chars().count() <= 6;
+
+    let mut head = Element::row()
+        .width_match()
+        .height(30)
+        .cross(Align::Center)
+        .spacing(4)
+        .child(
+            Element::stack()
+                .height(28)
+                .weight(1.0)
+                .clickable()
                 .on_click(move |_| {
                     let _ = edit_tx.send(Action::UserIpEdit {
                         host: edit_host.clone(),
                     });
-                }),
+                })
+                .child(
+                    Element::label(host.clone())
+                        .font_size(13.5)
+                        .font_weight(600)
+                        .font_family(theme::mono_font())
+                        .fg(theme::TEXT),
+                ),
+        );
+    if short_warning {
+        head = head.child(Element::label(warning.clone()).font_size(10.5).fg(theme::WARN));
+    }
+    head = head
+        .child(
+            action("＋ IP", theme::ACCENT).on_click(move |_| {
+                let _ = add_tx.send(Action::UserIpInlineOpen(add_host.clone()));
+            }),
+        )
+        .child(
+            action("测试", theme::TEXT_SECONDARY).on_click(move |_| {
+                let _ = test_tx.send(Action::UserIpProbeAll {
+                    host: test_host.clone(),
+                    ips: test_ips.clone(),
+                });
+            }),
+        )
+        .child(
+            action("编辑", theme::TEXT_SECONDARY).on_click(move |_| {
+                let _ = edit_action_tx.send(Action::UserIpEdit {
+                    host: edit_action_host.clone(),
+                });
+            }),
         )
         .child(
             action(
@@ -165,68 +182,38 @@ fn footer_row(entry: &UserIpEntry, s: UiSignals, tx: Sender<Action>) -> Element 
                 },
                 theme::DANGER,
             )
-            .visible_signal(inactive)
             .on_click(move |_| {
                 let _ = del_tx.send(Action::UserIpDelete(del_host.clone()));
             }),
-        )
-}
-
-fn entry_card(entry: UserIpEntry, s: UiSignals, tx: Sender<Action>) -> Element {
-    let host = entry.host.clone();
-    let mut col = Element::col().width_match().padding_edges(Insets {
-        left: 0,
-        right: 0,
-        top: 2,
-        bottom: 0,
-    });
-    if !entry.first {
-        col = col.child(Element::leaf().height(1).bg(theme::BORDER).margin_xy(16, 0));
-    }
-
-    let edit_tx = tx.clone();
-    let edit_host = host.clone();
-    let head = Element::row()
-        .width_match()
-        .height(36)
-        .padding_xy(16, 0)
-        .cross(Align::Center)
-        .spacing(8)
-        .child(
-            Element::stack()
-                .height(26)
-                .weight(1.0)
-                .clickable()
-                .on_click(move |_| {
-                    let _ = edit_tx.send(Action::UserIpEdit {
-                        host: edit_host.clone(),
-                    });
-                })
-                .child(
-                    Element::label(host.clone())
-                        .font_size(13.0)
-                        .font_family(theme::mono_font())
-                        .fg(theme::TEXT),
-                ),
         );
-    col = col.child(head);
 
-    let mut warning = entry.warn.clone().unwrap_or_default();
-    if warning.is_empty() && !entry.routed {
-        warning = if entry.site.is_some() {
-            "站点未启用".to_string()
-        } else {
-            "未路由".to_string()
-        };
-    }
-    if !warning.is_empty() {
+    let mut col = Element::col()
+        .width_match()
+        .bg(theme::CARD_BG)
+        .border(theme::BORDER, 1)
+        .corner(8.0)
+        .padding_edges(Insets {
+            left: 12,
+            right: 12,
+            top: 10,
+            bottom: 10,
+        })
+        .margin_edges(Insets {
+            left: 0,
+            right: 0,
+            top: 0,
+            bottom: 8,
+        })
+        .child(head);
+
+    if !warning.is_empty() && !short_warning {
         col = col.child(
             Element::row()
                 .width_match()
                 .padding_edges(Insets {
-                    left: 16,
-                    right: 16,
-                    top: 0,
+                    left: 0,
+                    right: 0,
+                    top: 1,
                     bottom: 5,
                 })
                 .child(Element::label(warning).font_size(11.0).fg(theme::WARN)),
@@ -237,7 +224,7 @@ fn entry_card(entry: UserIpEntry, s: UiSignals, tx: Sender<Action>) -> Element {
             .width_match()
             .height(1)
             .bg(theme::BORDER_SOFT)
-            .margin_xy(16, 0),
+            .margin_xy(0, 6),
     );
 
     for (ip, probe) in &entry.ips {
@@ -253,17 +240,11 @@ fn entry_card(entry: UserIpEntry, s: UiSignals, tx: Sender<Action>) -> Element {
             Element::row()
                 .width_match()
                 .height(30)
-                .padding_edges(Insets {
-                    left: 28,
-                    right: 16,
-                    top: 0,
-                    bottom: 0,
-                })
                 .cross(Align::Center)
                 .spacing(8)
                 .child(
                     Element::label(ip.clone())
-                        .font_size(11.5)
+                        .font_size(12.0)
                         .font_family(theme::mono_font())
                         .fg(theme::TEXT_BODY)
                         .weight(1.0),
@@ -308,7 +289,63 @@ fn entry_card(entry: UserIpEntry, s: UiSignals, tx: Sender<Action>) -> Element {
                 ),
         );
     }
-    col.child(footer_row(&entry, s, tx))
+    col.child(inline_add_row(&entry, s, tx))
+}
+
+fn group_card(group: UserIpGroup, s: UiSignals, tx: Sender<Action>) -> Element {
+    let key = group.key.clone();
+    let open = group.open;
+    let site = group.site.clone();
+    let domains = group.entries.len();
+    let ips: usize = group.entries.iter().map(|entry| entry.ips.len()).sum();
+    let toggle_tx = tx.clone();
+    let toggle_key = key.clone();
+
+    let head = Element::row()
+        .width_match()
+        .height(38)
+        .padding_xy(10, 0)
+        .spacing(8)
+        .cross(Align::Center)
+        .bg(theme::TOOLBAR_BG)
+        .border(theme::BORDER_SOFT, 1)
+        .corner(6.0)
+        .margin_edges(Insets {
+            left: 0,
+            right: 0,
+            top: 2,
+            bottom: 8,
+        })
+        .clickable()
+        .on_click(move |_| {
+            let _ = toggle_tx.send(Action::UserIpToggle(toggle_key.clone()));
+        })
+        .child(
+            Element::label(if open { "▾" } else { "▸" })
+                .width(16)
+                .font_size(13.0)
+                .fg(theme::TEXT_SECONDARY),
+        )
+        .child(
+            Element::label(site)
+                .font_size(13.5)
+                .font_weight(600)
+                .fg(theme::TEXT),
+        )
+        .child(
+            Element::label(format!("{domains} 个域名 · {ips} 个 IP"))
+                .font_size(11.5)
+                .fg(theme::TEXT_MUTED),
+        )
+        .child(Element::flex_spacer());
+
+    let mut col = Element::col().width_match().child(head);
+    if open {
+        for entry in group.entries {
+            col = col.child(entry_card(entry, s, tx.clone()));
+        }
+    }
+    col
 }
 
 fn section_header(s: UiSignals, tx: Sender<Action>) -> Element {
@@ -319,6 +356,9 @@ fn section_header(s: UiSignals, tx: Sender<Action>) -> Element {
     let add_tx = tx.clone();
     let summary = s.user_ip_summary;
     let summary_visible = summary.map(|text| !text.is_empty());
+    let toggle_tx = tx.clone();
+    let toggle_all = s.user_ip_toggle_all;
+    let toggle_visible = toggle_all.map(|text| !text.is_empty());
     let hit = s.user_ips_hit;
     let hit_visible = hit.map(|text| !text.is_empty());
     let notice = s.user_ip_notice;
@@ -392,6 +432,20 @@ fn section_header(s: UiSignals, tx: Sender<Action>) -> Element {
                 )
                 .child(Element::flex_spacer())
                 .child(
+                    Element::stack()
+                        .padding_xy(6, 0)
+                        .clickable()
+                        .visible_signal(toggle_visible)
+                        .on_click(move |_| {
+                            let _ = toggle_tx.send(Action::UserIpToggleAll);
+                        })
+                        .child(
+                            Element::label_signal(toggle_all)
+                                .font_size(11.0)
+                                .fg(theme::ACCENT),
+                        ),
+                )
+                .child(
                     Element::label_signal(hit)
                         .font_size(11.0)
                         .fg(theme::TEXT_MUTED)
@@ -421,18 +475,25 @@ fn section_header(s: UiSignals, tx: Sender<Action>) -> Element {
 /// chrome: Settings owns both, so this section only adds its toolbar and list.
 pub fn section(s: UiSignals, tx: Sender<Action>) -> Element {
     let list_tx = tx.clone();
-    let empty = s.user_ip_entries.map(|entries| entries.is_empty());
-    let entries_present = s.user_ip_entries.map(|entries| !entries.is_empty());
+    let empty = s.user_ip_groups.map(|groups| groups.is_empty());
+    let entries_present = s.user_ip_groups.map(|groups| !groups.is_empty());
     let list = Element::list_signal(
-        s.user_ip_entries,
-        |entry| entry.host.clone(),
-        move |entry| entry_card(entry, s, list_tx.clone()),
+        s.user_ip_groups,
+        |group| group.key.clone(),
+        move |group| group_card(group, s, list_tx.clone()),
     )
     .width_match();
+    let toolbar = Element::col()
+        .width_match()
+        .bg(theme::CARD_BG)
+        .border(theme::BORDER, 1)
+        .corner(8.0)
+        .padding(12)
+        .child(section_header(s, tx.clone()));
     Element::col()
         .width_match()
         .spacing(10)
-        .child(section_header(s, tx.clone()))
+        .child(toolbar)
         .child(
             Element::label_signal(s.user_ip_empty)
                 .width_match()
@@ -441,7 +502,7 @@ pub fn section(s: UiSignals, tx: Sender<Action>) -> Element {
                 .text_align(Align::Center)
                 .visible_when(move || empty.get()),
         )
-        .child(card(list).visible_signal(entries_present))
+        .child(Element::col().width_match().child(list).visible_signal(entries_present))
 }
 
 fn quick_pick(s: UiSignals, tx: Sender<Action>) -> Element {

@@ -851,6 +851,16 @@ pub struct UserIpEntry {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct UserIpGroup {
+    /// Stable group key: the site name, or empty for unrouted entries.
+    pub key: String,
+    /// Display name, with `未分组` for entries that no site owns.
+    pub site: String,
+    pub open: bool,
+    pub entries: Vec<UserIpEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct UserIpDomain {
     pub pattern: String,
     pub site: String,
