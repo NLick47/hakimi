@@ -1,25 +1,27 @@
 # 更新日志
 
-## 2026-11-30
+## 2026-12-03
 
-新增配置导入导出，自定义站点与网络设置可复制为文本
+新增手动 IP：可为指定域名维护本地 IP，按站点分组折叠管理，探测结果可直接粘贴导入，优先级高于远程目录
 
-站点列表在每个域名下显示当前线路，含地址、来源和 SNI/ECH/直连方式
+内置目录调整
 
-新增内置 Google Translate 分组，翻译 API 一并纳入
+新增按 authority 的 HTTP/2 连接池：同域名并发请求合并为单条上游连接，减少重复握手
 
-内置X分组改名并纳入twitter.com
+新增全局握手并发上限 `advanced.maxHandshakeConcurrency`，默认 8
 
-修复安卓站点编辑器选 SNI 伪装时无输入框填写
+修复共用地址的失败探测重复与失败分类问题
 
-安卓站点列表刷新纳入名称、主页、线路、校验与域名规则等配置字段
+直连隧道在候选耗尽前预取 DoH
 
-安卓 VPN 模式支持到 Android 10
+修复 VPN 模式判断不统一
 
-自动路线 ECH 改用共享配置，证书和握手失败不再给 IP 降权
+升级 `rustls-webpki` 与 `webpki-roots`，修复 emSign 证书链校验问题
+
+应用体积轻微优化
 
 首次安装提示：
 
-- 安卓下载android.apk就行了，armv7.apk是留给老旧设备兼容的
-- macOS：先把 hakimi.app 拖进「应用程序」，再在终端执行  
-  \`xattr -dr com.apple.quarantine /Applications/hakimi.app
+- 安卓下载 `android.apk` 即可，`armv7.apk` 留给老旧设备兼容
+- macOS：先把 `hakimi.app` 拖进「应用程序」，再在终端执行  
+  `xattr -dr com.apple.quarantine /Applications/hakimi.app`
