@@ -523,3 +523,114 @@ async fn a_request_body_survives_the_tunnel() {
     );
     assert_eq!(state.h2_requests.load(Ordering::Relaxed), 1);
 }
+
+/// Acceptance: N concurrent cold requests for one authority must share a
+/// single upstream HTTP/2 connection instead of opening one apiece.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_cold_requests_share_one_h2_connection() {
+    let (proxy_addr, origin_addr, state, _handle, _dir, _ca_dir) = setup_with(Vec::new()).await;
+    let port = origin_addr.port();
+
+    let mut tasks = Vec::new();
+    for _ in 0..8 {
+        tasks.push(tokio::spawn(
+            async move { request(proxy_addr, port, "/").await },
+        ));
+    }
+    for task in tasks {
+        let (status, _) = task.await.unwrap();
+        assert_eq!(status, 200);
+    }
+    assert_eq!(
+        state.connections.load(Ordering::SeqCst),
+        1,
+        "8 concurrent cold requests must share one upstream h2 connection"
+    );
+    assert_eq!(state.h2_requests.load(Ordering::SeqCst), 8);
+}
+
+/// Image (`http1Hosts`) origins keep the parallel HTTP/1.1 path: the h2 pool
+/// must not coalesce them into one connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn image_hosts_keep_parallel_connections() {
+    let (proxy_addr, origin_addr, state, _handle, _dir, _ca_dir) =
+        setup_with(vec!["origin.test".to_string()]).await;
+    let port = origin_addr.port();
+
+    let mut tasks = Vec::new();
+    for _ in 0..6 {
+        tasks.push(tokio::spawn(
+            async move { request(proxy_addr, port, "/").await },
+        ));
+    }
+    for task in tasks {
+        let (status, _) = task.await.unwrap();
+        assert_eq!(status, 200);
+    }
+    assert_eq!(
+        state.connections.load(Ordering::SeqCst),
+        6,
+        "http1 image hosts must still open independent connections"
+    );
+}
+
+/// Browser-like page load: three rounds of eight concurrent subresource
+/// requests, each on its own client TCP connection. The whole sequence must
+/// keep exactly one upstream h2 connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_page_loads_reuse_one_connection() {
+    let (proxy_addr, origin_addr, state, _handle, _dir, _ca_dir) = setup_with(Vec::new()).await;
+    let port = origin_addr.port();
+
+    for round in 0..3 {
+        let mut tasks = Vec::new();
+        for index in 0..8 {
+            tasks.push(tokio::spawn(async move {
+                request(proxy_addr, port, &format!("/r{round}/{index}")).await
+            }));
+        }
+        for task in tasks {
+            let (status, _) = task.await.unwrap();
+            assert_eq!(status, 200);
+        }
+    }
+    assert_eq!(
+        state.connections.load(Ordering::SeqCst),
+        1,
+        "three page loads must keep one upstream connection"
+    );
+    assert_eq!(state.h2_requests.load(Ordering::SeqCst), 24);
+}
+
+/// Long-running stability: many bursts of concurrent requests must neither
+/// deadlock nor leak connections.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_concurrent_bursts_do_not_deadlock() {
+    let (proxy_addr, origin_addr, state, _handle, _dir, _ca_dir) = setup_with(Vec::new()).await;
+    let port = origin_addr.port();
+    let started = std::time::Instant::now();
+
+    for round in 0..20 {
+        let mut tasks = Vec::new();
+        for index in 0..8 {
+            tasks.push(tokio::spawn(async move {
+                request(proxy_addr, port, &format!("/b{round}/{index}")).await
+            }));
+        }
+        for task in tasks {
+            let (status, _) = task.await.unwrap();
+            assert_eq!(status, 200);
+        }
+    }
+    assert_eq!(
+        state.connections.load(Ordering::SeqCst),
+        1,
+        "20 bursts must not accumulate connections"
+    );
+    assert_eq!(state.h2_requests.load(Ordering::SeqCst), 160);
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "20 bursts took {:?}",
+        started.elapsed()
+    );
+}

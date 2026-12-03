@@ -225,6 +225,10 @@ pub struct AdvancedConfig {
     /// the streamed body. Guards against half-dead connections that accept the request
     /// but never answer.
     pub upstream_header_timeout_secs: u64,
+    /// Ceiling on simultaneous new upstream handshakes (TCP+TLS+HTTP/2 setup).
+    /// A page load fires many requests for one authority at once; capping the
+    /// handshakes keeps a lossy path from dropping a burst of ClientHellos.
+    pub max_handshake_concurrency: usize,
     /// Segmented downloads for large files (release assets, source archives)
     pub download: DownloadConfig,
     /// Local raw-TCP relay for clients that cannot use an HTTP proxy, such as
@@ -441,6 +445,7 @@ impl Default for AdvancedConfig {
             ],
             http1_max_concurrent: 32,
             upstream_header_timeout_secs: 60,
+            max_handshake_concurrency: 8,
             download: DownloadConfig::default(),
             relay: RelayConfig::default(),
             startup: StartupConfig::default(),
@@ -1261,6 +1266,9 @@ impl AppConfig {
         self.validate_image_relays()?;
         if !(5..=600).contains(&self.advanced.upstream_header_timeout_secs) {
             bail!("advanced.upstreamHeaderTimeoutSecs must be between 5 and 600");
+        }
+        if !(1..=32).contains(&self.advanced.max_handshake_concurrency) {
+            bail!("advanced.maxHandshakeConcurrency must be between 1 and 32");
         }
         if self.advanced.fake_sni_candidates.len() > 16 {
             bail!("advanced.fakeSniCandidates supports at most 16 entries");
