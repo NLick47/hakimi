@@ -11,6 +11,8 @@
 //! - the last successful route is remembered per authority and reused for new
 //!   connections until it fails.
 
+pub(crate) mod h2pool;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
@@ -131,12 +133,18 @@ impl UpstreamResponseBody {
         Incoming,
         Option<OwnedSemaphorePermit>,
         Option<InflightGuard>,
+        Option<h2pool::H2Lease>,
     ) {
         match self {
-            UpstreamResponseBody::Plain(body) => (body.inner, None, body._inflight),
-            UpstreamResponseBody::Limited(limited) => {
-                (limited.inner, Some(limited.permit), limited._inflight)
+            UpstreamResponseBody::Plain(body) => {
+                (body.inner, None, body._inflight, body._h2)
             }
+            UpstreamResponseBody::Limited(limited) => (
+                limited.inner,
+                Some(limited.permit),
+                limited._inflight,
+                limited._h2,
+            ),
         }
     }
 }
@@ -147,12 +155,16 @@ pub(crate) struct PlainBody {
     inner: Incoming,
     /// Counted for the whole body lifetime; see [`InflightGuard`].
     _inflight: Option<InflightGuard>,
+    /// Held while an HTTP/2 response streams; keeps the pooled connection from
+    /// being reaped mid-body.
+    _h2: Option<h2pool::H2Lease>,
 }
 
 pub(crate) struct LimitedBody {
     inner: Incoming,
     permit: OwnedSemaphorePermit,
     _inflight: Option<InflightGuard>,
+    _h2: Option<h2pool::H2Lease>,
 }
 
 impl Body for UpstreamResponseBody {
@@ -254,6 +266,10 @@ pub(crate) struct UpstreamStats {
     error_retries: AtomicU64,
     warm_success: AtomicU64,
     warm_failures: AtomicU64,
+    h2_pool_hits: AtomicU64,
+    h2_pool_misses: AtomicU64,
+    h2_pool_dials: AtomicU64,
+    h2_pool_evictions: AtomicU64,
 }
 
 impl UpstreamStats {
@@ -272,6 +288,10 @@ impl UpstreamStats {
             "errorRetries": self.error_retries.load(Ordering::Relaxed),
             "warmSuccess": self.warm_success.load(Ordering::Relaxed),
             "warmFailures": self.warm_failures.load(Ordering::Relaxed),
+            "h2PoolHits": self.h2_pool_hits.load(Ordering::Relaxed),
+            "h2PoolMisses": self.h2_pool_misses.load(Ordering::Relaxed),
+            "h2PoolDials": self.h2_pool_dials.load(Ordering::Relaxed),
+            "h2PoolEvictions": self.h2_pool_evictions.load(Ordering::Relaxed),
         })
     }
 }
@@ -397,6 +417,8 @@ pub struct UpstreamPool {
     /// raise the question "is this host busy or is this route dead?".
     inflight: RwLock<HashMap<String, Arc<AtomicUsize>>>,
     stats: Arc<UpstreamStats>,
+    /// HTTP/2 connection coalescing pool. See [`h2pool`].
+    h2: h2pool::H2Pool,
 }
 
 /// Replacement pools for one authority after its route was rejected.
@@ -599,6 +621,13 @@ impl UpstreamPool {
             discovery: discovery.clone(),
             stats: stats.clone(),
         };
+        let h2 = h2pool::H2Pool::new(
+            Arc::new(h2pool::RouteDialer::new(auto_connector.clone())),
+            stats.clone(),
+            client_idle,
+            header_timeout,
+            config.advanced.max_handshake_concurrency,
+        );
         Arc::new(Self {
             clients: RwLock::new(PoolClients {
                 auto: build_client(client_idle, auto_connector.clone(), max_idle),
@@ -647,6 +676,7 @@ impl UpstreamPool {
             http1_slots: RwLock::new(HashMap::new()),
             inflight: RwLock::new(HashMap::new()),
             stats,
+            h2,
         })
     }
 
@@ -750,6 +780,61 @@ impl UpstreamPool {
         } else {
             None
         };
+        // The header clock covers the h2 attempt below as well; measuring from
+        // after it would hide every slow h2 response from the slow-route logic.
+        let started = std::time::Instant::now();
+        // HTTP/2 coalescing: one pooled connection per authority serves the
+        // whole concurrent burst. Only replayable GET/HEAD traffic (and never
+        // `http1Hosts`, updates or plaintext) uses it; everything else keeps
+        // the hyper-util path below.
+        let mut h2_outcome: Option<(Response<Incoming>, h2pool::H2Lease)> = None;
+        // A slow or rejected host must use the recovery/replacement clients:
+        // those own an independent discovery, and joining the shared one here
+        // would park the replay behind the very stall it is escaping.
+        let known_h1_only = host.is_some_and(|host| self.h2.is_h1_only(host, port));
+        if retry_parts.is_some()
+            && !upgrade
+            && !is_http1_host
+            && tls
+            && !recovery
+            && !rejected
+            && !known_h1_only
+        {
+            if let Some(parts) = retry_parts.clone() {
+                match self.h2.send(replayed(parts), uri).await {
+                    Ok((response, lease)) => h2_outcome = Some((response, lease)),
+                    Err(h2pool::DialError::NotH2) => {
+                        // The origin is HTTP/1.1-only. It is now remembered, so
+                        // later requests skip the h2 attempt.
+                    }
+                    Err(h2pool::DialError::Timeout) => {
+                        // The pooled connection accepted the request and never
+                        // answered. Blame it once, exactly like the h1 header
+                        // timeout, instead of falling through to a second wait.
+                        self.stats.request_errors.fetch_add(1, Ordering::Relaxed);
+                        if let Some(host) = debug_host {
+                            self.mark_slow(host);
+                            self.engine.forget_plan(host, port, tls);
+                        }
+                        tracing::warn!(
+                            request_id,
+                            host = debug_host.unwrap_or(""),
+                            path = %debug_path,
+                            timeout_secs = self.header_timeout.as_secs(),
+                            "h2 upstream response header timeout"
+                        );
+                        return Err("upstream response header timeout".into());
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            host = ?debug_host,
+                            error = %error,
+                            "h2 pool send failed; using the hyper-util path"
+                        );
+                    }
+                }
+            }
+        }
         // The stall hedge stays disabled for image hosts: their permit makes
         // a speculative second connection undesirable, and their requests are
         // short. The hard-failure replay below covers them instead.
@@ -764,11 +849,15 @@ impl UpstreamPool {
         } else {
             self.track_inflight(host)
         };
-        let started = std::time::Instant::now();
         // Only the header wait is bounded: the body keeps streaming afterwards.
         // Hedged requests use one timer for both the hedge delay and the header
         // deadline instead of nesting a second `Timeout` future.
-        let outcome = match retry_parts {
+        let mut h2_lease = None;
+        let outcome = if let Some((response, lease)) = h2_outcome {
+            h2_lease = Some(lease);
+            SendOutcome::Response(Ok(response))
+        } else {
+            match retry_parts {
             Some(parts) => {
                 self.request_with_retry(
                     &client,
@@ -787,6 +876,7 @@ impl UpstreamPool {
                     Ok(result) => SendOutcome::Response(result),
                     Err(_) => SendOutcome::HeaderTimeout,
                 }
+            }
             }
         };
         match outcome {
@@ -893,10 +983,12 @@ impl UpstreamPool {
                         inner: body,
                         permit,
                         _inflight: inflight,
+                        _h2: h2_lease.take(),
                     }),
                     None => UpstreamResponseBody::Plain(PlainBody {
                         inner: body,
                         _inflight: inflight,
+                        _h2: h2_lease.take(),
                     }),
                 };
                 Ok(Response::from_parts(parts, body))
@@ -1118,6 +1210,9 @@ impl UpstreamPool {
         // Publish the fast-path flag after the marker: a reader that sees
         // `true` with acquire ordering observes this store's marker.
         self.slow_hosts_seen.store(true, Ordering::Release);
+        // The pooled h2 connection is the one that just looked half-dead;
+        // drop it so the next request re-races the route on a fresh socket.
+        self.h2.evict_host(host);
     }
 
     fn is_rejected(&self, host: &str) -> bool {
@@ -1192,6 +1287,8 @@ impl UpstreamPool {
         // Retire the previous replacement pool: it may already hold a
         // connection to the route that just got rejected.
         self.rejected_clients.lock().remove(host);
+        // The coalescing h2 connection also points at the rejected route.
+        self.h2.evict_host(host);
     }
 
     /// Retire one host's pooled sockets so its next request opens a fresh
@@ -1227,6 +1324,11 @@ impl UpstreamPool {
     /// using independent connections immediately.
     pub(crate) fn set_http1_hosts(&self, patterns: &[String]) {
         self.http1_hosts.replace(patterns);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn http1_hosts_match(&self, host: &str) -> bool {
+        self.http1_hosts.matches(host)
     }
 
     fn host_slots(&self, host: &str) -> Arc<Semaphore> {
@@ -1405,6 +1507,9 @@ impl UpstreamPool {
         // pre-interruption era; the markers themselves are harmless and can
         // simply age out.
         self.rejected_clients.lock().clear();
+        // Pooled h2 connections are equally stale after a pause/resume or a
+        // network change.
+        self.h2.clear();
         tracing::info!("upstream connection pools retired");
     }
 
