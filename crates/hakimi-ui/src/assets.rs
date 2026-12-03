@@ -29,7 +29,6 @@ const SITE_LOGOS: &[(&str, &[u8])] = &[
     ("translate", include_bytes!("../assets/translate.png")),
     ("pixiv", include_bytes!("../assets/pixiv.png")),
     ("hitomi", include_bytes!("../assets/hitomi.png")),
-    ("poipiku", include_bytes!("../assets/poipiku.png")),
     ("booth", include_bytes!("../assets/booth.png")),
     ("steam", include_bytes!("../assets/steam.png")),
     ("github", include_bytes!("../assets/github.png")),

@@ -555,7 +555,6 @@ fn visit_urls_use_canonical_homepages() {
             { "id": "hitomi", "name": "Hitomi", "enabled": true, "domains": domains(&["hitomi.la"]) },
             { "id": "hanime", "name": "Hanime", "enabled": true, "domains": domains(&["hanime.tv"]) },
             { "id": "steam", "name": "Steam", "enabled": true, "domains": domains(&["store.steampowered.com"]) },
-            { "id": "poipiku", "name": "Poipiku", "enabled": true, "domains": domains(&["poipiku.com"]) },
             { "id": "custom", "name": "Custom", "enabled": true, "domains": domains(&["custom.example", "*.custom.example"]), "homepage": "https://custom-home.example/" },
             { "id": "fallback", "name": "Fallback", "enabled": true, "domains": domains(&["fallback.example"]) },
             { "id": "wild", "name": "Wild", "enabled": true, "domains": domains(&["*.wild.example"]) }
@@ -579,7 +578,6 @@ fn visit_urls_use_canonical_homepages() {
     assert_eq!(url("hitomi"), "https://hitomi.la/");
     assert_eq!(url("hanime"), "https://hanime.tv/");
     assert_eq!(url("steam"), "https://store.steampowered.com/");
-    assert_eq!(url("poipiku"), "https://poipiku.com/");
     assert_eq!(url("custom"), "https://custom-home.example/");
     assert_eq!(url("fallback"), "https://fallback.example/");
     assert_eq!(url("wild"), "https://wild.example/");

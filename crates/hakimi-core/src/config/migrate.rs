@@ -198,9 +198,9 @@ mod tests {
             "img.poipiku.com".to_string(),
             "cdn.poipiku.com".to_string(),
         ];
-        let group = config.group_mut("poipiku").unwrap();
+        let group = config.group_mut("steam").unwrap();
         group.default_route = RoutePolicy::auto();
-        group.domains.retain(|rule| rule.pattern == "poipiku.com");
+        group.domains.retain(|rule| rule.pattern == "store.steampowered.com");
         group.domains[0].route = None;
         config
     }

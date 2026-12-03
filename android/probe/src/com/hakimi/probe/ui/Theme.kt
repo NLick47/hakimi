@@ -266,7 +266,6 @@ fun View.clickOnce(intervalMs: Long = 600L, action: () -> Unit) {
 private val SITE_ICONS = mapOf(
     "pixiv" to R.drawable.site_pixiv,
     "hitomi" to R.drawable.site_hitomi,
-    "poipiku" to R.drawable.site_poipiku,
     "booth" to R.drawable.site_booth,
     "steam" to R.drawable.site_steam,
     "github" to R.drawable.site_github,

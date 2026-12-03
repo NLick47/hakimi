@@ -925,22 +925,6 @@ pub fn default_groups() -> Vec<GroupConfig> {
             "https://store.steampowered.com/",
         ),
         group(
-            "poipiku",
-            "Poipiku",
-            vec![
-                // The filter normalizes the root-dot variant away, so the
-                // attempt is no-SNI: CloudFront then serves the default cert
-                // whose SAN covers poipiku.com and *.poipiku.com.
-                DomainRule::routed("poipiku.com", RoutePolicy::sni(vec![String::new()])),
-                plain("img.poipiku.com"),
-                plain("cdn.poipiku.com"),
-                plain("*.poipiku.com"),
-            ],
-            RoutePolicy::direct(),
-            true,
-            "https://poipiku.com/",
-        ),
-        group(
             "hf",
             "Hugging Face",
             vec![
@@ -1002,6 +986,10 @@ pub fn default_groups() -> Vec<GroupConfig> {
                     "www.google.com.hk",
                     RoutePolicy::sni(vec!["www.google.com.hk.".to_string()]),
                 ),
+                DomainRule::routed(
+                    "accounts.google.com",
+                    RoutePolicy::sni(vec!["accounts.google.com.".to_string()]),
+                ),
             ],
             RoutePolicy::sni(vec![
                 "www.google.com.".to_string(),
@@ -1015,30 +1003,14 @@ pub fn default_groups() -> Vec<GroupConfig> {
             "Gmail",
             vec![
                 DomainRule::routed(
-                    "accounts.google.com",
-                    RoutePolicy::sni(vec!["accounts.google.com.".to_string()]),
-                ),
-                DomainRule::routed(
                     "mail.google.com",
                     RoutePolicy::sni(vec!["mail.google.com.".to_string()]),
                 ),
-                DomainRule::routed("*.gstatic.com", RoutePolicy::sni(vec!["g.cn".to_string()])),
-                DomainRule::routed(
-                    "*.googleusercontent.com",
-                    RoutePolicy::sni(vec!["g.cn".to_string()]),
-                ),
-                DomainRule::routed(
-                    "workspace.google.com",
-                    RoutePolicy::sni(vec!["g.cn".to_string()]),
-                ),
-                DomainRule::routed(
-                    "contacts.google.com",
-                    RoutePolicy::sni(vec!["g.cn".to_string()]),
-                ),
-                DomainRule::routed(
-                    "calendar.google.com",
-                    RoutePolicy::sni(vec!["g.cn".to_string()]),
-                ),
+                plain("*.gstatic.com"),
+                plain("*.googleusercontent.com"),
+                plain("workspace.google.com"),
+                plain("contacts.google.com"),
+                plain("calendar.google.com"),
             ],
             RoutePolicy::sni(vec!["g.cn".to_string()]),
             true,
@@ -1048,23 +1020,11 @@ pub fn default_groups() -> Vec<GroupConfig> {
             "chrome-web-store",
             "Chrome Web Store",
             vec![
-                DomainRule::routed(
-                    "chromewebstore.google.com",
-                    RoutePolicy::sni(vec!["g.cn".to_string()]),
-                ),
-                DomainRule::routed(
-                    "chrome.google.com",
-                    RoutePolicy::sni(vec!["g.cn".to_string()]),
-                ),
+                plain("chromewebstore.google.com"),
+                plain("chrome.google.com"),
                 // Extension downloads; the install button needs it.
-                DomainRule::routed(
-                    "clients2.google.com",
-                    RoutePolicy::sni(vec!["g.cn".to_string()]),
-                ),
-                DomainRule::routed(
-                    "clients6.google.com",
-                    RoutePolicy::sni(vec!["g.cn".to_string()]),
-                ),
+                plain("clients2.google.com"),
+                plain("clients6.google.com"),
             ],
             RoutePolicy::sni(vec!["g.cn".to_string()]),
             true,
@@ -2088,7 +2048,7 @@ mod tests {
     fn defaults_validate_and_match_document() {
         let config = AppConfig::default();
         config.validate().unwrap();
-        assert_eq!(config.groups.len(), 14);
+        assert_eq!(config.groups.len(), 13);
         let x = config.group("x-com").unwrap();
         assert!(x.enabled);
         assert!(x.domains.iter().any(|rule| rule.pattern == "*.twimg.com"));
@@ -2108,22 +2068,7 @@ mod tests {
         let eh = config.group("eh").unwrap();
         assert!(eh.enabled);
         assert!(config.groups.iter().all(|group| group.enabled));
-        let poipiku = config.group("poipiku").unwrap();
-        assert_eq!(
-            poipiku.default_route,
-            RoutePolicy::direct(),
-            "img/cdn stay direct"
-        );
-        assert_eq!(
-            poipiku
-                .domain("poipiku.com")
-                .unwrap()
-                .route
-                .as_ref()
-                .unwrap(),
-            &RoutePolicy::sni(vec![String::new()]),
-            "the apex dials no-SNI; the filter normalizes the root-dot variant away"
-        );
+        assert!(config.group("poipiku").is_none());
         // The adult sites ship enabled with their own CDN domains.
         let hitomi = config.group("hitomi").unwrap();
         assert!(hitomi.enabled);
@@ -2416,7 +2361,7 @@ mod tests {
         );
         // Hosts that answer directly start with a direct attempt so the
         // common case does not pay for a failed fake-SNI handshake.
-        for id in ["hitomi", "hanime", "poipiku"] {
+        for id in ["hitomi", "hanime"] {
             assert_eq!(
                 config.group(id).unwrap().default_route.attempts[0].mode(),
                 TlsMode::Direct,
@@ -2438,7 +2383,7 @@ mod tests {
     fn only_github_recovers_blocked_ips() {
         let config = AppConfig::default();
         assert!(config.group("github").unwrap().recovers_blocked_ips());
-        for id in ["pixiv", "ao3", "eh", "hitomi", "hanime", "steam", "poipiku"] {
+        for id in ["pixiv", "ao3", "eh", "hitomi", "hanime", "steam"] {
             assert!(
                 !config.group(id).unwrap().recovers_blocked_ips(),
                 "{id} must keep the normal warm-up behavior"
@@ -2451,7 +2396,7 @@ mod tests {
         let config = AppConfig::default();
         assert!(config.group("github").unwrap().rejects_blocked_routes());
         for id in [
-            "pixiv", "ao3", "eh", "hitomi", "hanime", "steam", "poipiku", "hf",
+            "pixiv", "ao3", "eh", "hitomi", "hanime", "steam", "hf",
         ] {
             assert!(
                 !config.group(id).unwrap().rejects_blocked_routes(),
