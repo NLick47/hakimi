@@ -58,6 +58,8 @@ pub struct RouteCursor {
     max: usize,
     candidates: Vec<Candidate>,
     candidate_index: usize,
+    /// Manual probe: dial exactly the forced address and never expand to DoH.
+    forced_ip: bool,
     doh_loaded: bool,
     doh: DohExpansion,
     skip_once: bool,
@@ -112,6 +114,7 @@ impl RouteCursor {
         group_index: usize,
         rule_index: usize,
         config: Arc<AppConfig>,
+        user: Option<Arc<[IpAddr]>>,
         hedge_cold_ech: bool,
     ) -> Self {
         let group = &config.groups[group_index];
@@ -148,16 +151,33 @@ impl RouteCursor {
                 }
             }
         };
+        let add_user = |candidates: &mut Vec<Candidate>| {
+            let Some(ips) = &user else {
+                return;
+            };
+            for ip in ips.iter() {
+                if candidates.len() >= max {
+                    break;
+                }
+                if !contains_ip(candidates, *ip) && !engine.ip_rejected(&domain, *ip) {
+                    candidates.push(Candidate {
+                        ip: *ip,
+                        source: IpSource::User,
+                    });
+                }
+            }
+        };
         let add_cache = |candidates: &mut Vec<Candidate>| {
             let Some(entry) = last_good.as_ref() else {
                 return;
             };
-            // The catalog is the source that produced this address; if it no
-            // longer serves it for the domain, the resolver owns the name now
-            // and the remembered address must not be dialled. The catalog was
-            // already read for the candidate list, so the snapshot is reused
-            // instead of looking the domain up a second time.
-            if !engine.catalog_still_serves_in(
+            // Every source revokes its own remembered addresses: a catalog
+            // entry dies when the catalog stops serving the domain, a user
+            // entry when the table no longer lists it. Both were already read
+            // for the candidate list, so the snapshots are reused instead of
+            // looking the domain up a second time.
+            if !engine.route_still_serves_in(
+                user.as_deref(),
                 remote.as_deref(),
                 remote_available,
                 entry.ip,
@@ -166,7 +186,8 @@ impl RouteCursor {
                 tracing::debug!(
                     domain = %domain,
                     ip = %entry.ip,
-                    "remembered route left the IP catalog; dialling the resolver's addresses instead"
+                    source = %entry.source,
+                    "remembered route left its source; dialling the remaining candidates instead"
                 );
                 return;
             }
@@ -183,10 +204,12 @@ impl RouteCursor {
         // 8.1 / 8.2: after a catalog update the new remote IPs are attempted before the
         // last-good cache; otherwise the cache is tried first.
         if skip_once {
+            add_user(&mut candidates);
             add_remote(&mut candidates);
             add_cache(&mut candidates);
         } else {
             add_cache(&mut candidates);
+            add_user(&mut candidates);
             add_remote(&mut candidates);
         }
 
@@ -200,7 +223,12 @@ impl RouteCursor {
             .into_iter()
             .zip(scores)
             .map(|(candidate, score)| {
-                let score = if skip_once && candidate.source == IpSource::Remote {
+                // The one-shot nudge after a catalog update pushes the new
+                // catalog addresses ahead of the proven cache. A domain the
+                // user vouched for keeps that priority: the update's new
+                // addresses must not jump the user's own, so the demotion only
+                // applies where no user entry exists.
+                let score = if skip_once && candidate.source == IpSource::Remote && user.is_none() {
                     0.0
                 } else {
                     score
@@ -262,6 +290,7 @@ impl RouteCursor {
             max,
             candidates,
             candidate_index: 0,
+            forced_ip: false,
             doh_loaded: false,
             doh: DohExpansion::default(),
             skip_once,
@@ -292,6 +321,16 @@ impl RouteCursor {
 
     fn group(&self) -> &GroupConfig {
         &self.config.groups[self.group_index]
+    }
+
+    /// Force the race onto one address, for a manual diagnostic probe.
+    pub(super) fn restrict_to_ip(&mut self, ip: IpAddr) {
+        self.candidates = vec![Candidate {
+            ip,
+            source: IpSource::User,
+        }];
+        self.candidate_index = 0;
+        self.forced_ip = true;
     }
 
     pub fn group_id(&self) -> &str {
@@ -388,11 +427,7 @@ impl RouteCursor {
             .sni(&self.group().id, &self.domain, &self.network)
         {
             let allowed = if hosts.is_empty() {
-                crate::config::global_sni_allowed(
-                    &self.domain,
-                    cached.sni.as_deref(),
-                    configured,
-                )
+                crate::config::global_sni_allowed(&self.domain, cached.sni.as_deref(), configured)
             } else {
                 match cached.sni.as_deref() {
                     Some(sni) => hosts.iter().any(|host| host.eq_ignore_ascii_case(sni)),
@@ -673,6 +708,13 @@ impl RouteCursor {
                 let candidate = self.candidates[self.candidate_index].clone();
                 self.candidate_index += 1;
                 return Some(candidate);
+            }
+            // A manual probe dials the address the user entered, not the
+            // resolver's answer for the same name. Expanding here made a
+            // failing IPv6 entry report the first working DoH address as if
+            // the entered one had passed.
+            if self.forced_ip {
+                return None;
             }
             // Expand with DoH when the catalog/cache candidates are used up.
             //

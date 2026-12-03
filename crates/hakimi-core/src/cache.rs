@@ -68,8 +68,7 @@ pub struct CachedAnswer {
 fn within_age(now: DateTime<Utc>, saved_at: DateTime<Utc>, max_age_days: i64) -> bool {
     const FUTURE_TOLERANCE_SECS: i64 = 1;
     let age = now.signed_duration_since(saved_at);
-    age >= Duration::seconds(-FUTURE_TOLERANCE_SECS)
-        && age <= Duration::days(max_age_days)
+    age >= Duration::seconds(-FUTURE_TOLERANCE_SECS) && age <= Duration::days(max_age_days)
 }
 
 impl CachedAnswer {
@@ -529,8 +528,10 @@ impl CacheManager {
             bucket.retain(|_, entry| entry.is_fresh(now));
             !bucket.is_empty()
         });
-        data.ech.retain(|_, ech| within_age(now, ech.fetched_at, MAX_STALE_AGE_DAYS));
-        data.sni.retain(|_, sni| within_age(now, sni.saved_at, MAX_SNI_AGE_DAYS));
+        data.ech
+            .retain(|_, ech| within_age(now, ech.fetched_at, MAX_STALE_AGE_DAYS));
+        data.sni
+            .retain(|_, sni| within_age(now, sni.saved_at, MAX_SNI_AGE_DAYS));
         // The routes and SNI maps reach disk; the rest are runtime hints, so
         // aged entries are dropped here to keep a long session bounded.
         data.last_good
@@ -643,14 +644,15 @@ impl CacheManager {
     /// The whole entry, not just the address: the cursor has to know *which
     /// source* produced the remembered address before it dials it (an address
     /// from the remote catalog is only valid while that catalog still serves
-    /// it for the domain — see `DecisionEngine::catalog_still_serves`).
+    /// it for the domain — see `DecisionEngine::route_still_serves`).
     pub fn route_hints(&self, domain: &str, max_age_days: i64) -> (bool, Option<LastGoodEntry>) {
         let now = now();
         let data = self.data.read();
         let skip_once = data.skip_once.contains(domain);
-        let last_good = data.last_good.get(domain).and_then(|entry| {
-            within_age(now, entry.saved_at, max_age_days).then(|| entry.clone())
-        });
+        let last_good = data
+            .last_good
+            .get(domain)
+            .and_then(|entry| within_age(now, entry.saved_at, max_age_days).then(|| entry.clone()));
         (skip_once, last_good)
     }
 
@@ -914,7 +916,10 @@ impl CacheManager {
         let key = sni_key(&entry.group, &entry.domain, &entry.network_id);
         if let Some(existing) = data.sni.get(&key) {
             let age = now().signed_duration_since(existing.saved_at);
-            if existing.sni == entry.sni && age >= Duration::seconds(-1) && age < Duration::seconds(60) {
+            if existing.sni == entry.sni
+                && age >= Duration::seconds(-1)
+                && age < Duration::seconds(60)
+            {
                 return;
             }
         }

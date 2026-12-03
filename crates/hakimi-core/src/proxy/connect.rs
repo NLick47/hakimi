@@ -18,6 +18,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor;
 
+use crate::config::RoutingSnapshot;
 use crate::decision::{ConnectPlan, Route, RouteCursor};
 use crate::domain::{is_ip_literal, normalize_hostname_cow};
 use crate::strategy::{FailureReason, TlsMode};
@@ -209,7 +210,9 @@ pub(super) async fn handle_connect(
         }
     };
 
-    let (config, matcher) = ctx.config.snapshot_and_matcher();
+    let RoutingSnapshot {
+        config, matcher, ..
+    } = ctx.config.routing_snapshot();
     let matched = if is_ip {
         None
     } else {
@@ -433,11 +436,7 @@ pub(super) async fn race_tcp_plans(
                 Ok(Ok(stream)) => {
                     let _ = stream.set_nodelay(true);
                     crate::util::apply_tcp_keepalive(&stream);
-                    Ok((
-                        plan,
-                        stream,
-                        started.elapsed().as_millis() as u64,
-                    ))
+                    Ok((plan, stream, started.elapsed().as_millis() as u64))
                 }
                 Ok(Err(error)) => Err((
                     failed_plan,
@@ -674,7 +673,13 @@ pub(super) async fn race_tcp_addresses(
     // Seed the window; later candidates join through the same push as slots
     // free up.
     while next < addresses.len() && pending.len() < RAW_RACE_SIZE {
-        push_race_candidate(&mut pending, addresses[next], deadline, &mut first_start, &failure_rx);
+        push_race_candidate(
+            &mut pending,
+            addresses[next],
+            deadline,
+            &mut first_start,
+            &failure_rx,
+        );
         next += 1;
     }
 
@@ -1147,7 +1152,8 @@ mod tests {
             crate::catalog::CatalogManager::load(&paths, config.clone(), cache.clone()).unwrap();
         let real_resolver =
             crate::resolver::Resolver::new(cache.clone(), config.clone(), catalogs.clone());
-        let upstream = crate::proxy::UpstreamPool::new(engine.clone(), tls.clone(), &config.snapshot());
+        let upstream =
+            crate::proxy::UpstreamPool::new(engine.clone(), tls.clone(), &config.snapshot());
         let ctx = super::ProxyContext::new(
             engine,
             ca,

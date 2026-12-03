@@ -3,7 +3,7 @@
 //! Field renames live in serde (`alias`), not here — migrations only upgrade
 //! shapes. Every `apply` is idempotent and leaves user-customized values alone.
 
-use super::{AdvancedConfig, AppConfig, DownloadConfig, GroupConfig, ImageRelayRule, RoutePolicy};
+use super::{AdvancedConfig, AppConfig, DownloadConfig, ImageRelayRule};
 
 /// Shape version this build writes. Bump when adding a migration; files
 /// without the field deserialize as 0 and catch up in one load.
@@ -187,6 +187,7 @@ fn migrate_pixiv_relay(config: &mut AppConfig) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::RoutePolicy;
     use super::*;
 
     fn legacy_config() -> AppConfig {

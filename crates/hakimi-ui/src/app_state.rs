@@ -6,7 +6,7 @@
 //! This replaces Slint's `AppWindow` properties plus the manual per-row
 //! `VecModel` diffing, because windui's reactive lists reuse rows by key.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use hakimi_core::runtime::HakimiRuntime;
@@ -14,6 +14,14 @@ use windui::prelude::*;
 
 use crate::model::{NetEntry, SiteData};
 use crate::{SettingsValues, SweepState};
+
+/// Settings sidebar order. Keep these in sync with `SECTIONS` in
+/// `view/settings.rs`; navigation code uses the names, not raw numbers.
+pub(crate) const SECTION_GENERAL: i32 = 0;
+pub(crate) const SECTION_NETWORK: i32 = 1;
+pub(crate) const SECTION_DOWNLOADS: i32 = 2;
+pub(crate) const SECTION_MANUAL_IPS: i32 = 3;
+pub(crate) const SECTION_DATA: i32 = 4;
 
 /// A domain row in the site editor. Plain data: the editor view binds each
 /// field to a `Signal<String>` so typing is reactive without a model rebuild.
@@ -262,6 +270,33 @@ pub(crate) struct UiSignals {
     /// Session-scoped.
     pub sites_hidden_shown: Signal<bool>,
     pub sites_hidden_count: Signal<i32>,
+    // -- manually maintained IPs --
+    pub user_ip_entries: Signal<Vec<crate::model::UserIpEntry>>,
+    pub user_ip_domains: Signal<Vec<crate::model::UserIpDomain>>,
+    pub user_ip_return_to_editor: Signal<bool>,
+    pub user_ip_return_page: Signal<i32>,
+    pub user_ip_empty: Signal<String>,
+    pub user_ips_search: Signal<String>,
+    pub user_ips_hit: Signal<String>,
+    pub user_ip_summary: Signal<String>,
+    pub user_ip_add_open: Signal<bool>,
+    pub user_ip_add_host: Signal<String>,
+    pub user_ip_original_host: Signal<String>,
+    pub user_ip_add_ip: Signal<String>,
+    pub user_ip_add_error: Signal<String>,
+    pub user_ip_add_route_warning: Signal<String>,
+    pub user_ip_draft_results: Signal<Vec<(String, crate::model::UserIpProbe)>>,
+    pub user_ip_notice: Signal<String>,
+    pub user_ip_notice_tone: Signal<i32>,
+    pub user_ip_inline_host: Signal<String>,
+    pub user_ip_inline_ip: Signal<String>,
+    pub user_ip_editing: Signal<bool>,
+    pub user_ip_import_open: Signal<bool>,
+    pub user_ip_import_text: Signal<String>,
+    pub user_ip_import_replace: Signal<bool>,
+    pub user_ip_import_error: Signal<String>,
+    pub user_ip_import_summary: Signal<String>,
+    pub user_ip_import_blocked: Signal<bool>,
 }
 
 impl Default for UiSignals {
@@ -368,6 +403,32 @@ impl Default for UiSignals {
             editor_rows: signal(Vec::new()),
             sites_hidden_shown: signal(false),
             sites_hidden_count: signal(0),
+            user_ip_entries: signal(Vec::new()),
+            user_ip_domains: signal(Vec::new()),
+            user_ip_return_to_editor: signal(false),
+            user_ip_return_page: signal(0),
+            user_ip_empty: signal(String::new()),
+            user_ips_search: signal(String::new()),
+            user_ips_hit: signal(String::new()),
+            user_ip_summary: signal(String::new()),
+            user_ip_add_open: signal(false),
+            user_ip_add_host: signal(String::new()),
+            user_ip_original_host: signal(String::new()),
+            user_ip_add_ip: signal(String::new()),
+            user_ip_add_error: signal(String::new()),
+            user_ip_add_route_warning: signal(String::new()),
+            user_ip_draft_results: signal(Vec::new()),
+            user_ip_notice: signal(String::new()),
+            user_ip_notice_tone: signal(0),
+            user_ip_inline_host: signal(String::new()),
+            user_ip_inline_ip: signal(String::new()),
+            user_ip_editing: signal(false),
+            user_ip_import_open: signal(false),
+            user_ip_import_text: signal(String::new()),
+            user_ip_import_replace: signal(false),
+            user_ip_import_error: signal(String::new()),
+            user_ip_import_summary: signal(String::new()),
+            user_ip_import_blocked: signal(false),
         }
     }
 }
@@ -379,6 +440,9 @@ pub(crate) struct AppContext {
     pub spawner: tokio::runtime::Handle,
     pub expanded: std::cell::RefCell<HashSet<String>>,
     pub sweep: Arc<SweepState>,
+    pub user_ip_results: std::cell::RefCell<HashMap<(String, String), crate::model::UserIpProbe>>,
+    pub user_ip_delete_armed: std::cell::RefCell<HashSet<String>>,
+    pub user_ip_delete_ip_armed: std::cell::RefCell<HashSet<(String, String)>>,
 }
 
 /// Actions sent from widget callbacks / background threads to the single UI
@@ -434,9 +498,59 @@ pub(crate) enum Action {
     // Clipboard lives on EventCtx; the channel callback handles this one.
     TransferCopy,
     TransferImport,
+    UserIpSearch(String),
+    UserIpDelete(String),
+    UserIpDisarm(String),
+    UserIpDeleteIp {
+        host: String,
+        ip: String,
+    },
+    UserIpDeleteIpDisarm {
+        host: String,
+        ip: String,
+    },
+    UserIpAddOpen(bool),
+    UserIpOpenForDomain {
+        host: String,
+        from_editor: bool,
+    },
+    UserIpResumeEditor,
+    UserIpEdit {
+        host: String,
+    },
+    UserIpSave,
+    UserIpTestDraft,
+    UserIpHostCommitted,
+    UserIpPickDomain(String),
+    UserIpInlineOpen(String),
+    UserIpInlineAdd {
+        host: String,
+        ip: String,
+    },
+    UserIpCopyAll,
+    UserIpImportOpen,
+    UserIpImportClose,
+    UserIpImportReplace(bool),
+    UserIpImportPreview,
+    UserIpImportConfirm,
+    UserIpProbe {
+        host: String,
+        ip: String,
+    },
+    UserIpProbeAll {
+        host: String,
+        ips: Vec<String>,
+    },
+    UserIpProbeResult {
+        host: String,
+        ip: String,
+        probe: crate::model::UserIpProbe,
+    },
     // background results
     ProbeFinished,
-    CaOutcome { message: Option<String> },
+    CaOutcome {
+        message: Option<String>,
+    },
     UpdateResult {
         status: String,
         available: bool,
@@ -467,4 +581,9 @@ pub(crate) struct UiSnapshot {
     pub net_mirror_tone: i32,
     pub doh_rows: Vec<NetEntry>,
     pub mirror_rows: Vec<NetEntry>,
+    pub user_ip_entries: Vec<crate::model::UserIpEntry>,
+    pub user_ip_empty: String,
+    pub user_ip_summary: String,
+    pub user_ips_hit: String,
+    pub user_ip_domains: Vec<crate::model::UserIpDomain>,
 }

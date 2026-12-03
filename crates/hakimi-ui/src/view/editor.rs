@@ -66,6 +66,8 @@ fn route_select(row: &EditorRowState) -> Element {
 fn domain_row(row: EditorRowState, removable: bool, tx: Sender<Action>) -> Element {
     let index = row.index;
     let remove_tx = tx.clone();
+    let manual_ip_tx = tx.clone();
+    let manual_ip_host = row.pattern;
 
     // Blur / Enter normalises a pasted URL into a bare host; save repeats it.
     let norm_pattern = row.pattern;
@@ -86,7 +88,17 @@ fn domain_row(row: EditorRowState, removable: bool, tx: Sender<Action>) -> Eleme
         .cross(Align::Center)
         .spacing(8)
         .child(input)
-        .child(route_select(&row));
+        .child(route_select(&row))
+        .child(
+            text_button("手动 IP", false)
+                .min_width(52)
+                .on_click(move |_| {
+                    let _ = manual_ip_tx.send(Action::UserIpOpenForDomain {
+                        host: manual_ip_host.get(),
+                        from_editor: true,
+                    });
+                }),
+        );
     // Always reserve the trailing slot so inputs and dropdowns line up on
     // every row. Only multi-row editors show the actual "移除" action.
     if removable {

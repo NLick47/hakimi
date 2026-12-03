@@ -4,7 +4,8 @@
 )]
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -33,6 +34,7 @@ mod theme;
 mod tray;
 mod ui_state;
 mod update;
+mod user_ips_ui;
 mod view;
 #[cfg(windows)]
 mod window_placement;
@@ -43,9 +45,9 @@ pub(crate) use model::build_snapshot;
 #[cfg(test)]
 pub(crate) use model::icon_key_for;
 pub(crate) use model::{
-    build_sites, doh_entries, doh_summary, finish_snapshot, format_route,
-    mirror_entries, mirror_summary, normalize_domain_host, parse_route, route_from_preset,
-    route_preset_index, text, DohObservation, NetStatus, SiteData, SweepState,
+    build_sites, doh_entries, doh_summary, finish_snapshot, format_route, mirror_entries,
+    mirror_summary, normalize_domain_host, parse_route, route_from_preset, route_preset_index,
+    text, DohObservation, NetStatus, SiteData, SweepState,
 };
 #[cfg(test)]
 pub(crate) use ui_state::SettlePhase;
@@ -749,6 +751,11 @@ thread_local! {
     static MODEL: RefCell<ui_state::AppModel> =
         RefCell::new(ui_state::AppModel::default());
     static UPDATE_LAST_ATTEMPT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    /// The active 自定义 IP filter. A thread-local because refresh_snapshot
+    /// runs without signal access and the search action re-derives the view
+    /// from the same source.
+    static USER_IPS_SEARCH: RefCell<String> = const { RefCell::new(String::new()) };
+    static USER_IP_NOTICE_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
 struct RefreshCache {
@@ -821,9 +828,184 @@ fn cached_config(revision: u64, fetch: impl FnOnce() -> Value) -> Arc<Value> {
     })
 }
 
+fn existing_domains(runtime: &HakimiRuntime) -> Vec<model::UserIpDomain> {
+    let config = runtime.config().snapshot();
+    let mut seen = HashSet::new();
+    let mut domains = Vec::new();
+    let mut last_site = String::new();
+    for group in &config.groups {
+        if !group.enabled || group.hidden || group.id == PROBE_GROUP_ID {
+            continue;
+        }
+        for domain in &group.domains {
+            if seen.insert(domain.pattern.clone()) {
+                let show_site = last_site != group.name;
+                if show_site {
+                    last_site = group.name.clone();
+                }
+                domains.push(model::UserIpDomain {
+                    pattern: domain.pattern.clone(),
+                    site: group.name.clone(),
+                    show_site,
+                });
+            }
+        }
+    }
+    domains
+}
+
+fn canonical_host(host: &str) -> String {
+    hakimi_core::domain::DomainPattern::parse(host)
+        .map(|pattern| pattern.as_str().to_string())
+        .unwrap_or_else(|_| host.trim().to_string())
+}
+
+fn set_user_ip_search(s: &app_state::UiSignals, text: &str) {
+    s.user_ips_search.set(text.to_string());
+    USER_IPS_SEARCH.with(|cell| *cell.borrow_mut() = text.to_string());
+}
+
+fn route_warning(runtime: &HakimiRuntime, host: &str) -> String {
+    let canonical = canonical_host(host);
+    if canonical.is_empty() {
+        return String::new();
+    }
+    let snapshot = runtime.config().snapshot();
+    let matcher = runtime.config().matcher();
+    let Some(group_id) = hakimi_core::user_ips::site_group_for(&canonical, &matcher) else {
+        return "未路由，不会生效".to_string();
+    };
+    let Some(group) = snapshot.group(&group_id) else {
+        return String::new();
+    };
+    if group.enabled && !group.hidden {
+        String::new()
+    } else {
+        "站点未启用，暂不生效".to_string()
+    }
+}
+
+fn draft_ips(text: &str) -> Vec<String> {
+    text.split(|c: char| c.is_whitespace() || matches!(c, ',' | '，' | ';' | '；'))
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct UserIpDraft {
+    ips: Vec<IpAddr>,
+    merged: usize,
+    ignored: usize,
+    truncated: usize,
+}
+
+fn prepare_user_ip_draft(
+    tokens: &[String],
+    allow_private: bool,
+) -> std::result::Result<UserIpDraft, String> {
+    let mut draft = UserIpDraft::default();
+    let mut seen = HashSet::new();
+    let mut non_public = Vec::new();
+    for token in tokens {
+        let Ok(ip) = token.parse::<IpAddr>() else {
+            draft.ignored += 1;
+            continue;
+        };
+        if !allow_private && !hakimi_core::util::is_public_ip(ip) {
+            if !non_public.contains(&ip) {
+                non_public.push(ip);
+            }
+            continue;
+        }
+        if seen.insert(ip) {
+            draft.ips.push(ip);
+        } else {
+            draft.merged += 1;
+        }
+    }
+    if !non_public.is_empty() {
+        let list = non_public
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("、");
+        return Err(format!("仅支持公网 IP：{list}"));
+    }
+    if draft.ips.is_empty() {
+        return Err("至少填写一个有效 IP".into());
+    }
+    let limit = hakimi_core::user_ips::MAX_USER_IPS_PER_HOST;
+    if draft.ips.len() > limit {
+        draft.truncated = draft.ips.len() - limit;
+        draft.ips.truncate(limit);
+    }
+    Ok(draft)
+}
+
+fn pending_user_ip_probe() -> model::UserIpProbe {
+    model::UserIpProbe {
+        pending: true,
+        ok: false,
+        latency_ms: None,
+        reason: None,
+        strategy: None,
+    }
+}
+
+fn set_user_ip_notice(s: &app_state::UiSignals, text: impl Into<String>, tone: i32) {
+    s.user_ip_notice.set(text.into());
+    s.user_ip_notice_tone.set(tone);
+    USER_IP_NOTICE_AT.with(|cell| cell.set(Some(Instant::now())));
+}
+
+fn load_user_ip_draft(runtime: &HakimiRuntime, s: &app_state::UiSignals, host: &str) {
+    let canonical = canonical_host(host);
+    let saved = runtime
+        .config()
+        .snapshot()
+        .user_ips
+        .get(&canonical)
+        .cloned();
+    let editing = saved.is_some();
+    let drafted = saved
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|ip| ip.to_string())
+        .collect::<Vec<_>>();
+    s.user_ip_add_open.set(true);
+    s.user_ip_editing.set(editing);
+    s.user_ip_original_host.set(if editing {
+        canonical.clone()
+    } else {
+        String::new()
+    });
+    s.user_ip_add_host.set(canonical.clone());
+    s.user_ip_add_error.set(String::new());
+    s.user_ip_add_ip.set(drafted.join("\n"));
+    s.user_ip_draft_results.set(Vec::new());
+    s.user_ip_add_route_warning
+        .set(route_warning(runtime, &canonical));
+}
+
+fn prune_user_ip_results(ctx: &app_state::AppContext) {
+    let saved: HashSet<String> = ctx
+        .runtime
+        .config()
+        .snapshot()
+        .user_ips
+        .keys()
+        .cloned()
+        .collect();
+    ctx.user_ip_results
+        .borrow_mut()
+        .retain(|(host, _), _| saved.contains(host));
+}
+
 /// Compute a fresh UI snapshot from the runtime. The revision cache avoids
 /// re-serialising the whole status on an idle tick.
-fn refresh_snapshot(ctx: &AppContext) -> app_state::UiSnapshot {
+fn refresh_snapshot(ctx: &AppContext, include_user_ips: bool) -> app_state::UiSnapshot {
     let runtime = &ctx.runtime;
     let status_revision = runtime.status_revision();
     let config_revision = runtime.config_revision();
@@ -925,6 +1107,82 @@ fn refresh_snapshot(ctx: &AppContext) -> app_state::UiSnapshot {
         visible.iter().filter(|site| site.enabled).count()
     );
 
+    let query = USER_IPS_SEARCH.with(|cell| cell.borrow().trim().to_lowercase());
+    let user_ip_total;
+    let user_ip_hits;
+    let user_ip_addresses;
+    let user_ip_working;
+    let user_ip_failed;
+    let user_ip_pending;
+    let user_ip_entries = if include_user_ips {
+        let user_ip_results = ctx.user_ip_results.borrow();
+        let armed = ctx.user_ip_delete_armed.borrow();
+        let armed_ips = ctx.user_ip_delete_ip_armed.borrow();
+        let user_view = runtime.user_ips_view();
+        let list =
+            user_ips_ui::derive_entries(&user_view, &query, &user_ip_results, &armed, &armed_ips);
+        user_ip_total = list.host_count;
+        user_ip_hits = list.hits;
+        user_ip_addresses = list.ip_count;
+        user_ip_working = list.working;
+        user_ip_failed = list.failed;
+        user_ip_pending = list.pending;
+        list.entries
+    } else {
+        user_ip_total = 0;
+        user_ip_hits = 0;
+        user_ip_addresses = 0;
+        user_ip_working = 0;
+        user_ip_failed = 0;
+        user_ip_pending = 0;
+        Vec::new()
+    };
+    let user_ips_hit = if include_user_ips && !query.is_empty() {
+        format!("命中 {user_ip_hits} / 共 {user_ip_total} 个域名")
+    } else {
+        String::new()
+    };
+    let user_ip_empty = if !include_user_ips {
+        String::new()
+    } else if user_ip_total == 0 {
+        "还没有手动 IP".to_string()
+    } else if user_ip_hits == 0 {
+        let search = USER_IPS_SEARCH.with(|cell| cell.borrow().trim().to_string());
+        format!("没有匹配「{search}」的域名")
+    } else {
+        String::new()
+    };
+    let working = user_ip_working;
+    let failed = user_ip_failed;
+    let pending = user_ip_pending;
+    let user_ip_summary = if include_user_ips && user_ip_total > 0 {
+        let verdict = if pending > 0 {
+            format!("{pending} 测试中")
+        } else if failed > 0 && working > 0 {
+            format!("{working} 可用 · {failed} 失败")
+        } else if failed > 0 {
+            format!("{failed} 个失败")
+        } else if working > 0 {
+            format!("{working} 可用")
+        } else if user_ip_addresses > 0 {
+            "未测试".to_string()
+        } else {
+            String::new()
+        };
+        let mut summary = format!("{user_ip_total} 个域名 · {user_ip_addresses} 个 IP");
+        if !verdict.is_empty() {
+            summary.push_str(" · ");
+            summary.push_str(&verdict);
+        }
+        summary
+    } else {
+        String::new()
+    };
+    let user_ip_domains = if include_user_ips {
+        existing_domains(runtime)
+    } else {
+        Vec::new()
+    };
     app_state::UiSnapshot {
         sites: visible,
         sites_hidden: hidden_sites,
@@ -940,6 +1198,11 @@ fn refresh_snapshot(ctx: &AppContext) -> app_state::UiSnapshot {
         net_mirror_tone: net.mirror_tone,
         doh_rows: net.doh_entries,
         mirror_rows: net.mirror_entries,
+        user_ip_entries,
+        user_ip_empty,
+        user_ip_summary,
+        user_ips_hit,
+        user_ip_domains,
     }
 }
 
@@ -949,7 +1212,9 @@ fn custom_site_ids(runtime: &HakimiRuntime) -> Vec<String> {
         .snapshot()
         .groups
         .iter()
-        .filter(|group| !hakimi_core::config::is_builtin_group(&group.id) && group.id != PROBE_GROUP_ID)
+        .filter(|group| {
+            !hakimi_core::config::is_builtin_group(&group.id) && group.id != PROBE_GROUP_ID
+        })
         .map(|group| group.id.clone())
         .collect()
 }
@@ -1090,6 +1355,15 @@ impl Ui {
         if s.mirror_rows.get() != snap.mirror_rows {
             s.mirror_rows.set(snap.mirror_rows);
         }
+        if s.user_ip_entries.get() != snap.user_ip_entries {
+            s.user_ip_entries.set(snap.user_ip_entries);
+        }
+        set_str(s.user_ip_empty, snap.user_ip_empty);
+        set_str(s.user_ip_summary, snap.user_ip_summary);
+        set_str(s.user_ips_hit, snap.user_ips_hit);
+        if s.user_ip_domains.get() != snap.user_ip_domains {
+            s.user_ip_domains.set(snap.user_ip_domains);
+        }
 
         // Settings fields are rewritten only when the configuration actually
         // changed. Comparing values is not enough: clearing a field makes the
@@ -1173,7 +1447,30 @@ impl Ui {
     }
 
     fn refresh(&self) {
-        let snap = refresh_snapshot(&self.ctx);
+        let s = &self.signals;
+        if !s.user_ip_notice.get().is_empty() {
+            let expired = USER_IP_NOTICE_AT.with(|cell| {
+                cell.get()
+                    .map_or(true, |at| at.elapsed() >= Duration::from_secs(4))
+            });
+            if expired {
+                s.user_ip_notice.set(String::new());
+                s.user_ip_notice_tone.set(0);
+                USER_IP_NOTICE_AT.with(|cell| cell.set(None));
+            }
+        }
+        let include_user_ips = s.window_open.get()
+            && s.page.get() == 1
+            && s.settings_section.get() == app_state::SECTION_MANUAL_IPS;
+        if include_user_ips {
+            let typed = s.user_ips_search.get();
+            USER_IPS_SEARCH.with(|cell| {
+                if *cell.borrow() != typed {
+                    *cell.borrow_mut() = typed;
+                }
+            });
+        }
+        let snap = refresh_snapshot(&self.ctx, include_user_ips);
         self.apply_snapshot(snap);
     }
 
@@ -1650,6 +1947,668 @@ impl Ui {
                 }
                 Err(error) => s.editor_error.set(format!("{error:#}")),
             },
+            // ---- 自定义 IP ----
+            Action::UserIpSearch(text) => {
+                set_user_ip_search(s, &text);
+                self.refresh();
+            }
+            Action::UserIpDelete(host) => {
+                if !self
+                    .ctx
+                    .user_ip_delete_armed
+                    .borrow_mut()
+                    .insert(host.clone())
+                {
+                    self.ctx.user_ip_delete_armed.borrow_mut().remove(&host);
+                    match runtime.remove_user_ip(&host) {
+                        Ok(_) => {
+                            s.cfg_error.set(String::new());
+                            s.cfg_error_key.set(String::new());
+                            self.ctx
+                                .user_ip_results
+                                .borrow_mut()
+                                .retain(|key, _| key.0 != host);
+                            self.ctx
+                                .user_ip_delete_ip_armed
+                                .borrow_mut()
+                                .retain(|(armed_host, _)| armed_host != &host);
+                            set_user_ip_notice(s, format!("已删除 {host}"), 1);
+                            self.refresh();
+                        }
+                        Err(error) => {
+                            let message = format!("{error:#}");
+                            s.cfg_error.set(message.clone());
+                            s.cfg_error_key.set("user_ips".into());
+                            set_user_ip_notice(s, message, 2);
+                            self.refresh();
+                        }
+                    }
+                } else {
+                    let tx_timeout = tx.clone();
+                    let host_timeout = host.clone();
+                    self.ctx.spawner.spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(2600)).await;
+                        let _ = tx_timeout.send(Action::UserIpDisarm(host_timeout));
+                    });
+                    self.refresh();
+                }
+            }
+            Action::UserIpDisarm(host) => {
+                if self.ctx.user_ip_delete_armed.borrow_mut().remove(&host) {
+                    self.refresh();
+                }
+            }
+            Action::UserIpDeleteIp { host, ip } => {
+                let key = (host.clone(), ip.clone());
+                if !self
+                    .ctx
+                    .user_ip_delete_ip_armed
+                    .borrow_mut()
+                    .insert(key.clone())
+                {
+                    self.ctx.user_ip_delete_ip_armed.borrow_mut().remove(&key);
+                    let Ok(parsed) = ip.parse::<std::net::IpAddr>() else {
+                        let message = format!("IP 无法解析：{ip}");
+                        s.cfg_error.set(message.clone());
+                        s.cfg_error_key.set("user_ips".into());
+                        set_user_ip_notice(s, message, 2);
+                        return;
+                    };
+                    let mut kept = runtime
+                        .config()
+                        .snapshot()
+                        .user_ips
+                        .get(&host)
+                        .cloned()
+                        .unwrap_or_default();
+                    kept.retain(|entry| *entry != parsed);
+                    let result = if kept.is_empty() {
+                        runtime.remove_user_ip(&host)
+                    } else {
+                        runtime.set_user_ip(&host, kept)
+                    };
+                    match result {
+                        Ok(_) => {
+                            s.cfg_error.set(String::new());
+                            s.cfg_error_key.set(String::new());
+                            self.ctx
+                                .user_ip_results
+                                .borrow_mut()
+                                .remove(&(host.clone(), ip.clone()));
+                            set_user_ip_notice(s, format!("已删除 {ip}"), 1);
+                            self.refresh();
+                        }
+                        Err(error) => {
+                            let message = format!("{error:#}");
+                            s.cfg_error.set(message.clone());
+                            s.cfg_error_key.set("user_ips".into());
+                            set_user_ip_notice(s, message, 2);
+                            self.refresh();
+                        }
+                    }
+                } else {
+                    let tx_timeout = tx.clone();
+                    self.ctx.spawner.spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(2600)).await;
+                        let _ = tx_timeout.send(Action::UserIpDeleteIpDisarm { host, ip });
+                    });
+                    self.refresh();
+                }
+            }
+            Action::UserIpDeleteIpDisarm { host, ip } => {
+                if self
+                    .ctx
+                    .user_ip_delete_ip_armed
+                    .borrow_mut()
+                    .remove(&(host, ip))
+                {
+                    self.refresh();
+                }
+            }
+            Action::UserIpInlineOpen(host) => {
+                s.user_ip_inline_host.set(host);
+                s.user_ip_inline_ip.set(String::new());
+                self.refresh();
+            }
+            Action::UserIpInlineAdd { host, ip } => {
+                let Ok(parsed) = ip.parse::<std::net::IpAddr>() else {
+                    set_user_ip_notice(s, "IP 无法解析", 2);
+                    return;
+                };
+                if !hakimi_core::hooks::allow_private_catalog_ips()
+                    && !hakimi_core::util::is_public_ip(parsed)
+                {
+                    set_user_ip_notice(s, format!("仅支持公网 IP：{parsed}"), 2);
+                    return;
+                }
+                let mut list = runtime
+                    .config()
+                    .snapshot()
+                    .user_ips
+                    .get(&host)
+                    .cloned()
+                    .unwrap_or_default();
+                if list.contains(&parsed) {
+                    set_user_ip_notice(s, "IP 已在列表里", 2);
+                    return;
+                }
+                if list.len() >= hakimi_core::user_ips::MAX_USER_IPS_PER_HOST {
+                    set_user_ip_notice(s, "每个域名最多 16 个 IP", 2);
+                    return;
+                }
+                list.push(parsed);
+                match runtime.set_user_ip(&host, list) {
+                    Ok(_) => {
+                        s.cfg_error.set(String::new());
+                        s.cfg_error_key.set(String::new());
+                        s.user_ip_inline_ip.set(String::new());
+                        let key = (host.clone(), parsed.to_string());
+                        self.ctx
+                            .user_ip_results
+                            .borrow_mut()
+                            .insert(key, pending_user_ip_probe());
+                        set_user_ip_notice(s, "已添加，正在测试", 1);
+                        self.refresh();
+                        let _ = tx.send(Action::UserIpProbe {
+                            host,
+                            ip: parsed.to_string(),
+                        });
+                    }
+                    Err(error) => {
+                        let message = format!("{error:#}");
+                        s.cfg_error.set(message.clone());
+                        s.cfg_error_key.set("user_ips".into());
+                        set_user_ip_notice(s, message, 2);
+                        self.refresh();
+                    }
+                }
+            }
+            Action::UserIpOpenForDomain { host, from_editor } => {
+                if from_editor {
+                    s.user_ip_return_page.set(s.page.get());
+                    s.user_ip_return_to_editor.set(true);
+                    s.editor_open.set(false);
+                }
+                s.page.set(1);
+                s.settings_section.set(app_state::SECTION_MANUAL_IPS);
+                set_user_ip_search(s, &host);
+                self.refresh();
+                load_user_ip_draft(runtime, s, &host);
+                s.user_ip_add_error.set(String::new());
+                s.user_ip_notice.set(String::new());
+            }
+            Action::UserIpResumeEditor => {
+                if !s.user_ip_return_to_editor.get() {
+                    return;
+                }
+                s.user_ip_add_open.set(false);
+                s.user_ip_add_host.set(String::new());
+                s.user_ip_original_host.set(String::new());
+                s.user_ip_add_ip.set(String::new());
+                s.user_ip_draft_results.set(Vec::new());
+                set_user_ip_search(s, "");
+                s.user_ip_return_to_editor.set(false);
+                prune_user_ip_results(&self.ctx);
+                let page = s.user_ip_return_page.get();
+                s.page.set(page);
+                s.settings_section.set(app_state::SECTION_GENERAL);
+                self.refresh();
+                s.editor_open.set(true);
+            }
+            Action::UserIpTestDraft => {
+                let raw = s.user_ip_add_host.get().trim().to_string();
+                let canonical = match model::normalize_domain_host(&raw) {
+                    Ok(host) => host,
+                    Err(error) => {
+                        s.user_ip_add_error.set(format!("{error:#}"));
+                        return;
+                    }
+                };
+                s.user_ip_add_host.set(canonical.clone());
+                s.user_ip_add_route_warning
+                    .set(route_warning(runtime, &canonical));
+                let mut seen = HashSet::new();
+                let ips: Vec<String> = draft_ips(&s.user_ip_add_ip.get())
+                    .into_iter()
+                    .filter(|ip| ip.parse::<std::net::IpAddr>().is_ok())
+                    .filter(|ip| seen.insert(ip.clone()))
+                    .collect();
+                if ips.is_empty() {
+                    s.user_ip_add_error.set("至少填写一个有效 IP".into());
+                    return;
+                }
+                s.user_ip_draft_results.set(
+                    ips.iter()
+                        .map(|ip| (ip.clone(), pending_user_ip_probe()))
+                        .collect(),
+                );
+                for ip in ips {
+                    let _ = tx.send(Action::UserIpProbe {
+                        host: canonical.clone(),
+                        ip,
+                    });
+                }
+                s.user_ip_add_error.set(String::new());
+            }
+            Action::UserIpHostCommitted => {
+                let raw = s.user_ip_add_host.get().trim().to_string();
+                if raw.is_empty() {
+                    s.user_ip_add_route_warning.set(String::new());
+                    return;
+                }
+                if let Ok(host) = model::normalize_domain_host(&raw) {
+                    let previous = model::normalize_domain_host(&s.user_ip_add_host.get()).ok();
+                    if previous.as_deref() != Some(host.as_str()) {
+                        // The old rows describe the previous host; a late
+                        // probe result must not reappear under the new one.
+                        s.user_ip_draft_results.set(Vec::new());
+                    }
+                    if host != raw {
+                        s.user_ip_add_host.set(host.clone());
+                    }
+                    s.user_ip_add_route_warning
+                        .set(route_warning(runtime, &host));
+                }
+            }
+            Action::UserIpPickDomain(host) => {
+                let canonical = canonical_host(&host);
+                let saved = {
+                    let snapshot = runtime.config().snapshot();
+                    snapshot.user_ips.get(&canonical).cloned()
+                };
+                s.user_ip_add_open.set(true);
+                s.user_ip_notice.set(String::new());
+                s.user_ip_add_error.set(String::new());
+                s.user_ip_add_host.set(canonical.clone());
+                s.user_ip_add_route_warning
+                    .set(route_warning(runtime, &canonical));
+                s.user_ip_draft_results.set(Vec::new());
+                if !draft_ips(&s.user_ip_add_ip.get()).is_empty() {
+                    if saved.is_some() {
+                        s.user_ip_editing.set(true);
+                        s.user_ip_original_host.set(canonical.clone());
+                    }
+                    return;
+                }
+                match saved {
+                    Some(ips) => {
+                        s.user_ip_editing.set(true);
+                        s.user_ip_original_host.set(canonical.clone());
+                        s.user_ip_add_ip.set(
+                            ips.iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        );
+                    }
+                    None => {
+                        s.user_ip_editing.set(false);
+                        s.user_ip_original_host.set(String::new());
+                        s.user_ip_add_ip.set(String::new());
+                    }
+                }
+            }
+            Action::UserIpAddOpen(open) => {
+                s.user_ip_add_open.set(open);
+                s.user_ip_editing.set(false);
+                s.user_ip_add_error.set(String::new());
+                s.user_ip_add_route_warning.set(String::new());
+                s.user_ip_add_host.set(String::new());
+                s.user_ip_original_host.set(String::new());
+                s.user_ip_add_ip.set(String::new());
+                s.user_ip_draft_results.set(Vec::new());
+                s.user_ip_notice.set(String::new());
+                if !open {
+                    prune_user_ip_results(&self.ctx);
+                    // A confirmation is scoped to the list the user was
+                    // looking at; closing the editor must not leave either
+                    // delete target armed behind it.
+                    self.ctx.user_ip_delete_armed.borrow_mut().clear();
+                    self.ctx.user_ip_delete_ip_armed.borrow_mut().clear();
+                    s.user_ip_inline_host.set(String::new());
+                    s.user_ip_inline_ip.set(String::new());
+                }
+            }
+            Action::UserIpEdit { host } => {
+                load_user_ip_draft(runtime, s, &host);
+                s.user_ip_notice.set(String::new());
+            }
+            Action::UserIpSave => {
+                let raw = s.user_ip_add_host.get().trim().to_string();
+                let canonical = match model::normalize_domain_host(&raw) {
+                    Ok(host) => host,
+                    Err(error) => {
+                        s.user_ip_add_error.set(format!("{error:#}"));
+                        return;
+                    }
+                };
+                let original = s.user_ip_original_host.get();
+                let renaming = !original.is_empty() && original != canonical;
+                if let Some(warning) = hakimi_core::user_ips::warn_for(&canonical) {
+                    if original.is_empty() || renaming {
+                        s.user_ip_add_error.set(warning.to_string());
+                        return;
+                    }
+                }
+                let snapshot = runtime.config().snapshot();
+                if renaming && snapshot.user_ips.contains_key(&canonical) {
+                    s.user_ip_add_error
+                        .set(format!("域名 {canonical} 已有手动 IP"));
+                    return;
+                }
+                if original.is_empty() && snapshot.user_ips.contains_key(&canonical) {
+                    s.user_ip_add_error
+                        .set(format!("{canonical} 已有手动 IP，请直接编辑"));
+                    return;
+                }
+                if original.is_empty()
+                    && !snapshot.user_ips.contains_key(&canonical)
+                    && snapshot.user_ips.len() >= hakimi_core::user_ips::MAX_USER_IPS_ENTRIES
+                {
+                    s.user_ip_add_error.set(format!(
+                        "最多 {} 个域名",
+                        hakimi_core::user_ips::MAX_USER_IPS_ENTRIES
+                    ));
+                    return;
+                }
+                drop(snapshot);
+                let tokens = draft_ips(&s.user_ip_add_ip.get());
+                let UserIpDraft { ips, truncated, .. } = match prepare_user_ip_draft(
+                    &tokens,
+                    hakimi_core::hooks::allow_private_catalog_ips(),
+                ) {
+                    Ok(draft) => draft,
+                    Err(message) => {
+                        s.user_ip_add_error.set(message);
+                        return;
+                    }
+                };
+                let result = runtime.save_user_ip(
+                    renaming.then_some(original.as_str()),
+                    &canonical,
+                    ips.clone(),
+                );
+                match result {
+                    Ok(_) => {
+                        s.cfg_error.set(String::new());
+                        s.cfg_error_key.set(String::new());
+                        s.user_ip_add_error.set(String::new());
+                        s.user_ip_add_open.set(false);
+                        s.user_ip_editing.set(false);
+                        s.user_ip_add_host.set(String::new());
+                        s.user_ip_original_host.set(String::new());
+                        s.user_ip_add_ip.set(String::new());
+                        s.user_ip_draft_results.set(Vec::new());
+                        {
+                            let mut results = self.ctx.user_ip_results.borrow_mut();
+                            results.retain(|(host, _), _| {
+                                host != &canonical && (!renaming || host != &original)
+                            });
+                            for ip in &ips {
+                                results.insert(
+                                    (canonical.clone(), ip.to_string()),
+                                    pending_user_ip_probe(),
+                                );
+                            }
+                        }
+                        let suffix = if truncated > 0 {
+                            format!(
+                                "（只保留前 {} 个）",
+                                hakimi_core::user_ips::MAX_USER_IPS_PER_HOST
+                            )
+                        } else {
+                            String::new()
+                        };
+                        set_user_ip_notice(s, format!("已保存，正在测试{suffix}"), 1);
+                        self.refresh();
+                        for ip in ips {
+                            let _ = tx.send(Action::UserIpProbe {
+                                host: canonical.clone(),
+                                ip: ip.to_string(),
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        let message = format!("{error:#}");
+                        s.user_ip_add_error.set(message.clone());
+                        s.cfg_error.set(message.clone());
+                        s.cfg_error_key.set("user_ips".into());
+                        set_user_ip_notice(s, message, 2);
+                        self.refresh();
+                    }
+                }
+            }
+            Action::UserIpProbe { host, ip } => {
+                let runtime = runtime.clone();
+                let Ok(parsed) = ip.parse::<std::net::IpAddr>() else {
+                    return;
+                };
+                let already_pending = {
+                    let mut results = self.ctx.user_ip_results.borrow_mut();
+                    let entry = results
+                        .entry((host.clone(), ip.clone()))
+                        .or_insert_with(pending_user_ip_probe);
+                    let already = entry.pending;
+                    if !already {
+                        *entry = pending_user_ip_probe();
+                    }
+                    already
+                };
+                if !already_pending {
+                    self.refresh();
+                }
+                self.ctx.spawner.spawn(async move {
+                    let probe = runtime.probe_user_ip(&host, parsed).await;
+                    let verdict = model::UserIpProbe {
+                        pending: false,
+                        ok: probe["ok"].as_bool().unwrap_or(false),
+                        latency_ms: probe["latencyMs"].as_u64(),
+                        reason: probe["reason"].as_str().map(str::to_string),
+                        strategy: probe["strategy"].as_str().map(str::to_string),
+                    };
+                    let _ = tx.send(Action::UserIpProbeResult {
+                        host,
+                        ip,
+                        probe: verdict,
+                    });
+                });
+            }
+            Action::UserIpProbeAll { host, ips } => {
+                {
+                    let mut results = self.ctx.user_ip_results.borrow_mut();
+                    for ip in &ips {
+                        results.insert((host.clone(), ip.clone()), pending_user_ip_probe());
+                    }
+                }
+                self.refresh();
+                for ip in ips {
+                    let _ = tx.send(Action::UserIpProbe {
+                        host: host.clone(),
+                        ip,
+                    });
+                }
+            }
+            Action::UserIpProbeResult { host, ip, probe } => {
+                let draft_host = model::normalize_domain_host(&s.user_ip_add_host.get()).ok();
+                let mut draft = s.user_ip_draft_results.get();
+                let saved = runtime
+                    .config()
+                    .snapshot()
+                    .user_ips
+                    .get(&host)
+                    .is_some_and(|ips| ips.iter().any(|saved| saved.to_string() == ip));
+                let draft_has = draft_host.as_deref() == Some(host.as_str())
+                    && draft.iter().any(|(draft_ip, _)| *draft_ip == ip);
+                if !saved && !draft_has {
+                    return;
+                }
+                self.ctx
+                    .user_ip_results
+                    .borrow_mut()
+                    .insert((host.clone(), ip.clone()), probe.clone());
+                if draft_host.as_deref() == Some(host.as_str()) {
+                    if let Some(entry) = draft.iter_mut().find(|(draft_ip, _)| *draft_ip == ip) {
+                        entry.1 = probe;
+                    }
+                }
+                s.user_ip_draft_results.set(draft);
+                self.refresh();
+            }
+            Action::UserIpCopyAll => {}
+            Action::UserIpImportOpen => {
+                s.user_ip_import_open.set(true);
+                s.user_ip_import_text.set(String::new());
+                s.user_ip_import_replace.set(false);
+                s.user_ip_import_error.set(String::new());
+                s.user_ip_import_summary.set(String::new());
+                s.user_ip_import_blocked.set(false);
+            }
+            Action::UserIpImportClose => {
+                s.user_ip_import_open.set(false);
+                s.user_ip_import_text.set(String::new());
+                s.user_ip_import_replace.set(false);
+                s.user_ip_import_error.set(String::new());
+                s.user_ip_import_summary.set(String::new());
+                s.user_ip_import_blocked.set(false);
+            }
+            Action::UserIpImportReplace(replace) => {
+                s.user_ip_import_replace.set(replace);
+                s.user_ip_import_summary.set(String::new());
+                s.user_ip_import_blocked.set(false);
+            }
+            Action::UserIpImportPreview => {
+                let text = s.user_ip_import_text.get();
+                if text.trim().is_empty() {
+                    s.user_ip_import_error.set("先粘贴内容".into());
+                    s.user_ip_import_summary.set(String::new());
+                    s.user_ip_import_blocked.set(false);
+                    return;
+                }
+                let replace = s.user_ip_import_replace.get();
+                let preview = runtime.import_user_ips_preview_for(&text, replace);
+                let (summary, blocked) = user_ips_ui::import_summary(&preview);
+                s.user_ip_import_summary.set(summary);
+                s.user_ip_import_blocked.set(blocked);
+                s.user_ip_import_error.set(String::new());
+            }
+            Action::UserIpImportConfirm => {
+                let text = s.user_ip_import_text.get();
+                if text.trim().is_empty() {
+                    s.user_ip_import_error.set("先粘贴内容".into());
+                    return;
+                }
+                let replace = s.user_ip_import_replace.get();
+                let preview = runtime.import_user_ips_preview_for(&text, replace);
+                let (summary, blocked) = user_ips_ui::import_summary(&preview);
+                s.user_ip_import_summary.set(summary);
+                s.user_ip_import_blocked.set(blocked);
+                if !preview.invalid.is_empty() {
+                    s.user_ip_import_error
+                        .set(format!("{} 行无法解析", preview.invalid.len()));
+                    return;
+                }
+                if preview.entries.is_empty() {
+                    s.user_ip_import_error.set("没有可导入的条目".into());
+                    return;
+                }
+                if let Some(entry) = preview.entries.iter().find(|entry| entry.warn.is_some()) {
+                    s.user_ip_import_error
+                        .set(format!("{} 是节点唯一域名", entry.host));
+                    return;
+                }
+                let allow_private = hakimi_core::hooks::allow_private_catalog_ips();
+                let parsed = hakimi_core::user_ips::parse_text(&text);
+                let mut non_public: Vec<IpAddr> = Vec::new();
+                for ip in parsed.entries.iter().flat_map(|entry| &entry.ips) {
+                    if !allow_private
+                        && !hakimi_core::util::is_public_ip(*ip)
+                        && !non_public.contains(ip)
+                    {
+                        non_public.push(*ip);
+                    }
+                }
+                if !non_public.is_empty() {
+                    let list = non_public
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    s.user_ip_import_error.set(format!("仅支持公网 IP：{list}"));
+                    return;
+                }
+                let limit = hakimi_core::user_ips::MAX_USER_IPS_PER_HOST;
+                if let Some(entry) = preview.entries.iter().find(|entry| entry.count > limit) {
+                    s.user_ip_import_error.set(format!(
+                        "{} 有 {} 个 IP；每个域名最多 {} 个",
+                        entry.host, entry.count, limit
+                    ));
+                    return;
+                }
+                let max_entries = hakimi_core::user_ips::MAX_USER_IPS_ENTRIES;
+                let existing_hosts = runtime.config().snapshot().user_ips.len();
+                let hosts_after = if replace {
+                    preview.entries.len()
+                } else {
+                    existing_hosts + preview.new_count
+                };
+                if hosts_after > max_entries {
+                    s.user_ip_import_error.set(format!(
+                        "最多 {max_entries} 个域名，导入后 {hosts_after} 个"
+                    ));
+                    return;
+                }
+                let addresses_after = if replace {
+                    preview.entries.iter().map(|entry| entry.count).sum()
+                } else {
+                    preview.total_after
+                };
+                if addresses_after > max_entries {
+                    s.user_ip_import_error.set(format!(
+                        "最多 {max_entries} 个 IP，导入后 {addresses_after} 个"
+                    ));
+                    return;
+                }
+                match runtime.apply_imported_user_ips(&text, replace) {
+                    Ok(_) => {
+                        s.user_ip_import_open.set(false);
+                        s.user_ip_import_text.set(String::new());
+                        s.user_ip_import_error.set(String::new());
+                        s.user_ip_import_summary.set(String::new());
+                        s.user_ip_import_blocked.set(false);
+                        s.cfg_error.set(String::new());
+                        s.cfg_error_key.set(String::new());
+                        let mut facts = Vec::new();
+                        if !replace {
+                            if preview.new_count > 0 {
+                                facts.push(format!("新增 {}", preview.new_count));
+                            }
+                            if preview.replace_count > 0 {
+                                facts.push(format!("覆盖 {}", preview.replace_count));
+                            }
+                        }
+                        if preview.dropped_count > 0 {
+                            facts.push(format!("忽略 {} 个无效地址", preview.dropped_count));
+                        }
+                        let suffix = if facts.is_empty() {
+                            String::new()
+                        } else {
+                            format!("（{}）", facts.join(" · "))
+                        };
+                        set_user_ip_notice(
+                            s,
+                            format!("已导入 {} 个域名{suffix}", preview.entries.len()),
+                            1,
+                        );
+                        self.ctx.user_ip_delete_armed.borrow_mut().clear();
+                        self.ctx.user_ip_delete_ip_armed.borrow_mut().clear();
+                        prune_user_ip_results(&self.ctx);
+                        self.refresh();
+                    }
+                    Err(error) => {
+                        s.user_ip_import_error.set(format!("{error:#}"));
+                    }
+                }
+            }
             Action::ResetCatalogUrls => {
                 let defaults = hakimi_core::config::CatalogSources::default();
                 let result = runtime.config().mutate(|config| {
@@ -1699,7 +2658,11 @@ impl Ui {
                 s.transfer_selected.set(ids);
             }
             Action::TransferSelectAll(on) => {
-                let ids = if on { custom_site_ids(runtime) } else { Vec::new() };
+                let ids = if on {
+                    custom_site_ids(runtime)
+                } else {
+                    Vec::new()
+                };
                 let total = custom_site_ids(runtime).len();
                 s.transfer_count
                     .set(format!("已选 {} / {}", ids.len(), total));
@@ -1741,6 +2704,21 @@ impl Ui {
                 }
             }
         }
+    }
+
+    fn copy_user_ips(&self, ctx: &windui::core::EventCtx) {
+        let user_ips = self.ctx.runtime.config().snapshot().user_ips.clone();
+        if user_ips.is_empty() {
+            set_user_ip_notice(&self.signals, "还没有手动 IP 可以复制", 0);
+            return;
+        }
+        let text = hakimi_core::user_ips::to_text(&user_ips);
+        ctx.clipboard_set(&text);
+        set_user_ip_notice(
+            &self.signals,
+            format!("已复制 {} 个域名", user_ips.len()),
+            1,
+        );
     }
 
     fn copy_transfer(&self, ctx: &windui::core::EventCtx) {
@@ -2184,6 +3162,9 @@ fn main() -> Result<()> {
         spawner: spawner.clone(),
         expanded: RefCell::new(expanded),
         sweep: sweep.clone(),
+        user_ip_results: RefCell::new(HashMap::new()),
+        user_ip_delete_armed: RefCell::new(HashSet::new()),
+        user_ip_delete_ip_armed: RefCell::new(HashSet::new()),
     };
 
     // The UI is shared between the channel handler and the one-second timer.
@@ -2206,6 +3187,22 @@ fn main() -> Result<()> {
         if let Ok(section) = section.parse::<i32>() {
             ui.signals.settings_section.set(section);
         }
+    }
+    if std::env::var("HAKIMI_UI_ADD").as_deref() == Ok("1") {
+        ui.signals.page.set(1);
+        ui.signals
+            .settings_section
+            .set(app_state::SECTION_MANUAL_IPS);
+        ui.signals.user_ip_add_open.set(true);
+    }
+    if std::env::var("HAKIMI_UI_IMPORT").as_deref() == Ok("1") {
+        ui.signals.page.set(1);
+        ui.signals
+            .settings_section
+            .set(app_state::SECTION_MANUAL_IPS);
+        ui.signals.user_ip_import_open.set(true);
+        let text = ui.ctx.runtime.export_user_ips_text();
+        ui.signals.user_ip_import_text.set(text);
     }
 
     // Install signal values that never come from the refresh path.
@@ -2251,6 +3248,10 @@ fn main() -> Result<()> {
             Action::TransferCopy => {
                 handler_ui.copy_transfer(_ctx);
                 handler_ui.sync_root();
+                return;
+            }
+            Action::UserIpCopyAll => {
+                handler_ui.copy_user_ips(_ctx);
                 return;
             }
             Action::OpenTransferImport => {

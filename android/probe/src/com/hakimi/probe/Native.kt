@@ -41,6 +41,27 @@ object Native {
 
     @JvmStatic external fun removeGroup(id: String): Boolean
 
+    // ---- 手动 IP ----
+    @JvmStatic external fun userIps(): String
+
+    @JvmStatic external fun maxUserIpsPerHost(): Int
+
+    @JvmStatic external fun normalizeUserIpHost(raw: String): String
+
+    @JvmStatic external fun parseUserIpTokens(text: String): String
+
+    @JvmStatic external fun upsertUserIp(json: String): Boolean
+
+    @JvmStatic external fun removeUserIp(host: String): Boolean
+
+    @JvmStatic external fun importUserIps(text: String): String
+
+    @JvmStatic external fun previewUserIps(text: String, replace: Boolean): String
+
+    @JvmStatic external fun applyUserIps(json: String): String
+
+    @JvmStatic external fun probeUserIp(host: String, ip: String): String
+
     @JvmStatic external fun exportSites(ids: String, network: Boolean): String
 
     @JvmStatic external fun importSites(raw: String): String

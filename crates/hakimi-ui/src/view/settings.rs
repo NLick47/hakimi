@@ -1,24 +1,42 @@
-//! Settings page: four sections (常规 / 网络 / 下载 / 数据与更新).
+//! Settings page: five sections (常规 / 网络 / 下载 / 手动 IP / 数据与更新).
 //! Port of the `page == 1` tree in app.slint. Text fields bind to draft
 //! signals and commit through `Action::SaveString` on Enter/focus loss; the
 //! field that owns `cfg-error-key` gets the red border.
 
 use windui::prelude::*;
 
-use crate::app_state::{Action, UiSignals};
+use crate::app_state::{
+    Action, UiSignals, SECTION_DATA, SECTION_DOWNLOADS, SECTION_GENERAL, SECTION_MANUAL_IPS,
+    SECTION_NETWORK,
+};
 use crate::model::SiteData;
 use crate::theme;
 use crate::view::common::{
     self, card, choice_pill, pill_button, pill_button_danger, row_line, site_badge, toggle_row,
 };
 
-const SECTIONS: [&str; 4] = ["常规", "网络", "下载", "数据与更新"];
-const SECTION_SUBTITLES: [&str; 4] = [
+const SECTIONS: [&str; 5] = ["常规", "网络", "下载", "手动 IP", "数据与更新"];
+const SECTION_SUBTITLES: [&str; 5] = [
     "管理站点、证书和启动行为",
     "设置监听端口、加密 DNS、中继与远程目录",
     "GitHub 资产的镜像与并发下载",
+    "",
     "导入导出配置、打开数据目录与检查更新",
 ];
+
+#[cfg(test)]
+mod section_tests {
+    use super::*;
+
+    #[test]
+    fn named_sections_match_the_sidebar_order() {
+        assert_eq!(SECTIONS[SECTION_GENERAL as usize], "常规");
+        assert_eq!(SECTIONS[SECTION_NETWORK as usize], "网络");
+        assert_eq!(SECTIONS[SECTION_DOWNLOADS as usize], "下载");
+        assert_eq!(SECTIONS[SECTION_MANUAL_IPS as usize], "手动 IP");
+        assert_eq!(SECTIONS[SECTION_DATA as usize], "数据与更新");
+    }
+}
 
 /// One invalid-flag signal per settings key, shared by the section builders.
 fn invalid_for(s: &UiSignals, key: &'static str) -> Signal<bool> {
@@ -70,7 +88,7 @@ fn section_nav(s: UiSignals, tx: Sender<Action>) -> Element {
         let selected = s.settings_section.map(move |sec| *sec == i as i32);
         let not_selected = s.settings_section.map(move |sec| *sec != i as i32);
         let badge = s.update_available;
-        let is_updates = i == 3;
+        let is_updates = i as i32 == SECTION_DATA;
         let row = Element::row()
             .width_match()
             .height(34)
@@ -973,6 +991,11 @@ fn transfer_row(s: UiSignals, tx: Sender<Action>) -> Element {
 
 fn section_title_block(s: UiSignals) -> Element {
     let section = s.settings_section;
+    let subtitle_present = section.map(|sec| {
+        SECTION_SUBTITLES
+            .get(*sec as usize)
+            .is_some_and(|text| !text.is_empty())
+    });
     Element::col()
         .width_match()
         .spacing(6)
@@ -995,7 +1018,8 @@ fn section_title_block(s: UiSignals) -> Element {
                     .unwrap_or_default()
             }))
             .font_size(12.0)
-            .fg(theme::TEXT_SOFT),
+            .fg(theme::TEXT_SOFT)
+            .visible_signal(subtitle_present),
         )
 }
 
@@ -1047,16 +1071,30 @@ pub fn view(s: UiSignals, tx: Sender<Action>) -> Element {
         .child(Element::leaf().width(28).height(26));
 
     let section = s.settings_section;
-    let sec0 = section;
-    let sec1 = section;
-    let sec2 = section;
-    let sec3 = section;
+    let sec_general = section;
+    let sec_network = section;
+    let sec_downloads = section;
+    let sec_manual_ips = section;
+    let sec_data = section;
     let pages = Element::stack()
         .fill()
-        .child(section_general(s, tx.clone()).visible_when(move || sec0.get() == 0))
-        .child(section_network(s, tx.clone()).visible_when(move || sec1.get() == 1))
-        .child(section_downloads(s, tx.clone()).visible_when(move || sec2.get() == 2))
-        .child(section_data(s, tx.clone()).visible_when(move || sec3.get() == 3));
+        .child(
+            section_general(s, tx.clone())
+                .visible_when(move || sec_general.get() == SECTION_GENERAL),
+        )
+        .child(
+            section_network(s, tx.clone())
+                .visible_when(move || sec_network.get() == SECTION_NETWORK),
+        )
+        .child(
+            section_downloads(s, tx.clone())
+                .visible_when(move || sec_downloads.get() == SECTION_DOWNLOADS),
+        )
+        .child(
+            super::user_ips::section(s, tx.clone())
+                .visible_when(move || sec_manual_ips.get() == SECTION_MANUAL_IPS),
+        )
+        .child(section_data(s, tx.clone()).visible_when(move || sec_data.get() == SECTION_DATA));
 
     Element::col()
         .fill()

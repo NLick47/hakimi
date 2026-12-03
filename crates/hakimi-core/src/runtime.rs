@@ -1,11 +1,11 @@
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use parking_lot::{Mutex, RwLock};
 use serde_json::json;
@@ -24,6 +24,7 @@ use crate::proxy::{self, ProxyContext, ProxyHandle, UpstreamPool};
 use crate::resolver::Resolver;
 use crate::status::{DomainDiagnostics, StatusStore};
 use crate::system_proxy::{SystemProxyManager, SystemProxyStatus};
+use crate::user_ips;
 use crate::util::{network_id, now};
 
 /// Shared view used by `/hakimi/status`, the CLI and the C ABI.
@@ -1189,6 +1190,231 @@ impl HakimiRuntime {
 
     pub fn remove_group(&self, id: &str) -> Result<AppConfig> {
         self.config.remove_group(id)
+    }
+
+    pub fn user_ips_view(&self) -> user_ips::UserIpListView {
+        let snapshot = self.config.routing_snapshot();
+        let mut view = snapshot.user_ips.view(&snapshot.matcher);
+        for host in &mut view.hosts {
+            if let Some(group_id) = &host.group {
+                if let Some(group) = snapshot.config.group(group_id) {
+                    host.site = Some(group.name.clone());
+                    host.routed = group.enabled && !group.hidden;
+                }
+            }
+        }
+        view
+    }
+
+    pub fn user_ips_json(&self) -> serde_json::Value {
+        serde_json::to_value(self.user_ips_view()).unwrap_or(serde_json::Value::Null)
+    }
+
+    /// Concrete hostname used to probe an address for `host`.
+    ///
+    /// A wildcard key cannot be dialled; prefer a real hostname the site
+    /// already routes below that suffix instead of the synthetic `www.`.
+    fn user_ip_probe_host(&self, host: &str) -> String {
+        let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        let Some(suffix) = normalized.strip_prefix("*.") else {
+            return normalized;
+        };
+        let fallback = format!("www.{suffix}");
+        if suffix.is_empty() {
+            return fallback;
+        }
+        let config = self.config.snapshot();
+        for group in &config.groups {
+            if !group.enabled || group.hidden {
+                continue;
+            }
+            for rule in &group.domains {
+                let candidate = rule.pattern.trim_end_matches('.');
+                if candidate.is_empty() || candidate.contains('*') {
+                    continue;
+                }
+                if !candidate.ends_with(&format!(".{suffix}")) {
+                    continue;
+                }
+                if crate::catalog::ip::ORIGIN_UNDER_CDN_SUFFIX
+                    .iter()
+                    .any(|cdn| crate::catalog::ip::is_origin_under_cdn(candidate, cdn))
+                {
+                    continue;
+                }
+                return candidate.to_string();
+            }
+        }
+        fallback
+    }
+
+    pub fn set_user_ip(&self, host: &str, ips: Vec<IpAddr>) -> Result<()> {
+        self.config.mutate(|config| {
+            config.user_ips.insert(host.to_string(), ips);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Upsert one host's addresses, moving the entry when the domain was
+    /// renamed in the editor. The removal and insert share one config write,
+    /// so a failed validation cannot leave the old entry half-deleted.
+    pub fn save_user_ip(&self, original: Option<&str>, host: &str, ips: Vec<IpAddr>) -> Result<()> {
+        self.config.mutate(|config| {
+            if let Some(original) = original.filter(|original| *original != host) {
+                config.user_ips.remove(original);
+            }
+            config.user_ips.insert(host.to_string(), ips);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn remove_user_ip(&self, host: &str) -> Result<()> {
+        self.config.mutate(|config| {
+            config.user_ips.remove(host);
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub fn import_user_ips_preview(&self, text: &str) -> user_ips::ImportPreview {
+        self.import_user_ips_preview_for(text, false)
+    }
+
+    /// Preview an import against the mode the user selected. `replace_all`
+    /// must be applied here: checking the end-state against the current table
+    /// reports "over limit" for a full replacement that would actually fit.
+    pub fn import_user_ips_preview_for(
+        &self,
+        text: &str,
+        replace_all: bool,
+    ) -> user_ips::ImportPreview {
+        let parsed = user_ips::parse_text(text);
+        let existing = &self.config.snapshot().user_ips;
+        let mut folded: std::collections::BTreeMap<String, user_ips::ParsedEntry> =
+            std::collections::BTreeMap::new();
+        for entry in parsed.entries {
+            match folded.get_mut(&entry.host) {
+                Some(current) => {
+                    current.ips = entry.ips;
+                    current.dropped += entry.dropped;
+                }
+                None => {
+                    folded.insert(entry.host.clone(), entry);
+                }
+            }
+        }
+        let mut new_count = 0usize;
+        let mut replace_count = 0usize;
+        let mut dropped_count = 0usize;
+        let mut total_after: usize = if replace_all {
+            0
+        } else {
+            existing.values().map(|ips| ips.len()).sum()
+        };
+        for entry in folded.values() {
+            if existing.contains_key(&entry.host) {
+                replace_count += 1;
+                if !replace_all {
+                    total_after -= existing[&entry.host].len();
+                }
+            } else {
+                new_count += 1;
+            }
+            total_after += entry.ips.len();
+            dropped_count += entry.dropped;
+        }
+        let entries: Vec<user_ips::ImportPreviewEntry> = folded
+            .values()
+            .map(|entry| user_ips::ImportPreviewEntry {
+                host: entry.host.clone(),
+                ips: entry.ips.iter().map(ToString::to_string).collect(),
+                count: entry.ips.len(),
+                dropped: entry.dropped,
+                is_new: !existing.contains_key(&entry.host),
+                warn: user_ips::warn_for(&entry.host).map(str::to_string),
+            })
+            .collect();
+        let over_host = folded
+            .values()
+            .any(|entry| entry.ips.len() > user_ips::MAX_USER_IPS_PER_HOST);
+        user_ips::ImportPreview {
+            entries,
+            invalid: parsed.invalid,
+            dropped_count,
+            new_count,
+            replace_count,
+            total_after,
+            over_limit: over_host || total_after > user_ips::MAX_USER_IPS_ENTRIES,
+        }
+    }
+
+    pub fn import_user_ips_preview_json(&self, text: &str) -> serde_json::Value {
+        serde_json::to_value(self.import_user_ips_preview(text)).unwrap_or(serde_json::Value::Null)
+    }
+
+    pub fn apply_imported_user_ips(&self, text: &str, replace_all: bool) -> Result<usize> {
+        let parsed = user_ips::parse_text(text);
+        if parsed.entries.is_empty() {
+            bail!("no importable entries");
+        }
+        if !parsed.invalid.is_empty() {
+            bail!("{} line(s) could not be parsed", parsed.invalid.len());
+        }
+        self.config.mutate(|config| {
+            if replace_all {
+                config.user_ips.clear();
+            }
+            for entry in &parsed.entries {
+                config
+                    .user_ips
+                    .insert(entry.host.clone(), entry.ips.clone());
+            }
+            Ok(())
+        })?;
+        Ok(parsed.entries.len())
+    }
+
+    pub fn export_user_ips_text(&self) -> String {
+        user_ips::to_text(&self.config.snapshot().user_ips)
+    }
+
+    /// Probe one address through the domain's configured route rules.
+    ///
+    /// The probe reuses the decision engine with a single forced candidate, so
+    /// the attempted Direct/ECH/fake-SNI modes and the group's verification
+    /// match real traffic. Diagnostic path only; the proxy never calls this.
+    pub async fn probe_user_ip(&self, host: &str, ip: IpAddr) -> serde_json::Value {
+        let domain = self.user_ip_probe_host(host);
+        let outcome = self.engine.decide_https_for_ip(&domain, ip).await;
+        let diagnostics = &*outcome.diagnostics;
+        let won = outcome
+            .plan
+            .as_deref()
+            .map(|plan| plan.mode.as_str())
+            .or_else(|| diagnostics.strategy.map(|mode| mode.as_str()));
+        let ok = outcome.plan.is_some();
+        let latency_ms = if ok { diagnostics.latency_ms } else { None };
+        let reason = if ok {
+            None
+        } else {
+            Some(
+                diagnostics
+                    .error
+                    .map(|reason| reason.as_str())
+                    .unwrap_or("not_routed"),
+            )
+        };
+        json!({
+            "ok": ok,
+            "latencyMs": latency_ms,
+            "reason": reason,
+            "detail": diagnostics.detail,
+            "strategy": won,
+            "ip": diagnostics.ip.map(|value| value.to_string()),
+            "sni": outcome.plan.as_deref().and_then(|plan| plan.sni.clone()),
+        })
     }
 
     pub fn update_config(&self, config: AppConfig) -> Result<()> {

@@ -77,10 +77,11 @@ pub fn every_logo_decodes() -> bool {
     SITE_LOGOS.iter().all(|(key, bytes)| {
         Image::from_png_bytes(bytes)
             .map(|image| image.width() > 0 && image.height() > 0)
-            .unwrap_or(false) && {
-            let _ = key;
-            true
-        }
+            .unwrap_or(false)
+            && {
+                let _ = key;
+                true
+            }
     })
 }
 

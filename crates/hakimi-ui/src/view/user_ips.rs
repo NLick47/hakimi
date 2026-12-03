@@ -1,0 +1,881 @@
+use windui::prelude::*;
+
+use crate::app_state::{Action, UiSignals};
+use crate::model::{UserIpDomain, UserIpEntry, UserIpProbe};
+use crate::theme;
+use crate::view::common::{card, ghost_button, pill_button, text_button};
+
+fn primary(label: &'static str) -> Element {
+    Element::button(label)
+        .height(28)
+        .min_width(96)
+        .corner(5.0)
+        .font_size(12.0)
+        .bg(theme::ACCENT)
+        .fg(Color::hex(0xFFFFFF))
+}
+
+/// A compact link-style action with its own colour, matching the mockup's
+/// per-row 测试 / 编辑 / 删除 links.
+fn action(label: impl Into<TextContent>, color: Color) -> Element {
+    Element::row()
+        .height(24)
+        .min_width(40)
+        .padding_xy(8, 0)
+        .cross(Align::Center)
+        .corner(5.0)
+        .clickable()
+        .on_click(|_| {})
+        .child(
+            Element::label(label)
+                .font_size(12.5)
+                .fg(color)
+                .align(Align::Center),
+        )
+}
+
+fn verdict(probe: Option<&UserIpProbe>) -> (String, Color) {
+    match probe {
+        Some(probe) if probe.pending => ("测试中…".to_string(), theme::ACCENT),
+        Some(probe) => (
+            probe.verdict_label(),
+            if probe.ok { theme::OK } else { theme::DANGER },
+        ),
+        None => ("未测".to_string(), theme::TEXT_MUTED),
+    }
+}
+
+fn footer_row(entry: &UserIpEntry, s: UiSignals, tx: Sender<Action>) -> Element {
+    let host = entry.host.clone();
+    let inline_host = s.user_ip_inline_host;
+    let active_host = host.clone();
+    let active = inline_host.map(move |current| current == &active_host);
+    let inactive = active.map(|shown| !shown);
+    let open_tx = tx.clone();
+    let open_host = host.clone();
+    let add_tx = tx.clone();
+    let add_host = host.clone();
+    let commit_tx = add_tx.clone();
+    let commit_host = add_host.clone();
+    let cancel_tx = tx.clone();
+    let inline_ip = s.user_ip_inline_ip;
+    let test_tx = tx.clone();
+    let test_host = host.clone();
+    let test_ips: Vec<String> = entry.ips.iter().map(|(ip, _)| ip.clone()).collect();
+    let edit_tx = tx.clone();
+    let edit_host = host.clone();
+    let del_tx = tx.clone();
+    let del_host = host.clone();
+    Element::row()
+        .width_match()
+        .height(34)
+        .padding_edges(Insets {
+            left: 28,
+            right: 16,
+            top: 3,
+            bottom: 7,
+        })
+        .cross(Align::Center)
+        .spacing(6)
+        .child(
+            Element::text_input(inline_ip, "输入 IP")
+                .weight(1.0)
+                .height(26)
+                .font_size(11.5)
+                .corner(5.0)
+                .visible_signal(active)
+                .on_commit(move |_| {
+                    let ip = inline_ip.get().trim().to_string();
+                    if !ip.is_empty() {
+                        let _ = commit_tx.send(Action::UserIpInlineAdd {
+                            host: commit_host.clone(),
+                            ip,
+                        });
+                    }
+                }),
+        )
+        .child(
+            action("添加", theme::ACCENT)
+                .visible_signal(active)
+                .on_click(move |_| {
+                    let ip = inline_ip.get().trim().to_string();
+                    if !ip.is_empty() {
+                        let _ = add_tx.send(Action::UserIpInlineAdd {
+                            host: add_host.clone(),
+                            ip: ip.clone(),
+                        });
+                    }
+                }),
+        )
+        .child(
+            action("取消", theme::TEXT_MUTED)
+                .visible_signal(active)
+                .on_click(move |_| {
+                    let _ = cancel_tx.send(Action::UserIpInlineOpen(String::new()));
+                }),
+        )
+        .child(
+            Element::row()
+                .height(24)
+                .padding_edges(Insets {
+                    left: 0,
+                    right: 8,
+                    top: 0,
+                    bottom: 0,
+                })
+                .cross(Align::Center)
+                .corner(5.0)
+                .clickable()
+                .visible_signal(inactive)
+                .on_click(move |_| {
+                    let _ = open_tx.send(Action::UserIpInlineOpen(open_host.clone()));
+                })
+                .child(
+                    Element::label("＋ 添加一个 IP")
+                        .font_size(12.5)
+                        .fg(theme::ACCENT),
+                ),
+        )
+        .child(Element::flex_spacer().visible_signal(inactive))
+        .child(
+            action("测试", theme::TEXT_SECONDARY)
+                .visible_signal(inactive)
+                .on_click(move |_| {
+                    let _ = test_tx.send(Action::UserIpProbeAll {
+                        host: test_host.clone(),
+                        ips: test_ips.clone(),
+                    });
+                }),
+        )
+        .child(
+            action("编辑", theme::TEXT_SECONDARY)
+                .visible_signal(inactive)
+                .on_click(move |_| {
+                    let _ = edit_tx.send(Action::UserIpEdit {
+                        host: edit_host.clone(),
+                    });
+                }),
+        )
+        .child(
+            action(
+                if entry.armed {
+                    "确认删除"
+                } else {
+                    "删除"
+                },
+                theme::DANGER,
+            )
+            .visible_signal(inactive)
+            .on_click(move |_| {
+                let _ = del_tx.send(Action::UserIpDelete(del_host.clone()));
+            }),
+        )
+}
+
+fn entry_card(entry: UserIpEntry, s: UiSignals, tx: Sender<Action>) -> Element {
+    let host = entry.host.clone();
+    let mut col = Element::col().width_match().padding_edges(Insets {
+        left: 0,
+        right: 0,
+        top: 2,
+        bottom: 0,
+    });
+    if !entry.first {
+        col = col.child(Element::leaf().height(1).bg(theme::BORDER).margin_xy(16, 0));
+    }
+
+    let edit_tx = tx.clone();
+    let edit_host = host.clone();
+    let head = Element::row()
+        .width_match()
+        .height(36)
+        .padding_xy(16, 0)
+        .cross(Align::Center)
+        .spacing(8)
+        .child(
+            Element::stack()
+                .height(26)
+                .weight(1.0)
+                .clickable()
+                .on_click(move |_| {
+                    let _ = edit_tx.send(Action::UserIpEdit {
+                        host: edit_host.clone(),
+                    });
+                })
+                .child(
+                    Element::label(host.clone())
+                        .font_size(13.0)
+                        .font_family(theme::mono_font())
+                        .fg(theme::TEXT),
+                ),
+        );
+    col = col.child(head);
+
+    let mut warning = entry.warn.clone().unwrap_or_default();
+    if warning.is_empty() && !entry.routed {
+        warning = if entry.site.is_some() {
+            "站点未启用".to_string()
+        } else {
+            "未路由".to_string()
+        };
+    }
+    if !warning.is_empty() {
+        col = col.child(
+            Element::row()
+                .width_match()
+                .padding_edges(Insets {
+                    left: 16,
+                    right: 16,
+                    top: 0,
+                    bottom: 5,
+                })
+                .child(Element::label(warning).font_size(11.0).fg(theme::WARN)),
+        );
+    }
+    col = col.child(
+        Element::leaf()
+            .width_match()
+            .height(1)
+            .bg(theme::BORDER_SOFT)
+            .margin_xy(16, 0),
+    );
+
+    for (ip, probe) in &entry.ips {
+        let (label, color) = verdict(probe.as_ref());
+        let ip_armed = entry.armed_ips.contains(ip);
+        let retest_tx = tx.clone();
+        let retest_host = host.clone();
+        let retest_ip = ip.clone();
+        let del_ip_tx = tx.clone();
+        let del_ip_host = host.clone();
+        let del_ip = ip.clone();
+        col = col.child(
+            Element::row()
+                .width_match()
+                .height(30)
+                .padding_edges(Insets {
+                    left: 28,
+                    right: 16,
+                    top: 0,
+                    bottom: 0,
+                })
+                .cross(Align::Center)
+                .spacing(8)
+                .child(
+                    Element::label(ip.clone())
+                        .font_size(11.5)
+                        .font_family(theme::mono_font())
+                        .fg(theme::TEXT_BODY)
+                        .weight(1.0),
+                )
+                .child(
+                    Element::stack()
+                        .height(20)
+                        .clickable()
+                        .on_click(move |_| {
+                            let _ = retest_tx.send(Action::UserIpProbe {
+                                host: retest_host.clone(),
+                                ip: retest_ip.clone(),
+                            });
+                        })
+                        .child(
+                            Element::row()
+                                .cross(Align::Center)
+                                .child(Element::label(label).font_size(11.0).fg(color)),
+                        ),
+                )
+                .child(
+                    Element::icon_button("×")
+                        .size(24, 24)
+                        .corner(5.0)
+                        .font_size(14.0)
+                        .fg(if ip_armed {
+                            theme::DANGER
+                        } else {
+                            theme::TEXT_MUTED
+                        })
+                        .tooltip(if ip_armed {
+                            "再点一次删除"
+                        } else {
+                            "删除 IP"
+                        })
+                        .on_click(move |_| {
+                            let _ = del_ip_tx.send(Action::UserIpDeleteIp {
+                                host: del_ip_host.clone(),
+                                ip: del_ip.clone(),
+                            });
+                        }),
+                ),
+        );
+    }
+    col.child(footer_row(&entry, s, tx))
+}
+
+fn section_header(s: UiSignals, tx: Sender<Action>) -> Element {
+    let search = s.user_ips_search;
+    let search_tx = tx.clone();
+    let import_tx = tx.clone();
+    let copy_tx = tx.clone();
+    let add_tx = tx.clone();
+    let summary = s.user_ip_summary;
+    let summary_visible = summary.map(|text| !text.is_empty());
+    let hit = s.user_ips_hit;
+    let hit_visible = hit.map(|text| !text.is_empty());
+    let notice = s.user_ip_notice;
+    let notice_visible = notice.map(|text| !text.is_empty());
+    let notice_tone = s.user_ip_notice_tone;
+    let notice_role = s.user_ip_notice_tone.map(|tone| match *tone {
+        1 => Role::Success,
+        2 => Role::Danger,
+        _ => Role::TextMuted,
+    });
+    let resume_tx = tx.clone();
+    let resume = s.user_ip_return_to_editor;
+
+    Element::col()
+        .width_match()
+        .spacing(6)
+        .child(
+            Element::row()
+                .width_match()
+                .height(24)
+                .cross(Align::Center)
+                .spacing(8)
+                .visible_signal(resume)
+                .child(
+                    Element::label("站点编辑草稿已保留")
+                        .font_size(11.0)
+                        .fg(theme::TEXT_MUTED),
+                )
+                .child(Element::flex_spacer())
+                .child(text_button("返回站点编辑", true).on_click(move |_| {
+                    let _ = resume_tx.send(Action::UserIpResumeEditor);
+                })),
+        )
+        .child(
+            Element::row()
+                .width_match()
+                .height(32)
+                .spacing(8)
+                .cross(Align::Center)
+                .child(
+                    Element::text_input(search, "搜索域名")
+                        .weight(1.0)
+                        .height(32)
+                        .font_size(12.5)
+                        .corner(6.0)
+                        .on_commit(move |_| {
+                            let _ = search_tx.send(Action::UserIpSearch(search.get()));
+                        }),
+                )
+                .child(pill_button("导入").on_click(move |_| {
+                    let _ = import_tx.send(Action::UserIpImportOpen);
+                }))
+                .child(pill_button("复制全部").on_click(move |_| {
+                    let _ = copy_tx.send(Action::UserIpCopyAll);
+                }))
+                .child(primary("＋ 添加域名").on_click(move |_| {
+                    let _ = add_tx.send(Action::UserIpAddOpen(true));
+                })),
+        )
+        .child(
+            Element::row()
+                .width_match()
+                .height(20)
+                .spacing(8)
+                .cross(Align::Center)
+                .child(
+                    Element::label_signal(summary)
+                        .font_size(11.0)
+                        .fg(theme::TEXT_MUTED)
+                        .visible_signal(summary_visible),
+                )
+                .child(Element::flex_spacer())
+                .child(
+                    Element::label_signal(hit)
+                        .font_size(11.0)
+                        .fg(theme::TEXT_MUTED)
+                        .visible_signal(hit_visible),
+                )
+                .child(
+                    Element::stack()
+                        .height(20)
+                        .padding_xy(8, 0)
+                        .corner(10.0)
+                        .bg_when(move || match notice_tone.get() {
+                            2 => theme::DANGER_NOTICE_BG,
+                            _ => theme::TOOLBAR_BG,
+                        })
+                        .border(theme::BORDER, 1)
+                        .visible_signal(notice_visible)
+                        .child(
+                            Element::label_signal(notice)
+                                .font_size(10.5)
+                                .fg_role_signal(notice_role),
+                        ),
+                ),
+        )
+}
+
+/// The custom-IP body inside Settings. It deliberately has no sidebar or page
+/// chrome: Settings owns both, so this section only adds its toolbar and list.
+pub fn section(s: UiSignals, tx: Sender<Action>) -> Element {
+    let list_tx = tx.clone();
+    let empty = s.user_ip_entries.map(|entries| entries.is_empty());
+    let entries_present = s.user_ip_entries.map(|entries| !entries.is_empty());
+    let list = Element::list_signal(
+        s.user_ip_entries,
+        |entry| entry.host.clone(),
+        move |entry| entry_card(entry, s, list_tx.clone()),
+    )
+    .width_match();
+    Element::col()
+        .width_match()
+        .spacing(10)
+        .child(section_header(s, tx.clone()))
+        .child(
+            Element::label_signal(s.user_ip_empty)
+                .width_match()
+                .font_size(12.0)
+                .fg(theme::TEXT_MUTED)
+                .text_align(Align::Center)
+                .visible_when(move || empty.get()),
+        )
+        .child(card(list).visible_signal(entries_present))
+}
+
+fn quick_pick(s: UiSignals, tx: Sender<Action>) -> Element {
+    let editing = s.user_ip_editing;
+    let domains = s.user_ip_domains;
+    // The domain field doubles as the picker's filter: typing part of a host
+    // or site name narrows the suggestions. The results area keeps a fixed
+    // height so the IP field below does not jump while typing.
+    let filtered = s.user_ip_add_host.map(move |query| {
+        if editing.get() {
+            return Vec::new();
+        }
+        let query = query.trim().to_lowercase();
+        let mut matches: Vec<UserIpDomain> = domains
+            .get()
+            .into_iter()
+            .filter(|domain| {
+                query.is_empty()
+                    || domain.pattern.to_lowercase().contains(&query)
+                    || domain.site.to_lowercase().contains(&query)
+            })
+            .collect();
+        let mut last_site = String::new();
+        for domain in &mut matches {
+            domain.show_site = domain.site != last_site;
+            if domain.show_site {
+                last_site = domain.site.clone();
+            }
+        }
+        matches
+    });
+    let show = editing.map(move |editing| !*editing && !domains.get().is_empty());
+    let pick_tx = tx;
+    Element::col()
+        .width_match()
+        .spacing(5)
+        .visible_signal(show)
+        .child(
+            Element::label("站点域名")
+                .font_size(11.0)
+                .fg(theme::TEXT_SECONDARY),
+        )
+        .child(
+            Element::stack()
+                .width_match()
+                .bg(theme::TOOLBAR_BG)
+                .corner(7.0)
+                .border(theme::BORDER_SOFT, 1)
+                .padding_xy(4, 4)
+                .child(
+                    Element::scroll().width_match().height(124).child(
+                        Element::list_signal(
+                            filtered,
+                            |domain: &UserIpDomain| domain.pattern.clone(),
+                            move |domain| {
+                                let host = domain.pattern.clone();
+                                let site = domain.site.clone();
+                                let show_site = domain.show_site;
+                                let pick_tx = pick_tx.clone();
+                                let mut row = Element::row()
+                                    .width_match()
+                                    .height(24)
+                                    .padding_xy(8, 0)
+                                    .cross(Align::Center)
+                                    .spacing(8)
+                                    .corner(4.0)
+                                    .clickable()
+                                    .on_click(move |_| {
+                                        let _ =
+                                            pick_tx.send(Action::UserIpPickDomain(host.clone()));
+                                    })
+                                    .child(
+                                        Element::label(domain.pattern.clone())
+                                            .font_size(11.5)
+                                            .font_family(theme::mono_font())
+                                            .fg(theme::ACCENT)
+                                            .weight(1.0),
+                                    );
+                                if show_site {
+                                    row = row.child(
+                                        Element::label(site).font_size(10.5).fg(theme::TEXT_MUTED),
+                                    );
+                                }
+                                row
+                            },
+                        )
+                        .width_match(),
+                    ),
+                ),
+        )
+}
+
+fn editor_body(s: UiSignals, tx: Sender<Action>) -> Element {
+    let host = s.user_ip_add_host;
+    let host_tx = tx.clone();
+    let ip = s.user_ip_add_ip;
+    let test_tx = tx.clone();
+    let draft = s.user_ip_draft_results;
+    let binding = s.user_ip_add_route_warning;
+    let binding_visible = binding.map(|text| !text.is_empty());
+    let warning = s.user_ip_add_host.map(|host| {
+        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        hakimi_core::user_ips::warn_for(&host)
+            .unwrap_or("")
+            .to_string()
+    });
+    let warning_visible = warning.map(|text| !text.is_empty());
+    let error = s.user_ip_add_error;
+    let error_visible = error.map(|text| !text.is_empty());
+
+    Element::col()
+        .width_match()
+        .spacing(9)
+        .child(
+            Element::label("域名")
+                .font_size(11.0)
+                .fg(theme::TEXT_SECONDARY),
+        )
+        .child(
+            Element::text_input(host, "github.com 或 *.example.com")
+                .width_match()
+                .height(34)
+                .font_size(12.5)
+                .corner(5.0)
+                .on_commit(move |_| {
+                    let _ = host_tx.send(Action::UserIpHostCommitted);
+                }),
+        )
+        .child(
+            Element::stack()
+                .width_match()
+                .padding_xy(9, 6)
+                .corner(6.0)
+                .bg(theme::WARN_BANNER_BG)
+                .border(theme::WARN_BANNER_BORDER, 1)
+                .visible_signal(warning_visible)
+                .child(
+                    Element::label_signal(warning)
+                        .font_size(11.0)
+                        .fg(theme::WARN_BANNER_TEXT),
+                ),
+        )
+        .child(
+            Element::label_signal(binding)
+                .font_size(11.0)
+                .fg(theme::WARN)
+                .visible_signal(binding_visible),
+        )
+        .child(quick_pick(s, tx.clone()))
+        .child(
+            Element::label("IP 地址")
+                .font_size(11.0)
+                .fg(theme::TEXT_SECONDARY),
+        )
+        .child(
+            Element::text_input(ip, "140.82.121.3\n140.82.121.4")
+                .width_match()
+                .height(92)
+                .font_size(12.0)
+                .corner(5.0)
+                .multiline(),
+        )
+        .child(
+            Element::row()
+                .width_match()
+                .height(24)
+                .spacing(8)
+                .cross(Align::Center)
+                .child(text_button("测试", true).on_click(move |_| {
+                    let _ = test_tx.send(Action::UserIpTestDraft);
+                })),
+        )
+        .child(
+            Element::col()
+                .width_match()
+                .corner(7.0)
+                .border(theme::BORDER_SOFT, 1)
+                .child(
+                    Element::list_signal(
+                        draft,
+                        |(ip, _)| ip.clone(),
+                        |(ip, probe)| {
+                            let (label, color) = verdict(Some(&probe));
+                            Element::row()
+                                .width_match()
+                                .height(22)
+                                .padding_xy(9, 0)
+                                .cross(Align::Center)
+                                .spacing(8)
+                                .child(
+                                    Element::label(ip)
+                                        .font_size(11.0)
+                                        .font_family(theme::mono_font())
+                                        .fg(theme::TEXT_BODY)
+                                        .weight(1.0),
+                                )
+                                .child(Element::label(label).font_size(11.0).fg(color))
+                        },
+                    )
+                    .width_match(),
+                )
+                .visible_when(move || !draft.get().is_empty()),
+        )
+        .child(
+            Element::label_signal(error)
+                .font_size(11.0)
+                .fg(theme::DANGER)
+                .visible_signal(error_visible),
+        )
+}
+
+fn editor(s: UiSignals, tx: Sender<Action>) -> Element {
+    let cancel_tx = tx.clone();
+    let resume_tx = tx.clone();
+    let scrim_tx = tx.clone();
+    let save_tx = tx.clone();
+    let close_tx = tx.clone();
+    let title = s.user_ip_editing.map(|editing| {
+        if *editing {
+            "编辑手动 IP".to_string()
+        } else {
+            "添加手动 IP".to_string()
+        }
+    });
+    let footer = Element::row()
+        .width_match()
+        .cross(Align::Center)
+        .spacing(8)
+        .child(Element::flex_spacer())
+        .child(
+            ghost_button("取消")
+                .visible_signal(s.user_ip_return_to_editor.map(|returning| !*returning))
+                .on_click(move |_| {
+                    let _ = cancel_tx.send(Action::UserIpAddOpen(false));
+                }),
+        )
+        .child(
+            ghost_button("返回站点编辑")
+                .visible_signal(s.user_ip_return_to_editor)
+                .on_click(move |_| {
+                    let _ = resume_tx.send(Action::UserIpResumeEditor);
+                }),
+        )
+        .child(primary("保存并测试").on_click(move |_| {
+            let _ = save_tx.send(Action::UserIpSave);
+        }));
+    let panel = Element::col()
+        .width(540)
+        .max_height(600)
+        .spacing(10)
+        .padding(18)
+        .corner(8.0)
+        .bg(theme::CARD_BG)
+        .shadow(Shadow::new(0.0, 16.0, 44.0, theme::DIALOG_SHADOW))
+        .child(
+            Element::row()
+                .width_match()
+                .height(26)
+                .cross(Align::Center)
+                .child(
+                    Element::label_signal(title)
+                        .font_size(14.0)
+                        .font_weight(500)
+                        .fg(theme::TEXT)
+                        .weight(1.0),
+                )
+                .child(
+                    Element::stack()
+                        .size(24, 24)
+                        .corner(5.0)
+                        .clickable()
+                        .on_click(move |_| {
+                            let _ = close_tx.send(Action::UserIpAddOpen(false));
+                        })
+                        .child(
+                            Element::label("×")
+                                .font_size(16.0)
+                                .fg(theme::TEXT_MUTED)
+                                .align(Align::Center),
+                        ),
+                ),
+        )
+        .child(
+            Element::scroll()
+                .width_match()
+                .max_height(470)
+                .child(editor_body(s, tx).width_match()),
+        )
+        .child(footer);
+    Element::stack()
+        .fill()
+        .visible_signal(s.user_ip_add_open)
+        .child(
+            Element::stack()
+                .fill()
+                .bg(theme::SCRIM)
+                .clickable()
+                .on_click(move |_| {
+                    let _ = scrim_tx.send(Action::UserIpAddOpen(false));
+                }),
+        )
+        .child(panel.align(Align::Center))
+}
+
+fn import_dialog(s: UiSignals, tx: Sender<Action>) -> Element {
+    let close_tx = tx.clone();
+    let cancel_tx = tx.clone();
+    let scrim_tx = tx.clone();
+    let confirm_tx = tx.clone();
+    let preview_tx = tx.clone();
+    let text_tx = tx.clone();
+    let replace = s.user_ip_import_replace;
+    let replace_state = replace;
+    let replace_tx = tx.clone();
+    let text = s.user_ip_import_text;
+    let error = s.user_ip_import_error;
+    let error_visible = error.map(|text| !text.is_empty());
+    let summary = s.user_ip_import_summary;
+    let summary_visible = summary.map(|text| !text.is_empty());
+    let summary_role = s.user_ip_import_blocked.map(|blocked| {
+        if *blocked {
+            Role::Danger
+        } else {
+            Role::TextMuted
+        }
+    });
+    let panel = Element::col()
+        .width(470)
+        .max_height(520)
+        .spacing(10)
+        .padding(18)
+        .corner(8.0)
+        .bg(theme::CARD_BG)
+        .shadow(Shadow::new(0.0, 16.0, 44.0, theme::DIALOG_SHADOW))
+        .child(
+            Element::row()
+                .width_match()
+                .height(26)
+                .cross(Align::Center)
+                .child(
+                    Element::label("粘贴导入")
+                        .font_size(14.0)
+                        .font_weight(500)
+                        .fg(theme::TEXT)
+                        .weight(1.0),
+                )
+                .child(
+                    Element::stack()
+                        .size(24, 24)
+                        .corner(5.0)
+                        .clickable()
+                        .on_click(move |_| {
+                            let _ = close_tx.send(Action::UserIpImportClose);
+                        })
+                        .child(
+                            Element::label("×")
+                                .font_size(16.0)
+                                .fg(theme::TEXT_MUTED)
+                                .align(Align::Center),
+                        ),
+                ),
+        )
+        .child(
+            Element::label("一行一条：域名 IP1, IP2 · # 开头为注释")
+                .font_size(11.0)
+                .fg(theme::TEXT_MUTED),
+        )
+        .child(
+            Element::text_input(text, "github.com 140.82.121.3, 140.82.121.4")
+                .width_match()
+                .height(170)
+                .font_size(12.0)
+                .font_family(theme::mono_font())
+                .corner(5.0)
+                .multiline()
+                .on_commit(move |_| {
+                    let _ = text_tx.send(Action::UserIpImportPreview);
+                }),
+        )
+        .child(
+            Element::label_signal(error)
+                .width_match()
+                .font_size(11.0)
+                .fg(theme::DANGER)
+                .visible_signal(error_visible),
+        )
+        .child(
+            Element::label_signal(summary)
+                .width_match()
+                .font_size(11.0)
+                .fg_role_signal(summary_role)
+                .visible_signal(summary_visible),
+        )
+        .child(
+            Element::row()
+                .width_match()
+                .cross(Align::Center)
+                .spacing(8)
+                .child(
+                    Element::checkbox("清空现有条目后导入", replace).on_toggle(move |_| {
+                        let next = !replace_state.get();
+                        replace_state.set(next);
+                        let _ = replace_tx.send(Action::UserIpImportReplace(next));
+                    }),
+                )
+                .child(Element::flex_spacer())
+                .child(text_button("预览", true).on_click(move |_| {
+                    let _ = preview_tx.send(Action::UserIpImportPreview);
+                }))
+                .child(ghost_button("取消").on_click(move |_| {
+                    let _ = cancel_tx.send(Action::UserIpImportClose);
+                }))
+                .child(primary("确认导入").on_click(move |_| {
+                    let _ = confirm_tx.send(Action::UserIpImportConfirm);
+                })),
+        );
+    Element::stack()
+        .fill()
+        .visible_signal(s.user_ip_import_open)
+        .child(
+            Element::stack()
+                .fill()
+                .bg(theme::SCRIM)
+                .clickable()
+                .on_click(move |_| {
+                    let _ = scrim_tx.send(Action::UserIpImportClose);
+                }),
+        )
+        .child(panel.align(Align::Center))
+}
+
+pub fn editor_overlay(s: UiSignals, tx: Sender<Action>) -> Element {
+    Element::stack()
+        .fill()
+        .child(editor(s, tx.clone()))
+        .child(import_dialog(s, tx))
+}

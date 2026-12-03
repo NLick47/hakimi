@@ -149,7 +149,7 @@ class Sheet(
         val button = context.primaryButton(label, action)
         add(button, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
-            context.dp(48f)
+            LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = context.dp(14f) })
         return button
     }
@@ -158,7 +158,7 @@ class Sheet(
         val button = context.ghostButton(label, action)
         add(button, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
-            context.dp(48f)
+            LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = context.dp(8f) })
         return button
     }
@@ -175,7 +175,7 @@ class Sheet(
         if (secondaryLabel != null) {
             row.addView(
                 context.ghostButton(secondaryLabel, onSecondary),
-                LinearLayout.LayoutParams(0, context.dp(48f), 1f)
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
             )
             row.addView(View(context), LinearLayout.LayoutParams(context.dp(10f), 1))
         }
@@ -184,7 +184,9 @@ class Sheet(
         } else {
             context.primaryButton(primaryLabel, onPrimary)
         }
-        row.addView(primary, LinearLayout.LayoutParams(0, context.dp(48f), 1f))
+        row.addView(primary, LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+        ))
         content.addView(row, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT

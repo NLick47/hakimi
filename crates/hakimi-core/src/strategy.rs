@@ -33,6 +33,7 @@ impl fmt::Display for TlsMode {
 #[serde(rename_all = "kebab-case")]
 pub enum IpSource {
     Cache,
+    User,
     Remote,
     Doh,
     DohCache,
@@ -42,6 +43,7 @@ impl IpSource {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Cache => "cache",
+            Self::User => "user",
             Self::Remote => "remote",
             Self::Doh => "doh",
             Self::DohCache => "doh-cache",

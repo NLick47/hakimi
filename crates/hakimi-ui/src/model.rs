@@ -251,6 +251,7 @@ fn route_detail(record: &Value) -> Option<String> {
     }
     let source = match text(record, "ipSource").as_str() {
         "remote" => "目录",
+        "user" => "用户",
         "cache" => "缓存",
         "doh" => "DoH",
         "doh-cache" => "DoH 缓存",
@@ -783,4 +784,77 @@ pub(crate) fn icon_key_for(id: &str) -> String {
         })
         .map(|key| key.to_string())
         .unwrap_or_default()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UserIpProbe {
+    /// A background test is in flight; `ok` is not meaningful yet.
+    pub pending: bool,
+    pub ok: bool,
+    pub latency_ms: Option<u64>,
+    pub reason: Option<String>,
+    pub strategy: Option<String>,
+}
+
+fn route_label(strategy: &str) -> &str {
+    match strategy {
+        "direct" => "直连",
+        "ech" => "ECH",
+        "sni" => "伪装 SNI",
+        other => other,
+    }
+}
+
+impl UserIpProbe {
+    pub fn verdict_label(&self) -> String {
+        if self.pending {
+            return "测试中…".to_string();
+        }
+        if self.ok {
+            let mut label = "可用".to_string();
+            if let Some(strategy) = &self.strategy {
+                label.push_str(&format!(" · {}", route_label(strategy)));
+            }
+            if let Some(ms) = self.latency_ms {
+                label.push_str(&format!(" · {ms}ms"));
+            }
+            return label;
+        }
+        let reason = self.reason.as_deref().unwrap_or("error");
+        match reason {
+            "tcp_timeout" | "tls_timeout" => "超时".to_string(),
+            "tcp_refused" => "拒绝".to_string(),
+            "tcp_unreachable" => "不可达".to_string(),
+            "tls_reset" => "重置".to_string(),
+            "cert_invalid" => "证书不符".to_string(),
+            "not_routed" => "未启用线路".to_string(),
+            other => other.to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UserIpEntry {
+    pub host: String,
+    pub ips: Vec<(String, Option<UserIpProbe>)>,
+    /// Addresses whose inline delete is waiting for the second click.
+    pub armed_ips: HashSet<String>,
+    pub group: Option<String>,
+    pub site: Option<String>,
+    pub routed: bool,
+    pub warn: Option<String>,
+    pub open: bool,
+    pub armed: bool,
+    /// First visible row; the grouped list draws a divider above every
+    /// subsequent entry instead of around each one.
+    pub first: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UserIpDomain {
+    pub pattern: String,
+    pub site: String,
+    /// The picker prints the site name once per group instead of repeating it
+    /// on every domain row.
+    pub show_site: bool,
 }
