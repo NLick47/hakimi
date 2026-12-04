@@ -837,6 +837,9 @@ impl UserIpProbe {
 pub struct UserIpEntry {
     pub host: String,
     pub ips: Vec<(String, Option<UserIpProbe>)>,
+    pub working: usize,
+    pub failed: usize,
+    pub pending: usize,
     /// Addresses whose inline delete is waiting for the second click.
     pub armed_ips: HashSet<String>,
     pub group: Option<String>,
@@ -857,6 +860,9 @@ pub struct UserIpGroup {
     /// Display name, with `未分组` for entries that no site owns.
     pub site: String,
     pub open: bool,
+    pub working: usize,
+    pub failed: usize,
+    pub pending: usize,
     pub entries: Vec<UserIpEntry>,
 }
 
