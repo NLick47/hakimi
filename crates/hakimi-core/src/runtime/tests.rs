@@ -1,11 +1,11 @@
-use super::*;
 use super::probe::warm_with_retry;
+use super::*;
 
 #[cfg(test)]
 mod status_snapshot_tests {
     use super::*;
     use crate::cache::LastGoodEntry;
-    use crate::config::{DomainRule, GroupConfig, RoutePolicy};
+    use crate::config::{DomainRule, GroupConfig, RoutePolicy, VerifyMode};
     use crate::status::DomainDiagnostics;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -97,6 +97,7 @@ mod status_snapshot_tests {
                     enabled: true,
                     homepage: None,
                     default_route: RoutePolicy::auto(),
+                    verify: VerifyMode::Real,
                     hidden: false,
                 });
                 Ok(())
@@ -165,6 +166,7 @@ mod status_snapshot_tests {
                         enabled: true,
                         homepage: None,
                         default_route: RoutePolicy::auto(),
+                        verify: VerifyMode::Real,
                         hidden: false,
                     });
                 }
@@ -289,6 +291,7 @@ mod status_snapshot_tests {
                     enabled: true,
                     homepage: None,
                     default_route: RoutePolicy::direct(),
+                    verify: VerifyMode::Real,
                     hidden: false,
                 });
                 config.advanced.ip_timeout_ms = 500;
@@ -367,6 +370,7 @@ mod status_snapshot_tests {
                         homepage: None,
                         default_route: RoutePolicy::direct(),
                         hidden,
+                        verify: VerifyMode::Real,
                     });
                 }
                 config.advanced.ip_timeout_ms = 500;
@@ -583,6 +587,7 @@ mod status_snapshot_tests {
             enabled: true,
             homepage: None,
             default_route: RoutePolicy::auto(),
+            verify: VerifyMode::Real,
             hidden: false,
         });
         let with_site = crate::pac::generate(&config, addr, false);
@@ -662,7 +667,7 @@ mod status_snapshot_tests {
 #[cfg(test)]
 mod route_change_tests {
     use super::*;
-    use crate::config::{DomainRule, GroupConfig, RoutePolicy};
+    use crate::config::{DomainRule, GroupConfig, RoutePolicy, VerifyMode};
     use crate::decision::ConnectPlan;
     use crate::strategy::{IpSource, TlsMode};
 
@@ -759,7 +764,10 @@ mod route_change_tests {
         // Restore them through the config alone: the lookups can then only fail
         // because the toggles themselves forgot the plans.
         runtime.config.set_group_enabled("custom", true).unwrap();
-        runtime.config.set_group_enabled_visible("other", true).unwrap();
+        runtime
+            .config
+            .set_group_enabled_visible("other", true)
+            .unwrap();
         runtime.config.set_group_hidden("hidden", false).unwrap();
         runtime.config.set_group_enabled("hidden", true).unwrap();
 

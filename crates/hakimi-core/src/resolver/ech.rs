@@ -2,16 +2,17 @@ use std::time::Instant;
 
 use anyhow::{bail, Result};
 
+use super::lookup::{
+    MIN_CACHE_TTL_SECS, STALE_REFRESH_BACKOFF, STALE_REFRESH_BACKOFF_MAX,
+    STALE_WHILE_REVALIDATE_SECS,
+};
+use super::{EffectiveEndpoint, Resolver};
 use crate::cache::CachedEch;
 use crate::config::EchSource;
 use crate::dns::TYPE_HTTPS;
 use crate::domain::normalize_hostname_cow;
 use crate::strategy::DohSource;
-use super::{EffectiveEndpoint, Resolver};
-use super::lookup::{MIN_CACHE_TTL_SECS, STALE_REFRESH_BACKOFF, STALE_REFRESH_BACKOFF_MAX, STALE_WHILE_REVALIDATE_SECS};
 use crate::util::now;
-
-
 
 pub(super) const SHARED_ECH_DOMAIN: &str = "cloudflare-ech.com";
 const SHARED_ECH_TTL_SECS: u32 = 30 * 60;
@@ -112,7 +113,6 @@ impl Resolver {
         });
     }
 
-
     /// Fetch the ECHConfigList from the domain's HTTPS RR. A fresh cached config wins; on a
     /// live failure an expired config is used as a last resort.
     ///
@@ -144,11 +144,11 @@ impl Resolver {
         // A remembered authoritative NODATA proves this host publishes no record.
         // It says nothing about the borrowed profile, whose record lives on
         // another name, so the shared fallback below still has to run.
-        let owned_gone = self.cache.doh_negative_authoritative(&domain, TYPE_HTTPS);
+        let owned_gone = self.cache.doh_negative_authoritative(domain, TYPE_HTTPS);
         let queried = if owned_gone {
             None
         } else {
-            Some(self.query_one_type(&domain, TYPE_HTTPS).await)
+            Some(self.query_one_type(domain, TYPE_HTTPS).await)
         };
         match queried {
             None => {}
@@ -205,7 +205,7 @@ impl Resolver {
         // turn every connection into a handshake failure. Stale is only a
         // last resort when the live query (or one endpoint in the pair) failed.
         if live_failed {
-            if let Some(cached) = self.cache.ech(&domain, false) {
+            if let Some(cached) = self.cache.ech(domain, false) {
                 let config = cached.ech_config;
                 tracing::warn!(
                     domain = %domain,
@@ -239,9 +239,7 @@ impl Resolver {
         // could race duplicate live lookups for it. Waiter semantics are
         // unchanged: the first caller queries, everyone else joins the same
         // queue and re-checks the cache afterwards.
-        let _guard = self
-            .query_lock(format!("ech|{}", SHARED_ECH_DOMAIN))
-            .await;
+        let _guard = self.query_lock(format!("ech|{}", SHARED_ECH_DOMAIN)).await;
         if let Some(cached) = self.cache.ech(SHARED_ECH_DOMAIN, true) {
             let config = cached.ech_config;
             return Ok(EchOutcome {
@@ -325,5 +323,4 @@ impl Resolver {
 
         bail!("unable to fetch the shared Cloudflare ECH config")
     }
-
 }

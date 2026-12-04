@@ -69,7 +69,6 @@ async fn cold_route_prefetch_queries_doh_when_catalog_is_full() {
 async fn route_sni_hosts_drive_fake_sni_plans() {
     let route = RoutePolicy::new(vec![RouteAttempt::Sni {
         sni: vec!["WWW.Baidu.com".into()],
-        verify: VerifyMode::Real,
     }]);
     let harness = harness(&["example.com"], route);
     *harness.remote.catalog.lock() = true;
@@ -230,7 +229,7 @@ async fn cached_plan_is_invalidated_when_route_changes() {
         .config
         .set_group_default_route(
             "test",
-            RoutePolicy::new(vec![RouteAttempt::Sni { sni: Vec::new(), verify: VerifyMode::Real }]),
+            RoutePolicy::new(vec![RouteAttempt::Sni { sni: Vec::new() }]),
         )
         .unwrap();
     assert!(harness
@@ -259,7 +258,7 @@ async fn a_plan_is_not_reused_after_the_rule_changes_its_verify_mode() {
     // remembered plan must not be reused with the old mode.
     let config = harness.engine.config.snapshot();
     let mut group = config.group("test").unwrap().clone();
-    group.set_verify(VerifyMode::Off);
+    group.verify = VerifyMode::Off;
     harness.engine.config.upsert_group(group).unwrap();
 
     assert!(harness
@@ -525,7 +524,6 @@ async fn a_failed_learned_mode_still_runs_the_next_variant() {
             },
             RouteAttempt::Sni {
                 sni: vec!["www.bing.com".into(), "www.apple.com".into()],
-                verify: VerifyMode::Real,
             },
         ]),
     );
@@ -658,7 +656,6 @@ async fn a_tcp_timeout_after_an_answer_keeps_the_next_variant() {
             RouteAttempt::Direct,
             RouteAttempt::Sni {
                 sni: vec!["www.bing.com".into(), "www.apple.com".into()],
-                verify: VerifyMode::Real,
             },
         ]),
     );
@@ -719,7 +716,6 @@ async fn a_stalled_handshake_keeps_the_other_variants_of_the_address() {
         RoutePolicy::new(vec![
             RouteAttempt::Sni {
                 sni: vec!["www.bing.com".into()],
-                verify: VerifyMode::Real,
             },
             RouteAttempt::Direct,
         ]),
@@ -1070,7 +1066,6 @@ async fn every_configured_variant_is_planned_for_a_catalog_address() {
         RoutePolicy::new(vec![
             RouteAttempt::Sni {
                 sni: vec!["www.bing.com".into(), "www.apple.com".into()],
-                verify: VerifyMode::Real,
             },
             RouteAttempt::Direct,
         ]),
@@ -1635,7 +1630,10 @@ async fn a_post_timeout_lookup_runs_when_every_candidate_tcp_times_out() {
     *h.remote.ips.lock() = Some(vec![catalog]);
     h.prober.dead_tcp.lock().extend([catalog, burned]);
     h.prober.working.lock().insert(live);
-    h.resolver.answers.lock().push_back(Ok(resolution(&[burned])));
+    h.resolver
+        .answers
+        .lock()
+        .push_back(Ok(resolution(&[burned])));
     h.resolver
         .uncached_answers
         .lock()
@@ -1672,7 +1670,10 @@ async fn a_second_connection_reuses_the_post_timeout_cooldown() {
         .lock()
         .extend([catalog, burned, also_dead]);
 
-    h.resolver.answers.lock().push_back(Ok(resolution(&[burned])));
+    h.resolver
+        .answers
+        .lock()
+        .push_back(Ok(resolution(&[burned])));
     h.resolver
         .uncached_answers
         .lock()
@@ -1680,7 +1681,10 @@ async fn a_second_connection_reuses_the_post_timeout_cooldown() {
     let first = h.engine.decide_https("example.com").await;
     assert!(first.plan.is_none(), "every address times out");
 
-    h.resolver.answers.lock().push_back(Ok(resolution(&[burned])));
+    h.resolver
+        .answers
+        .lock()
+        .push_back(Ok(resolution(&[burned])));
     h.resolver
         .uncached_answers
         .lock()
@@ -1760,7 +1764,9 @@ async fn an_intercepted_name_is_not_retired() {
     );
 
     assert!(
-        !harness.engine.sni_rejected("example.com", plan.sni.as_deref()),
+        !harness
+            .engine
+            .sni_rejected("example.com", plan.sni.as_deref()),
         "interception must not retire a name that works once the path is clean"
     );
 }
@@ -1837,9 +1843,7 @@ async fn a_tunnel_success_does_not_rewrite_the_learned_mode() {
 
     let mut tunnel = test_plan(TlsMode::Direct, None);
     tunnel.tls = false;
-    harness
-        .engine
-        .note_tunnel_success(&Arc::new(tunnel), 30);
+    harness.engine.note_tunnel_success(&Arc::new(tunnel), 30);
 
     let entry = harness
         .cache
@@ -1878,11 +1882,7 @@ async fn a_verify_off_sni_success_is_not_remembered_as_a_route() {
     *harness.remote.catalog.lock() = true;
     let ip: IpAddr = "1.1.1.1".parse().unwrap();
     *harness.remote.ips.lock() = Some(vec![ip]);
-    harness
-        .prober
-        .working_fake_sni
-        .lock()
-        .insert((ip, None));
+    harness.prober.working_fake_sni.lock().insert((ip, None));
     let mut cursor = match harness.engine.route("example.com", 443, true) {
         Route::Group(cursor) => cursor,
         _ => panic!("expected a group route"),
@@ -1908,9 +1908,12 @@ async fn a_tcp_only_tunnel_success_does_not_pay_down_name_failures() {
     *harness.remote.catalog.lock() = true;
     let ip: IpAddr = "203.0.113.41".parse().unwrap();
     *harness.remote.ips.lock() = Some(vec![ip]);
-    harness
-        .engine
-        .record_ip("example.com", ip, None, crate::decision::score::IpOutcome::NameFailed);
+    harness.engine.record_ip(
+        "example.com",
+        ip,
+        None,
+        crate::decision::score::IpOutcome::NameFailed,
+    );
     assert_eq!(harness.engine.ip_failures("example.com", ip), 1);
 
     let mut cursor = match harness.engine.route("example.com", 443, true) {
@@ -2007,7 +2010,10 @@ async fn forgetting_route_observations_drops_every_verdict() {
     assert!(!harness
         .engine
         .ech_profile_disabled("example.com", crate::config::EchSource::Shared));
-    assert!(harness.engine.cached_plan("example.com", 443, true).is_none());
+    assert!(harness
+        .engine
+        .cached_plan("example.com", 443, true)
+        .is_none());
 }
 /// The race only sees handshakes, so a learned direct route must not displace a
 /// configured accelerated one: throttled transfers still handshake first.
@@ -2016,7 +2022,7 @@ async fn a_learned_direct_route_does_not_displace_a_configured_sni_attempt() {
     let harness = harness(
         &["example.com"],
         RoutePolicy::new(vec![
-            RouteAttempt::Sni { sni: Vec::new(), verify: VerifyMode::Real },
+            RouteAttempt::Sni { sni: Vec::new() },
             RouteAttempt::Direct,
         ]),
     );
@@ -2096,7 +2102,10 @@ async fn a_retired_shared_profile_does_not_block_the_own_one() {
         Route::Group(cursor) => cursor,
         _ => panic!("expected a group cursor"),
     };
-    let plan = cursor.next_plan().await.expect("the own profile must still be dialled");
+    let plan = cursor
+        .next_plan()
+        .await
+        .expect("the own profile must still be dialled");
     assert_eq!(plan.ech_source, Some(crate::config::EchSource::Own));
 }
 
@@ -2227,7 +2236,10 @@ async fn a_dead_ipv6_stack_drops_v6_candidates() {
         _ => panic!("expected a group route"),
     };
     let first = cursor.next_plan().await.expect("a plan");
-    assert_eq!(first.ip, v6, "v6 leads before the stack is known to be dead");
+    assert_eq!(
+        first.ip, v6,
+        "v6 leads before the stack is known to be dead"
+    );
 
     harness.engine.note_v6_timeout();
     harness.engine.note_v6_timeout();
@@ -2259,7 +2271,10 @@ async fn a_dead_v6_stack_keeps_ipv6_only_candidates() {
         Route::Group(cursor) => cursor,
         _ => panic!("expected a group route"),
     };
-    let plan = cursor.next_plan().await.expect("the only known address must still be tried");
+    let plan = cursor
+        .next_plan()
+        .await
+        .expect("the only known address must still be tried");
     assert_eq!(plan.ip, v6);
 }
 
@@ -2355,18 +2370,14 @@ async fn a_dead_v6_stack_still_dials_the_doh_ipv4_fallback() {
     let v6: IpAddr = "2607:f8b0:4005:16::a".parse().unwrap();
     let v4: IpAddr = "1.1.1.1".parse().unwrap();
     *harness.remote.ips.lock() = Some(vec![v6]);
-    harness
-        .resolver
-        .answers
-        .lock()
-        .push_back(Ok(DohResolution {
-            ips: vec![v4],
-            source: DohSource::Primary,
-            endpoint: "primary".into(),
-            stale: false,
-            ttl: 60,
-            fallback_used: false,
-        }));
+    harness.resolver.answers.lock().push_back(Ok(DohResolution {
+        ips: vec![v4],
+        source: DohSource::Primary,
+        endpoint: "primary".into(),
+        stale: false,
+        ttl: 60,
+        fallback_used: false,
+    }));
     harness.engine.note_v6_timeout();
     harness.engine.note_v6_timeout();
 
@@ -2377,7 +2388,10 @@ async fn a_dead_v6_stack_still_dials_the_doh_ipv4_fallback() {
     let first = cursor.next_plan().await.expect("the known v6 candidate");
     assert_eq!(first.ip, v6, "the only known address is still tried once");
 
-    let second = cursor.next_plan().await.expect("the resolved IPv4 fallback");
+    let second = cursor
+        .next_plan()
+        .await
+        .expect("the resolved IPv4 fallback");
     assert_eq!(
         second.ip, v4,
         "the DoH answer must not be skipped because a dead v6 candidate preceded it"
@@ -2394,7 +2408,10 @@ async fn a_diagnostic_failure_does_not_retire_the_sni_name() {
     harness.prober.bad_cert.lock().push((ip, None));
 
     let outcome = harness.engine.decide_https_diagnostic("example.com").await;
-    assert!(outcome.plan.is_none(), "the certificate must fail the probe");
+    assert!(
+        outcome.plan.is_none(),
+        "the certificate must fail the probe"
+    );
     assert!(
         !harness.engine.sni_rejected("example.com", None),
         "a diagnostic observation must not suppress a name for real traffic"
@@ -2408,11 +2425,7 @@ async fn a_diagnostic_success_does_not_write_the_sni_cache() {
     *harness.remote.catalog.lock() = true;
     let ip: IpAddr = "1.1.1.1".parse().unwrap();
     *harness.remote.ips.lock() = Some(vec![ip]);
-    harness
-        .prober
-        .working_fake_sni
-        .lock()
-        .insert((ip, None));
+    harness.prober.working_fake_sni.lock().insert((ip, None));
 
     let outcome = harness.engine.decide_https_diagnostic("example.com").await;
     assert!(outcome.plan.is_some(), "the probe must succeed");

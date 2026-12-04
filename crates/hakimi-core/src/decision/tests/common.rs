@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 
 use crate::cache::CacheManager;
 use crate::catalog::RemoteIpProvider;
-use crate::config::{ConfigManager, DomainRule, GroupConfig, RoutePolicy};
+use crate::config::{ConfigManager, DomainRule, GroupConfig, RoutePolicy, VerifyMode};
 use crate::ip_tester::{ConnectError, ProbeSuccess};
 use crate::paths::Paths;
 use crate::resolver::{DohResolution, EchOutcome, IpResolver};
@@ -202,6 +202,7 @@ pub(super) fn harness(group_domains: &[&str], default_route: RoutePolicy) -> Har
             enabled: true,
             homepage: None,
             default_route,
+            verify: VerifyMode::Real,
             hidden: false,
         })
         .unwrap();

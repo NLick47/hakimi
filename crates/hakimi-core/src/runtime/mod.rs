@@ -267,7 +267,6 @@ impl Drop for HakimiRuntime {
 /// to dial. Give the resolver a quiet moment before trying once more.
 const WARM_RETRY_DELAY: Duration = Duration::from_millis(1500);
 
-
 impl HakimiRuntime {
     pub fn new(data_dir: Option<PathBuf>) -> Result<Arc<Self>> {
         crate::util::install_crypto_provider();
@@ -667,13 +666,9 @@ impl HakimiRuntime {
         // processes, so it runs on the blocking pool — awaiting it still
         // guarantees the OS state is settled before the caller proceeds.
         let restore = Arc::clone(self);
-        if let Err(error) = async {
-            tokio::task::spawn_blocking(move || restore.restore_system_proxy())
-                .await
-                .map_err(anyhow::Error::from)?
-                .map_err(anyhow::Error::from)
-        }
-        .await
+        if let Err(error) = tokio::task::spawn_blocking(move || restore.restore_system_proxy())
+            .await
+            .map_err(anyhow::Error::from)?
         {
             tracing::warn!(error = %error, "failed to restore the system proxy");
         }
@@ -1038,7 +1033,6 @@ impl HakimiRuntime {
         }
     }
 
-
     fn spawn<F>(self: &Arc<Self>, future: F)
     where
         F: std::future::Future<Output = ()> + Send + 'static,
@@ -1047,13 +1041,10 @@ impl HakimiRuntime {
         self.tasks.lock().push(handle);
     }
 
-
     /// Cap for the warm-up backoff of domains whose warm-up keeps failing.
     const WARM_BACKOFF_MAX_SECS: u64 = 1800;
     /// Cap on the backoff map. Entries only clear on the next success, so
     /// without a bound a long session with catalog churn would accumulate a
     /// stale domain per failure forever.
     const WARM_BACKOFF_MAX_ENTRIES: usize = 4096;
-
-
 }

@@ -27,7 +27,11 @@ impl DecisionEngine {
     }
     /// The shared profile borrows Cloudflare's public name, so a non-Cloudflare
     /// origin can never cover it: one verdict retires it for this domain.
-    pub(in crate::decision) fn ech_profile_disabled(&self, domain: &str, source: EchSource) -> bool {
+    pub(in crate::decision) fn ech_profile_disabled(
+        &self,
+        domain: &str,
+        source: EchSource,
+    ) -> bool {
         self.observations.ech_profile_disabled(domain, source)
     }
     pub(in crate::decision) fn ipv6_dead(&self) -> bool {
@@ -41,7 +45,8 @@ impl DecisionEngine {
     }
     /// Remember that `name` got a certificate that cannot cover `domain`.
     pub(in crate::decision) fn note_sni_rejection(&self, domain: &str, name: Option<String>) {
-        self.observations.note_sni_rejection(domain, name.as_deref());
+        self.observations
+            .note_sni_rejection(domain, name.as_deref());
     }
     /// A name that just validated is no longer rejected.
     pub(in crate::decision) fn clear_sni_rejection(&self, domain: &str, name: Option<&str>) {
@@ -73,10 +78,6 @@ impl DecisionEngine {
         // switch whenever the new race lands on the same tuple — exactly the
         // line that shows what the new network picked.
         self.logged_routes.write().clear();
-        {
-            let mut scores = self.ip_scores.write();
-            scores.clear();
-        }
-        self.ip_score_count.store(0, Ordering::Relaxed);
+        self.ip_scores.write().clear();
     }
 }

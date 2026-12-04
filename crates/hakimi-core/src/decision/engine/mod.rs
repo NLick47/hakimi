@@ -22,16 +22,19 @@ use crate::util::now;
 use super::cursor::{Route, RouteCursor};
 use super::plan::{ConnectPlan, DecisionOutcome, Prober};
 use super::score::{IpOutcome, IpScore, IP_SCORE_CAP, IP_SCORE_PRUNE_TO, UNSEEN_RANK};
-use super::types::{Candidate, DohExpansion, EARLY_DOH_AFTER};
 use super::state::{ClearCause, Observations};
+use super::types::{Candidate, DohExpansion, EARLY_DOH_AFTER};
 use super::verdict::AddressVerdicts;
 
 mod format;
 mod plan_cache;
-mod scores;
+
+/// Last successful plan per (domain, port, tls).
+type PlanCache = HashMap<String, HashMap<(u16, bool), (Instant, Arc<ConnectPlan>)>>;
 mod doh;
 mod observe;
 mod record;
+mod scores;
 
 #[cfg(test)]
 pub(super) use self::plan_cache::{PLAN_CACHE_MAX, PLAN_CACHE_PRUNE_TO};
@@ -52,14 +55,10 @@ pub struct DecisionEngine {
     /// Read on every new connection, written on every success. Keyed by
     /// domain first so a lookup needs no formatted key.
     pub(super) observations: Observations,
-    pub(super) plan_cache:
-        parking_lot::RwLock<HashMap<String, HashMap<(u16, bool), (Instant, Arc<ConnectPlan>)>>>,
+    pub(super) plan_cache: parking_lot::RwLock<PlanCache>,
     /// Per (domain, IP) observations. Candidates are ordered by score, so a host picks the
     /// address that has actually been fast on this network instead of a static list.
     pub(super) ip_scores: parking_lot::RwLock<HashMap<String, HashMap<IpAddr, IpScore>>>,
-    /// Number of entries in `ip_scores`, maintained under its write lock. Avoids a
-    /// full-map sum on every connection outcome.
-    ip_score_count: AtomicUsize,
     /// Number of entries in `plan_cache`, maintained under its write lock. The
     /// cache is read on every cold connection and written on every success, so
     /// a full-map sum there would put an O(cache size) scan under an exclusive
@@ -89,11 +88,7 @@ pub struct DecisionEngine {
     /// Checking instead of Failed so the first probe's retry does not flash
     /// red; the runtime settles the remaining ones after warmup.
     warming: AtomicBool,
-    /// Per-domain post-timeout lookup cooldown; memory only, like `ip_scores`.
-    pub(super) escalate_after: parking_lot::Mutex<HashMap<String, Instant>>,
 }
-
-
 
 /// Scope guard for the warmup window opened by [`DecisionEngine::begin_warmup`].
 ///
@@ -142,15 +137,12 @@ impl DecisionEngine {
             status,
             plan_cache: parking_lot::RwLock::new(HashMap::new()),
             ip_scores: parking_lot::RwLock::new(HashMap::new()),
-            ip_score_count: AtomicUsize::new(0),
             plan_cache_count: AtomicUsize::new(0),
             observations: Observations::default(),
             logged_routes: parking_lot::RwLock::new(HashMap::new()),
-            escalate_after: parking_lot::Mutex::new(HashMap::new()),
             warming: AtomicBool::new(false),
         })
     }
-
 
     /// Mark the start of the initial warmup. Probe failures stay in Checking
     /// until [`Self::finish_warmup`] so a first attempt that is immediately
@@ -191,7 +183,8 @@ impl DecisionEngine {
         domain: &str,
         ip: IpAddr,
     ) -> DecisionOutcome {
-        self.decide_with_ip(domain, 443, true, Some(ip), false).await
+        self.decide_with_ip(domain, 443, true, Some(ip), false)
+            .await
     }
 
     /// Decide how to reach `domain` by actually probing candidates. This is used by
@@ -321,7 +314,14 @@ impl DecisionEngine {
                 ));
             }
         };
-        self.route_with_config(Cow::Owned(normalized), port, tls, probing, only_ip, remember)
+        self.route_with_config(
+            Cow::Owned(normalized),
+            port,
+            tls,
+            probing,
+            only_ip,
+            remember,
+        )
     }
 
     fn route_with_config(
@@ -430,7 +430,6 @@ impl DecisionEngine {
         Route::Group(Box::new(cursor))
     }
 
-
     /// Start cold DNS/ECH work while the browser is still doing its local TLS
     /// handshake. A MITM CONNECT already knows the destination before the
     /// first HTTP request arrives, so doing this from the request path leaves
@@ -513,7 +512,6 @@ impl DecisionEngine {
         }
     }
 
-
     /// True while a *remembered* address may still be dialled for `domain`.
     ///
     /// `last_good` and the plan cache remember which source produced an
@@ -569,8 +567,4 @@ impl DecisionEngine {
             IpSource::Cache | IpSource::Doh | IpSource::DohCache => true,
         }
     }
-
-
 }
-
-

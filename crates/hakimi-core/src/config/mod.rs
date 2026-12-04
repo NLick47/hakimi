@@ -321,7 +321,7 @@ impl Default for ImageRelayRule {
 /// How the desktop app starts. The OS entry (Startup-folder shortcut,
 /// LaunchAgent or XDG autostart file) always carries `--autostart`, so a login
 /// launch is distinguishable from a double-click.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct StartupConfig {
     /// Register the app with the OS login items. The registration is
@@ -332,16 +332,6 @@ pub struct StartupConfig {
     /// Turn acceleration on as part of the launch. Off by default: taking
     /// over the system proxy stays an explicit choice unless opted in.
     pub auto_connect: bool,
-}
-
-impl Default for StartupConfig {
-    fn default() -> Self {
-        Self {
-            auto_start: false,
-            start_hidden: false,
-            auto_connect: false,
-        }
-    }
 }
 
 /// Local raw-TCP relay settings.
@@ -496,13 +486,6 @@ pub enum RouteAttempt {
         /// Fake SNI hosts. Empty means the global `advanced.fakeSniCandidates` list.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sni: Vec<String>,
-        /// Certificate verification for this masked-SNI attempt.
-        ///
-        /// It is a property of the attempt on purpose: `direct` and `ech` always
-        /// verify against the real name, and a route without a masked attempt
-        /// therefore cannot carry a meaningless verification mode.
-        #[serde(default)]
-        verify: VerifyMode,
     },
 }
 
@@ -524,22 +507,9 @@ impl RouteAttempt {
 
     pub fn sni_hosts(&self) -> Option<&[String]> {
         match self {
-            Self::Sni { sni, .. } => Some(sni),
+            Self::Sni { sni } => Some(sni),
             _ => None,
         }
-    }
-
-    /// The verification mode this attempt actually uses. `direct` and `ech`
-    /// verify the real name and ignore the field entirely.
-    pub fn verify(&self) -> VerifyMode {
-        match self {
-            Self::Sni { verify, .. } => *verify,
-            Self::Direct | Self::Ech { .. } => VerifyMode::Real,
-        }
-    }
-
-    pub fn sni_with_verify(sni: Vec<String>, verify: VerifyMode) -> Self {
-        Self::Sni { sni, verify }
     }
 }
 
@@ -556,43 +526,13 @@ impl RoutePolicy {
         Self { attempts }
     }
 
-    /// The verification mode of the route's masked-SNI attempt.
-    ///
-    /// The editor exposes one selector per site, so every masked attempt of a
-    /// route shares it. `None` means the route never masks the name, and the
-    /// selector has nothing to write.
-    pub fn masked_verify(&self) -> Option<VerifyMode> {
-        self.attempts.iter().find_map(|attempt| match attempt {
-            RouteAttempt::Sni { verify, .. } => Some(*verify),
-            _ => None,
-        })
-    }
-
-    /// Write the selector's value onto every masked-SNI attempt. Returns whether
-    /// anything changed, so a no-op edit does not invalidate live routes.
-    pub fn set_masked_verify(&mut self, verify: VerifyMode) -> bool {
-        let mut changed = false;
-        for attempt in &mut self.attempts {
-            if let RouteAttempt::Sni { verify: slot, .. } = attempt {
-                if *slot != verify {
-                    *slot = verify;
-                    changed = true;
-                }
-            }
-        }
-        changed
-    }
-
     pub fn auto() -> Self {
         Self::new(vec![
             RouteAttempt::Direct,
             RouteAttempt::Ech {
                 ech: EchSource::Shared,
             },
-            RouteAttempt::Sni {
-                sni: Vec::new(),
-                verify: VerifyMode::Real,
-            },
+            RouteAttempt::Sni { sni: Vec::new() },
         ])
     }
 
@@ -610,13 +550,7 @@ impl RoutePolicy {
     }
 
     pub fn sni(hosts: Vec<String>) -> Self {
-        Self::new(vec![
-            RouteAttempt::Sni {
-                sni: hosts,
-                verify: VerifyMode::Real,
-            },
-            RouteAttempt::Direct,
-        ])
+        Self::new(vec![RouteAttempt::Sni { sni: hosts }, RouteAttempt::Direct])
     }
 
     pub fn contains_mode(&self, mode: TlsMode) -> bool {
@@ -686,34 +620,14 @@ pub struct GroupConfig {
     /// Route used by domain rules without an explicit route.
     #[serde(default = "RoutePolicy::auto")]
     pub default_route: RoutePolicy,
+    /// Certificate verification for every masked-SNI attempt of this group.
+    /// Direct and ECH always verify the real name; this only applies when a
+    /// route masks the SNI.
+    #[serde(default)]
+    pub verify: VerifyMode,
     /// Implies `enabled: false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
-}
-
-impl GroupConfig {
-    /// Write one verification mode onto every masked-SNI attempt the group owns:
-    /// the default route and the explicit route of each rule.
-    pub fn set_verify(&mut self, verify: VerifyMode) {
-        let mut changed = self.default_route.set_masked_verify(verify);
-        for rule in &mut self.domains {
-            if let Some(route) = rule.route.as_mut() {
-                changed |= route.set_masked_verify(verify);
-            }
-        }
-        let _ = changed;
-    }
-
-    /// The verification mode the editor shows: the first masked attempt the
-    /// group has, or `real` when it masks nothing.
-    pub fn masked_verify(&self) -> VerifyMode {
-        self.domains
-            .iter()
-            .filter_map(|rule| rule.route.as_ref())
-            .chain(std::iter::once(&self.default_route))
-            .find_map(RoutePolicy::masked_verify)
-            .unwrap_or(VerifyMode::Real)
-    }
 }
 
 impl Default for GroupConfig {
@@ -725,6 +639,7 @@ impl Default for GroupConfig {
             enabled: true,
             homepage: None,
             default_route: RoutePolicy::auto(),
+            verify: VerifyMode::Real,
             hidden: false,
         }
     }
@@ -889,6 +804,7 @@ pub fn default_groups() -> Vec<GroupConfig> {
             enabled,
             homepage: Some(homepage.to_string()),
             default_route,
+            verify: VerifyMode::Real,
             hidden: false,
         }
     }
@@ -1128,45 +1044,42 @@ pub fn default_groups() -> Vec<GroupConfig> {
     // Fake SNI, so verification follows the SNI.
     for id in ["gmail", "chrome-web-store"] {
         if let Some(group) = groups.iter_mut().find(|group| group.id == id) {
-            group.set_verify(VerifyMode::Sni);
+            group.verify = VerifyMode::Sni;
         }
     }
     groups
 }
 
 impl AppConfig {
-    /// Fold a group-level `verify` (the pre-`RouteAttempt::Sni { verify }` shape)
-    /// into that group's masked-SNI attempts.
+    /// Lift a per-attempt `verify` (the short-lived `RouteAttempt::Sni { verify }`
+    /// shape) back to the group. The current model has exactly one verify mode
+    /// per site, so any per-attempt values are flattened: the first non-`real`
+    /// value wins, otherwise `real`. The `verify` key is then removed from all
+    /// attempts so the file matches the canonical shape.
     ///
-    /// It runs on the raw JSON because the typed model no longer has the field,
-    /// which also means an old file cannot silently lose the setting: the caller
-    /// deserializes what this returns. An explicit per-attempt value wins, since
-    /// it can only come from a newer file. Returns whether anything changed so
-    /// the caller can rewrite the file.
+    /// Runs on raw JSON because the typed model no longer accepts the key.
+    /// Returns whether anything changed so the caller can rewrite the file.
     pub fn adopt_legacy_verify(value: &mut serde_json::Value) -> bool {
-        fn fold_route(route: &mut serde_json::Value, legacy: &serde_json::Value) -> bool {
-            let Some(attempts) = route.get_mut("attempts").and_then(|a| a.as_array_mut()) else {
-                return false;
-            };
-            let mut changed = false;
-            for attempt in attempts {
+        fn lift_route(route: &mut serde_json::Value) -> Option<VerifyMode> {
+            let attempts = route.get_mut("attempts")?.as_array_mut()?;
+            let mut found = None;
+            for attempt in attempts.iter_mut() {
                 let Some(object) = attempt.as_object_mut() else {
                     continue;
                 };
                 if object.get("mode").and_then(|m| m.as_str()) != Some("sni") {
                     continue;
                 }
-                let explicit = object
-                    .get("verify")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|mode| mode != "real");
-                if explicit {
+                let Some(value) = object.remove("verify") else {
                     continue;
+                };
+                if let Ok(mode) = serde_json::from_value::<VerifyMode>(value) {
+                    if mode != VerifyMode::Real || found.is_none() {
+                        found = Some(mode);
+                    }
                 }
-                object.insert("verify".to_string(), legacy.clone());
-                changed = true;
             }
-            changed
+            found
         }
 
         let Some(groups) = value.get_mut("groups").and_then(|g| g.as_array_mut()) else {
@@ -1177,23 +1090,29 @@ impl AppConfig {
             let Some(object) = group.as_object_mut() else {
                 continue;
             };
-            let Some(legacy) = object.remove("verify") else {
-                continue;
-            };
-            changed = true;
-            let Ok(mode) = serde_json::from_value::<VerifyMode>(legacy) else {
-                continue;
-            };
-            let legacy = serde_json::to_value(mode).unwrap_or(serde_json::Value::Null);
+            let mut found = None;
             if let Some(route) = object.get_mut("defaultRoute") {
-                fold_route(route, &legacy);
+                if let Some(mode) = lift_route(route) {
+                    found = Some(mode);
+                }
             }
             if let Some(rules) = object.get_mut("domains").and_then(|d| d.as_array_mut()) {
                 for rule in rules {
                     if let Some(route) = rule.get_mut("route") {
-                        fold_route(route, &legacy);
+                        if let Some(mode) = lift_route(route) {
+                            if mode != VerifyMode::Real || found.is_none() {
+                                found = Some(mode);
+                            }
+                        }
                     }
                 }
+            }
+            if let Some(mode) = found {
+                object.insert(
+                    "verify".to_string(),
+                    serde_json::to_value(mode).unwrap_or(serde_json::Value::Null),
+                );
+                changed = true;
             }
         }
         changed
@@ -2127,76 +2046,76 @@ impl ConfigManager {
 mod tests {
     use super::*;
 
-    /// An old file keeps its setting: the group-level mode moves onto every
-    /// masked attempt of that group.
+    /// A config written by the short-lived per-attempt shape keeps its setting:
+    /// the first non-real attempt value is lifted to the group, and the attempt
+    /// keys are removed so the file matches the canonical shape.
     #[test]
-    fn the_legacy_group_verify_is_folded_into_the_masked_attempts() {
+    fn per_attempt_verify_is_lifted_back_to_the_group() {
         let mut value = serde_json::json!({
             "groups": [{
                 "id": "custom",
                 "name": "Custom",
                 "enabled": true,
-                "verify": "off",
                 "defaultRoute": {"attempts": [
-                    {"mode": "sni", "sni": ["www.bing.com"]},
+                    {"mode": "sni", "sni": ["www.bing.com"], "verify": "off"},
                     {"mode": "direct"},
                 ]},
                 "domains": [{
                     "pattern": "example.test",
-                    "route": {"attempts": [{"mode": "sni", "sni": []}]},
+                    "route": {"attempts": [{"mode": "sni", "sni": [], "verify": "off"}]},
                 }],
             }]
         });
         assert!(AppConfig::adopt_legacy_verify(&mut value));
         let group = &value["groups"][0];
-        assert!(group.get("verify").is_none(), "the legacy key is gone");
-        assert_eq!(group["defaultRoute"]["attempts"][0]["verify"], "off");
-        assert_eq!(group["domains"][0]["route"]["attempts"][0]["verify"], "off");
+        assert_eq!(group["verify"], "off");
+        assert!(group["defaultRoute"]["attempts"][0].get("verify").is_none());
+        assert!(group["domains"][0]["route"]["attempts"][0]
+            .get("verify")
+            .is_none());
 
         let config: AppConfig = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(
-            config.group("custom").unwrap().masked_verify(),
-            VerifyMode::Off
-        );
+        assert_eq!(config.group("custom").unwrap().verify, VerifyMode::Off);
         assert!(
             !AppConfig::adopt_legacy_verify(&mut value),
-            "the fold is idempotent"
+            "the lift is idempotent"
         );
     }
 
     #[test]
-    fn an_explicit_attempt_verify_wins_over_the_legacy_group_one() {
+    fn a_non_real_attempt_verify_wins_over_real_ones() {
         let mut value = serde_json::json!({
             "groups": [{
                 "id": "custom",
-                "verify": "off",
-                "defaultRoute": {"attempts": [{"mode": "sni", "verify": "sni"}]},
+                "defaultRoute": {"attempts": [{"mode": "sni", "verify": "real"}]},
+                "domains": [{
+                    "pattern": "a.test",
+                    "route": {"attempts": [{"mode": "sni", "verify": "sni"}]},
+                }],
             }]
         });
         assert!(AppConfig::adopt_legacy_verify(&mut value));
-        assert_eq!(value["groups"][0]["defaultRoute"]["attempts"][0]["verify"], "sni");
+        assert_eq!(value["groups"][0]["verify"], "sni");
     }
 
     #[test]
-    fn a_legacy_verify_without_a_masked_attempt_is_dropped() {
+    fn a_verify_key_is_removed_even_without_a_masked_attempt() {
         let mut value = serde_json::json!({
             "groups": [{
                 "id": "custom",
-                "verify": "off",
                 "defaultRoute": {"attempts": [{"mode": "direct"}]},
             }]
         });
-        assert!(AppConfig::adopt_legacy_verify(&mut value));
-        assert!(value["groups"][0].get("verify").is_none());
-        assert_eq!(value["groups"][0]["defaultRoute"]["attempts"][0]["mode"], "direct");
-        assert!(value["groups"][0]["defaultRoute"]["attempts"][0]
-            .get("verify")
-            .is_none());
+        assert!(!AppConfig::adopt_legacy_verify(&mut value));
+        assert_eq!(
+            value["groups"][0]["defaultRoute"]["attempts"][0]["mode"],
+            "direct"
+        );
     }
 
     /// The load path really applies it, and rewrites the file without the key.
     #[test]
-    fn loading_an_old_file_folds_the_verify_and_rewrites_it() {
+    fn loading_a_per_attempt_file_lifts_the_verify_and_rewrites_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         std::fs::write(
@@ -2207,9 +2126,8 @@ mod tests {
                     "id": "custom",
                     "name": "Custom",
                     "enabled": true,
-                    "verify": "sni",
                     "domains": [{"pattern": "example.test"}],
-                    "defaultRoute": {"attempts": [{"mode": "sni", "sni": []}]},
+                    "defaultRoute": {"attempts": [{"mode": "sni", "sni": [], "verify": "sni"}]},
                 }],
             })
             .to_string(),
@@ -2217,7 +2135,7 @@ mod tests {
         .unwrap();
         let manager = ConfigManager::load(&path).unwrap();
         let group = manager.snapshot().group("custom").cloned().unwrap();
-        assert_eq!(group.masked_verify(), VerifyMode::Sni);
+        assert_eq!(group.verify, VerifyMode::Sni);
 
         let on_disk: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -2227,34 +2145,34 @@ mod tests {
             .iter()
             .find(|group| group["id"] == "custom")
             .unwrap();
-        assert!(stored.get("verify").is_none(), "the legacy key must not be rewritten");
-        assert_eq!(stored["defaultRoute"]["attempts"][0]["verify"], "sni");
+        assert_eq!(stored["verify"], "sni", "the group-level key is written");
+        assert!(stored["defaultRoute"]["attempts"][0]
+            .get("verify")
+            .is_none());
     }
 
-    /// The verification mode is a property of the masked attempt, so a route
-    /// that never masks the name cannot carry one.
+    /// Verification is one mode per site: it is a group field, never an attribute
+    /// of a single attempt or route.
     #[test]
-    fn the_verify_mode_belongs_to_the_masked_attempt() {
-        let mut direct = RoutePolicy::direct();
-        assert_eq!(direct.masked_verify(), None);
-        assert!(!direct.set_masked_verify(VerifyMode::Off));
+    fn verify_is_a_group_field() {
+        let direct = RoutePolicy::direct();
+        let auto = RoutePolicy::auto();
+        let plain = serde_json::to_string(&direct).unwrap();
+        let masked = serde_json::to_string(&auto).unwrap();
+        assert!(!plain.contains("verify"));
+        assert!(
+            !masked.contains("verify"),
+            "attempts never carry verify: {masked}"
+        );
 
-        let mut auto = RoutePolicy::auto();
-        assert_eq!(auto.masked_verify(), Some(VerifyMode::Real));
-        assert!(auto.set_masked_verify(VerifyMode::Off));
-        assert_eq!(auto.masked_verify(), Some(VerifyMode::Off));
-        let plain = serde_json::to_value(&direct).unwrap();
-        assert!(plain.to_string().find("verify").is_none());
-        let masked = serde_json::to_value(&auto).unwrap().to_string();
-        assert!(masked.contains(r#""verify":"off""#), "{masked}");
-
-        let mut group = GroupConfig {
+        let group = GroupConfig {
             id: "g".into(),
             default_route: auto,
+            verify: VerifyMode::Off,
             ..GroupConfig::default()
         };
-        group.set_verify(VerifyMode::Real);
-        assert_eq!(group.masked_verify(), VerifyMode::Real);
+        let stored = serde_json::to_value(&group).unwrap();
+        assert_eq!(stored["verify"], "off");
     }
 
     #[test]
@@ -2306,6 +2224,7 @@ mod tests {
             enabled: true,
             homepage: None,
             default_route: RoutePolicy::direct(),
+            verify: VerifyMode::Real,
             hidden: false,
         });
         config.canonicalize();
@@ -2342,6 +2261,7 @@ mod tests {
                 enabled: true,
                 homepage: None,
                 default_route: RoutePolicy::direct(),
+                verify: VerifyMode::Real,
                 hidden: false,
             });
         }
@@ -2484,6 +2404,7 @@ mod tests {
             enabled: true,
             homepage: None,
             default_route: default_route.clone(),
+            verify: VerifyMode::Real,
             hidden: false,
         };
         let config = AppConfig {
@@ -2542,6 +2463,7 @@ mod tests {
                 enabled: true,
                 homepage: None,
                 default_route: default_route.clone(),
+                verify: VerifyMode::Real,
                 hidden: false,
             }],
             ..AppConfig::default()
@@ -2615,6 +2537,7 @@ mod tests {
                 enabled: true,
                 homepage: None,
                 default_route: RoutePolicy::direct(),
+                verify: VerifyMode::Real,
                 hidden: false,
             }],
             ..AppConfig::default()
@@ -2679,7 +2602,6 @@ mod tests {
             github.route_for("gist.github.com").attempts[0],
             RouteAttempt::Sni {
                 sni: vec!["api.github.com".to_string()],
-                verify: VerifyMode::Real,
             }
         );
         // Hosts that answer directly start with a direct attempt so the
@@ -2718,9 +2640,7 @@ mod tests {
     fn only_github_rejects_blocked_routes() {
         let config = AppConfig::default();
         assert!(config.group("github").unwrap().rejects_blocked_routes());
-        for id in [
-            "pixiv", "ao3", "eh", "hitomi", "hanime", "steam", "hf",
-        ] {
+        for id in ["pixiv", "ao3", "eh", "hitomi", "hanime", "steam", "hf"] {
             assert!(
                 !config.group(id).unwrap().rejects_blocked_routes(),
                 "{id} must treat 403/451 as a content-level response"
@@ -2939,7 +2859,6 @@ mod tests {
             },
             RouteAttempt::Sni {
                 sni: vec!["www.baidu.com".into()],
-                verify: VerifyMode::Real,
             },
             RouteAttempt::Direct,
         ]);
@@ -3046,7 +2965,7 @@ mod tests {
         assert_eq!(hf.domains, shipped.domains);
         assert_eq!(hf.name, shipped.name);
         assert_eq!(hf.default_route, shipped.default_route);
-        assert_eq!(hf.masked_verify(), shipped.masked_verify());
+        assert_eq!(hf.verify, shipped.verify);
     }
 
     #[test]

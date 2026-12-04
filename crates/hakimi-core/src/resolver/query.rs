@@ -8,15 +8,13 @@ use anyhow::{bail, Context, Result};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde::Serialize;
 
+use super::endpoints::read_limited_body;
+use super::lookup::{format_ips, MIN_CACHE_TTL_SECS};
+use super::{EffectiveEndpoint, Resolver};
 use crate::cache::{CachedAnswer, CachedEch};
 use crate::dns::{self, ResolvedAnswer, TYPE_A, TYPE_AAAA, TYPE_HTTPS};
 use crate::strategy::DohSource;
-use super::{EffectiveEndpoint, Resolver};
-use super::endpoints::read_limited_body;
-use super::lookup::{format_ips, MIN_CACHE_TTL_SECS};
 use crate::util::{now, redact_url};
-
-
 
 /// Negative-answer TTLs. These are deliberately short: a resolver that filters
 /// a domain answers NODATA, and caching that for a full DNS window kept the
@@ -114,7 +112,7 @@ pub struct TypeQuery {
 /// The proxy wants a wide candidate set, not the first reply: a filtering
 /// resolver answers with a subset (or NODATA), and discarding what another
 /// endpoint returned threw away exactly the address that would have worked.
-struct MergedAnswers {
+pub(super) struct MergedAnswers {
     address_query: bool,
     /// Empty votes required before this query concludes NODATA: two for the
     /// terminal families (A, HTTPS), one for AAAA.
@@ -137,14 +135,24 @@ struct MergedAnswers {
     redundant: usize,
     /// First endpoint that contributed data, for source attribution.
     first_source: Option<usize>,
+    /// Ask every healthy endpoint instead of stopping at the first sufficient
+    /// answer. Used by the post-timeout escalation, where a filtering resolver
+    /// may have returned a subset that looked complete.
+    full_sweep: bool,
 }
 
 impl MergedAnswers {
-    fn new(address_query: bool, empty_confirmations: usize, sources_floor: usize) -> Self {
+    fn new(
+        address_query: bool,
+        empty_confirmations: usize,
+        sources_floor: usize,
+        full_sweep: bool,
+    ) -> Self {
         Self {
             address_query,
             empty_confirmations,
             sources_floor,
+            full_sweep,
             ips: Vec::new(),
             ech: None,
             ttl: u32::MAX,
@@ -199,7 +207,12 @@ impl MergedAnswers {
         // for the terminal families (A, HTTPS), one for AAAA — hiding IPv6
         // candidates costs nothing the connection needs.
         let confirmed_empty = self.ips.is_empty() && self.answered >= self.empty_confirmations;
-        if self.address_query {
+        if self.full_sweep {
+            // A full sweep must keep walking the ranked endpoint list. Only the
+            // empty-confirmation vote can legitimately end it early: every
+            // asked endpoint agreed there is nothing.
+            confirmed_empty
+        } else if self.address_query {
             // Two addresses give the engine a real choice; one is a single
             // point of failure. A peer repeating that one address has nothing
             // left to add, so the walk stops instead of querying the catalog.
@@ -231,14 +244,16 @@ impl MergedAnswers {
 
 impl Resolver {
     pub(super) async fn query_one_type(&self, domain: &str, qtype: u16) -> Result<TypeQuery> {
-        self.query_one_type_with(domain, qtype, 1).await
+        self.query_one_type_with(domain, qtype, 1, false).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn query_one_type_with(
         &self,
         domain: &str,
         qtype: u16,
         sources_floor: usize,
+        full_sweep: bool,
     ) -> Result<TypeQuery> {
         let endpoints = self.effective_endpoints();
         if endpoints.is_empty() {
@@ -264,6 +279,7 @@ impl Resolver {
                 EMPTY_CONFIRMATIONS
             },
             sources_floor.max(1),
+            full_sweep,
         );
         let mut attempts: Vec<DohAttemptError> = Vec::new();
         // Per-endpoint outcome of this query: None until the endpoint produced
@@ -710,5 +726,4 @@ impl Resolver {
         );
         Ok(answer)
     }
-
 }

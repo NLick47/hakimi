@@ -8,7 +8,6 @@ const LOGGED_ROUTE_MAX: usize = 1024;
 /// long is treated as new the next time it connects.
 const LOGGED_ROUTE_TTL: Duration = Duration::from_secs(600);
 
-
 impl DecisionEngine {
     /// Remember the route that was last logged for `domain` and report whether
     /// it changed.
@@ -372,6 +371,11 @@ impl DecisionEngine {
         }
         if let Some(error) = &doh.error {
             suggestions.push(format!("DoH error: {error}"));
+        } else if doh.added > 0 {
+            suggestions.push(format!(
+                "DoH found {} new candidate address(es), but none passed a connection attempt",
+                doh.added
+            ));
         }
         let provisional = self.warming.load(Ordering::Relaxed);
         let diagnostics = Arc::new(DomainDiagnostics {
@@ -421,6 +425,7 @@ impl DecisionEngine {
             // the quoted form: an unquoted value would swallow the fields that
             // follow it.
             doh_error = ?doh.error.clone().unwrap_or_default(),
+            doh_added = doh.added,
             attempts = %format_attempts(&diagnostics.attempts),
             detail = ?diagnostics.detail.clone().unwrap_or_default(),
             "all connection strategies failed"

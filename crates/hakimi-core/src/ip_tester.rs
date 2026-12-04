@@ -11,7 +11,9 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::client::{ClientSessionMemoryCache, Resumption, WebPkiServerVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, EchConfigListBytes, ServerName, UnixTime};
-use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls::{
+    ClientConfig, DigitallySignedStruct, PeerIncompatible, RootCertStore, SignatureScheme,
+};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
@@ -95,17 +97,8 @@ impl TlsContext {
         ech: Option<&[u8]>,
         timeout: Duration,
     ) -> Result<ProbeSuccess, ConnectError> {
-        self.probe_with_verify(
-            ip,
-            port,
-            domain,
-            mode,
-            sni,
-            ech,
-            VerifyMode::Real,
-            timeout,
-        )
-        .await
+        self.probe_with_verify(ip, port, domain, mode, sni, ech, VerifyMode::Real, timeout)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -320,16 +313,8 @@ impl TlsContext {
         ech: Option<&[u8]>,
         http1_only: bool,
     ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, ConnectError> {
-        self.handshake_with_verify(
-            tcp,
-            domain,
-            mode,
-            sni,
-            ech,
-            VerifyMode::Real,
-            http1_only,
-        )
-        .await
+        self.handshake_with_verify(tcp, domain, mode, sni, ech, VerifyMode::Real, http1_only)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -575,9 +560,13 @@ impl ServerCertVerifier for RealDomainVerifier {
         ) {
             Ok(verified) => Ok(verified),
             Err(error) => match &self.alt {
-                Some(alt) => self
-                    .inner
-                    .verify_server_cert(end_entity, intermediates, alt, ocsp_response, now),
+                Some(alt) => self.inner.verify_server_cert(
+                    end_entity,
+                    intermediates,
+                    alt,
+                    ocsp_response,
+                    now,
+                ),
                 None => Err(error),
             },
         }
@@ -656,7 +645,10 @@ impl ServerCertVerifier for NoCertVerifier {
 fn presented_name(raw: &str) -> String {
     let raw = raw.trim();
     for prefix in ["DnsName(", "IpAddress(", "UniformResourceIdentifier("] {
-        match raw.strip_prefix(prefix).and_then(|rest| rest.strip_suffix(')')) {
+        match raw
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(')'))
+        {
             Some(inner) => return inner.trim_matches('"').to_string(),
             None => continue,
         }
@@ -700,7 +692,11 @@ pub enum CertVerdict {
 
 impl CertEvidence {
     pub fn verdict(&self, domain: &str, mode: TlsMode) -> CertVerdict {
-        let Self::Names { presented, expected } = self else {
+        let Self::Names {
+            presented,
+            expected,
+        } = self
+        else {
             return CertVerdict::Unverifiable;
         };
         if !crate::decision::cert_belongs_to_origin(presented, domain) {
@@ -758,6 +754,10 @@ pub enum ConnectError {
     },
     #[error("ECH unavailable: {0}")]
     EchUnavailable(String),
+    /// The server rejected the ECH offer and the handshake completed against
+    /// the public name. The profile does not apply to this origin.
+    #[error("ECH profile rejected by the server: {0}")]
+    EchRejected(String),
     #[error("invalid server name: {0}")]
     Name(String),
     #[error("TLS error: {0}")]
@@ -777,6 +777,7 @@ impl ConnectError {
             Self::TlsReset(_) => FailureReason::TlsReset,
             Self::CertInvalid { .. } => FailureReason::CertInvalid,
             Self::EchUnavailable(_) => FailureReason::EchUnavailable,
+            Self::EchRejected(_) => FailureReason::EchProfileMismatch,
             Self::Name(_) => FailureReason::TlsError,
             Self::Tls(_) => FailureReason::TlsError,
         }
@@ -879,6 +880,15 @@ impl ConnectError {
             rustls::Error::InvalidEncryptedClientHello(inner) => {
                 Self::EchUnavailable(format!("{inner:?}"))
             }
+            // A server that rejects an ECH offer authenticates with the
+            // profile's public name. If that certificate happens to cover it,
+            // the handshake reaches the end and rustls reports the rejection
+            // here instead of as a certificate error. It still blames the
+            // profile, so it must retire that profile, not become a generic
+            // TLS error that outranks every later verdict.
+            rustls::Error::PeerIncompatible(
+                PeerIncompatible::ServerRejectedEncryptedClientHello(_),
+            ) => Self::EchRejected(error.to_string()),
             rustls::Error::AlertReceived(alert) => {
                 let text = format!("{alert:?}").to_ascii_lowercase();
                 if text.contains("reset") || text.contains("close") {
@@ -1210,9 +1220,7 @@ mod tests {
         leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         let leaf_key = KeyPair::generate().unwrap();
-        let leaf = leaf_params
-            .signed_by(&leaf_key, &ca_cert, &ca_key)
-            .unwrap();
+        let leaf = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
 
         let root_file = tempfile::NamedTempFile::new().unwrap();
         root_file
@@ -1221,9 +1229,7 @@ mod tests {
             .unwrap();
         std::env::set_var("HAKIMI_EXTRA_ROOT_CA", root_file.path());
 
-        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-            leaf_key.serialize_der(),
-        ));
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let server = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

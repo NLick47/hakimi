@@ -6,7 +6,6 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
@@ -28,6 +27,10 @@ const ECH_PROFILE_TTL: Duration = Duration::from_secs(60 * 60);
 const V6_DEAD_TTL: Duration = Duration::from_secs(600);
 /// Entry cap for every table here, matching the other observation tables.
 const CAP: usize = 1024;
+/// How long one domain's post-timeout DoH bypass lookup stays claimed.
+pub(crate) const ESCALATE_COOLDOWN: Duration = Duration::from_secs(60);
+/// Cap on domains holding an escalation claim.
+const ESCALATE_MAX_DOMAINS: usize = 256;
 
 /// What changed. Every field in [`Observations`] must name its arm here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,8 +47,16 @@ pub(crate) struct Observations {
     pub(super) ip_rejections: RwLock<HashMap<String, HashMap<IpAddr, Instant>>>,
     pub(super) sni_rejections: RwLock<HashMap<String, HashMap<Option<String>, Instant>>>,
     pub(super) ech_profile_off: RwLock<HashMap<String, HashMap<EchSource, Instant>>>,
-    v6_timeouts: AtomicUsize,
-    v6_dead_until: RwLock<Option<Instant>>,
+    escalate_after: RwLock<HashMap<String, Instant>>,
+    /// The local IPv6 path verdict. Count and deadline live under one lock so
+    /// a success and a timeout cannot overwrite each other out of order.
+    v6: RwLock<V6Verdict>,
+}
+
+#[derive(Default)]
+struct V6Verdict {
+    timeouts: usize,
+    dead_until: Option<Instant>,
 }
 
 impl Observations {
@@ -113,7 +124,10 @@ impl Observations {
             }
             rejected.retain(|_, by_ip| !by_ip.is_empty());
         }
-        rejected.entry(domain.to_string()).or_default().insert(ip, Instant::now());
+        rejected
+            .entry(domain.to_string())
+            .or_default()
+            .insert(ip, Instant::now());
     }
 
     // ---- fake-SNI names --------------------------------------------------
@@ -176,33 +190,63 @@ impl Observations {
             }
             off.retain(|_, by_source| !by_source.is_empty());
         }
-        off.entry(domain.to_string()).or_default().insert(source, Instant::now());
+        off.entry(domain.to_string())
+            .or_default()
+            .insert(source, Instant::now());
+    }
+
+    // ---- post-timeout DoH escalation -------------------------------------
+
+    /// Claim one post-timeout lookup for `domain`. `false` means it was claimed
+    /// recently and the caller must skip. The claim describes the local path,
+    /// so a network change retires it with the other path verdicts.
+    pub(super) fn claim_escalation(&self, domain: &str) -> bool {
+        let now = Instant::now();
+        let mut table = self.escalate_after.write();
+        if table.get(domain).is_some_and(|until| *until > now) {
+            return false;
+        }
+        if table.len() >= ESCALATE_MAX_DOMAINS {
+            table.retain(|_, until| *until > now);
+            if table.len() >= ESCALATE_MAX_DOMAINS {
+                table.clear();
+            }
+        }
+        table.insert(domain.to_string(), now + ESCALATE_COOLDOWN);
+        true
     }
 
     // ---- local IPv6 path -------------------------------------------------
 
     pub(super) fn ipv6_dead(&self) -> bool {
-        self.v6_dead_until
+        self.v6
             .read()
+            .dead_until
             .is_some_and(|until| Instant::now() < until)
     }
 
     /// Two timeouts are proof: without a route every v6 dial pays the full probe
     /// timeout and can never answer.
     pub(super) fn note_v6_timeout(&self) {
-        if self.v6_timeouts.fetch_add(1, Ordering::Relaxed) + 1 < 2 {
+        let now = Instant::now();
+        let mut v6 = self.v6.write();
+        // An expired verdict starts a fresh observation period.
+        if v6.dead_until.is_some_and(|at| now >= at) {
+            v6.dead_until = None;
+            v6.timeouts = 0;
+        }
+        v6.timeouts += 1;
+        if v6.timeouts < 2 {
             return;
         }
-        let mut until = self.v6_dead_until.write();
-        if until.is_none_or(|at| Instant::now() >= at) {
-            tracing::info!("ipv6 dials keep timing out; dropping v6 candidates for a while");
-        }
-        *until = Some(Instant::now() + V6_DEAD_TTL);
+        tracing::info!("ipv6 dials keep timing out; dropping v6 candidates for a while");
+        v6.dead_until = Some(now + V6_DEAD_TTL);
     }
 
     pub(super) fn note_v6_alive(&self) {
-        self.v6_timeouts.store(0, Ordering::Relaxed);
-        *self.v6_dead_until.write() = None;
+        let mut v6 = self.v6.write();
+        v6.timeouts = 0;
+        v6.dead_until = None;
     }
 
     /// Retire everything learned about the configuration or the path that just ended.
@@ -216,8 +260,8 @@ impl Observations {
                 // Address and IPv6 verdicts are answers about a specific path,
                 // so a route edit must leave them alone and a network move must not.
                 self.ip_rejections.write().clear();
-                self.v6_timeouts.store(0, Ordering::Relaxed);
-                *self.v6_dead_until.write() = None;
+                self.escalate_after.write().clear();
+                *self.v6.write() = V6Verdict::default();
             }
         }
     }
@@ -256,11 +300,39 @@ mod tests {
         obs.note_ip_rejection(domain(), "1.1.1.1".parse().unwrap());
         obs.note_v6_timeout();
         obs.note_v6_timeout();
+        assert!(obs.claim_escalation(domain()));
 
         obs.clear(ClearCause::Network);
 
         assert!(!obs.ip_rejected(domain(), "1.1.1.1".parse().unwrap()));
         assert!(!obs.ipv6_dead());
+        assert!(
+            obs.claim_escalation(domain()),
+            "a new network must be able to escalate DoH again"
+        );
+    }
+
+    /// A verdict that expired on its own must start from zero: a single v6
+    /// timeout after recovery is not two, and must not re-arm the full window.
+    #[test]
+    fn an_expired_v6_verdict_needs_two_fresh_timeouts() {
+        let obs = Observations::default();
+        obs.note_v6_timeout();
+        obs.note_v6_timeout();
+        assert!(obs.ipv6_dead());
+
+        // Move the stamp into the past so the window is over but the count is
+        // still the one from the old window.
+        obs.v6.write().dead_until = Some(Instant::now() - Duration::from_secs(1));
+        assert!(!obs.ipv6_dead());
+
+        obs.note_v6_timeout();
+        assert!(
+            !obs.ipv6_dead(),
+            "the first timeout after recovery must only start a new count"
+        );
+        obs.note_v6_timeout();
+        assert!(obs.ipv6_dead());
     }
 
     /// Destructuring without `..` is the checklist: a new field fails to compile
@@ -272,8 +344,8 @@ mod tests {
             ip_rejections: _,
             sni_rejections: _,
             ech_profile_off: _,
-            v6_timeouts: _,
-            v6_dead_until: _,
+            escalate_after: _,
+            v6: _,
         } = Observations::default();
     }
 }

@@ -75,11 +75,13 @@ fn network_change_clears_network_scoped_state() {
         .remember_plan_arc(Arc::new(test_plan(TlsMode::Direct, None)));
     assert!(h.engine.cached_plan("example.com", 443, true).is_some());
 
-    h.engine.observations
+    h.engine
+        .observations
         .route_rejections
         .write()
         .insert("example.com|direct".into(), Instant::now());
-    h.engine.observations
+    h.engine
+        .observations
         .ip_rejections
         .write()
         .entry("example.com".into())
@@ -192,7 +194,6 @@ fn cached_fake_sni_plan_follows_the_configured_route_sni() {
     let mut group = h.engine.config.snapshot().group("test").unwrap().clone();
     group.default_route = RoutePolicy::new(vec![RouteAttempt::Sni {
         sni: vec!["new.example".into()],
-        verify: VerifyMode::Real,
     }]);
     h.engine.config.upsert_group(group).unwrap();
     assert!(

@@ -111,6 +111,7 @@ pub struct RouteCursor {
 }
 
 impl RouteCursor {
+    #[allow(clippy::too_many_arguments)] // one immutable snapshot is passed by value instead of re-read per candidate
     pub(super) fn new(
         engine: Arc<DecisionEngine>,
         domain: String,
@@ -287,7 +288,10 @@ impl RouteCursor {
             .and_then(|entry| entry.mode)
             .filter(|mode| *mode != TlsMode::Direct)
         {
-            if let Some(index) = route_attempts.iter().position(|attempt| attempt.mode() == mode) {
+            if let Some(index) = route_attempts
+                .iter()
+                .position(|attempt| attempt.mode() == mode)
+            {
                 let attempt = route_attempts.remove(index);
                 route_attempts.insert(0, attempt);
                 tracing::debug!(
@@ -402,15 +406,32 @@ impl RouteCursor {
     /// which could keep a later address from ever being tried when the first one failed
     /// quickly.
     ///
-    /// Locked ECH/fake-SNI groups have no direct mode; their cursor is left untouched so
-    /// the usual failure diagnostics still apply. Must be called before the first plan.
-    pub fn restrict_to_direct(&mut self) -> bool {
+    /// Locked ECH/fake-SNI groups have no direct mode: a raw tunnel cannot
+    /// carry them, so this returns a ready-to-publish failure outcome instead
+    /// of silently leaving a cursor the raw race would discard plan by plan.
+    /// Must be called before the first plan.
+    pub fn restrict_to_direct(&mut self) -> Result<(), DecisionOutcome> {
         if !self
             .route_attempts
             .iter()
             .any(|attempt| attempt.mode() == TlsMode::Direct)
         {
-            return false;
+            // No Direct route means the raw CONNECT path cannot serve this
+            // site at all. Make that an explicit, attributable failure rather
+            // than letting every ECH/SNI plan be skipped and reporting
+            // "no candidate" or "ECH unavailable".
+            self.last_reason = Some(FailureReason::UnsupportedWithoutProxy);
+            self.last_detail = Some(format!(
+                "the route for `{}` has no direct attempt; raw tunnels cannot use ECH or fake SNI",
+                self.domain
+            ));
+            self.exhausted = true;
+            self.finish_failure();
+            return Err(self
+                .failure
+                .as_ref()
+                .expect("finish_failure produced an outcome")
+                .clone());
         }
         self.route_attempts
             .retain(|attempt| matches!(attempt, RouteAttempt::Direct));
@@ -418,7 +439,7 @@ impl RouteCursor {
         self.sni_candidates.clear();
         self.sni_attempt = None;
         self.sni_index = 0;
-        true
+        Ok(())
     }
 
     fn configured_route(&self) -> &RoutePolicy {
@@ -570,8 +591,7 @@ impl RouteCursor {
             match attempt {
                 RouteAttempt::Direct => {
                     self.attempt_index += 1;
-                    let plan =
-                        self.build_plan(candidate, TlsMode::Direct, None, None, None, VerifyMode::Real);
+                    let plan = self.build_plan(candidate, TlsMode::Direct, None, None, None);
                     if self.take_skipped_plan(&plan) {
                         continue;
                     }
@@ -628,7 +648,11 @@ impl RouteCursor {
                     let Some(config) = self.ech_configs[slot].clone() else {
                         self.note_skip(format!(
                             "ech:{} not dialled: no ECHConfig was resolved",
-                            if ech == EchSource::Shared { "shared" } else { "own" }
+                            if ech == EchSource::Shared {
+                                "shared"
+                            } else {
+                                "own"
+                            }
                         ));
                         continue;
                     };
@@ -642,24 +666,22 @@ impl RouteCursor {
                         ));
                         self.note_skip(format!(
                             "ech:{} not dialled: the resolved profile is retired",
-                            if kind == EchSource::Shared { "shared" } else { "own" }
+                            if kind == EchSource::Shared {
+                                "shared"
+                            } else {
+                                "own"
+                            }
                         ));
                         continue;
                     }
-                    let plan = self.build_plan(
-                        candidate,
-                        TlsMode::Ech,
-                        None,
-                        Some(config),
-                        Some(kind),
-                        VerifyMode::Real,
-                    );
+                    let plan =
+                        self.build_plan(candidate, TlsMode::Ech, None, Some(config), Some(kind));
                     if self.take_skipped_plan(&plan) {
                         continue;
                     }
                     return Some(plan);
                 }
-                RouteAttempt::Sni { sni: hosts, verify } => {
+                RouteAttempt::Sni { sni: hosts } => {
                     if self.sni_attempt != Some(self.attempt_index) {
                         self.sni_candidates = self.sni_candidates_for(&hosts);
                         self.sni_attempt = Some(self.attempt_index);
@@ -679,8 +701,7 @@ impl RouteCursor {
                     }
                     let sni = self.sni_candidates[self.sni_index].clone();
                     self.sni_index += 1;
-                    let plan =
-                        self.build_plan(candidate, TlsMode::FakeSni, sni, None, None, verify);
+                    let plan = self.build_plan(candidate, TlsMode::FakeSni, sni, None, None);
                     if self.take_skipped_plan(&plan) {
                         continue;
                     }
@@ -697,7 +718,6 @@ impl RouteCursor {
         sni: Option<String>,
         ech: Option<Vec<u8>>,
         ech_source: Option<EchSource>,
-        verify: VerifyMode,
     ) -> ConnectPlan {
         ConnectPlan {
             domain: self.domain.clone(),
@@ -706,7 +726,13 @@ impl RouteCursor {
             port: self.port,
             mode,
             sni,
-            verify,
+            // Verification is one mode per site. Direct and ECH always verify
+            // the real name; only masked attempts use the group's setting.
+            verify: if mode == TlsMode::FakeSni {
+                self.group().verify
+            } else {
+                VerifyMode::Real
+            },
             ech_source,
             ech_config: ech,
             tls: self.tls,
@@ -783,24 +809,7 @@ impl RouteCursor {
                 let expansion = engine
                     .expand_doh(&self.domain, &mut self.candidates, limit)
                     .await;
-                if self.engine.ipv6_dead()
-                    && self.candidates.iter().any(|candidate| candidate.ip.is_ipv4())
-                {
-                    // `retain` shifts the list under the cursor: recompute how many
-                    // survivors sit before it, or the appended v4 answer is skipped.
-                    let mut kept_before = 0;
-                    let mut seen = 0;
-                    let cursor = self.candidate_index;
-                    self.candidates.retain(|candidate| {
-                        let keep = candidate.ip.is_ipv4();
-                        if keep && seen < cursor {
-                            kept_before += 1;
-                        }
-                        seen += 1;
-                        keep
-                    });
-                    self.candidate_index = kept_before;
-                }
+                self.drop_v6_if_dead();
                 // Set the flag only after the await: a cancelled race must not
                 // permanently skip the DoH expansion for this route cursor.
                 self.doh_loaded = true;
@@ -818,6 +827,7 @@ impl RouteCursor {
                 let expansion = engine
                     .expand_doh_after_timeouts(&self.domain, &mut self.candidates, limit)
                     .await;
+                self.drop_v6_if_dead();
                 merge_expansion(&mut self.doh, expansion);
                 if self.candidate_index < self.candidates.len() {
                     continue;
@@ -825,6 +835,32 @@ impl RouteCursor {
             }
             return None;
         }
+    }
+
+    /// Drop IPv6 candidates when the local v6 path is known dead but a v4
+    /// fallback exists. `retain` shifts the list under the cursor, so recompute
+    /// how many survivors sit before it or the appended answers are skipped.
+    fn drop_v6_if_dead(&mut self) {
+        if !self.engine.ipv6_dead()
+            || !self
+                .candidates
+                .iter()
+                .any(|candidate| candidate.ip.is_ipv4())
+        {
+            return;
+        }
+        let mut kept_before = 0;
+        let mut seen = 0;
+        let cursor = self.candidate_index;
+        self.candidates.retain(|candidate| {
+            let keep = candidate.ip.is_ipv4();
+            if keep && seen < cursor {
+                kept_before += 1;
+            }
+            seen += 1;
+            keep
+        });
+        self.candidate_index = kept_before;
     }
 
     fn only_tcp_timeouts(&self) -> bool {
@@ -860,12 +896,17 @@ impl RouteCursor {
             detail = %detail,
             "upstream candidate failed"
         );
-        // Masked names only prove reachability, and a profile verdict covers one
-        // optional variant: neither may become the headline over a tighter verdict.
+        // A masked failure cannot become the headline *over* a verdict from a
+        // real name: it only proves reachability. It may still be the only
+        // evidence there is, so it has to be able to set the first headline.
+        // Equal ranks too: an origin certificate verdict and a plain TLS error
+        // rank the same, but the former names the layer to fix.
         let masked = plan.mode == TlsMode::FakeSni;
-        let outranks = self
-            .last_reason
-            .is_none_or(|known| !masked && reason.rank() > known.rank());
+        let outranks = match self.last_reason {
+            None => true,
+            Some(_) if masked => false,
+            Some(known) => reason.rank() >= known.rank(),
+        };
         if outranks {
             self.last_reason = Some(reason);
             self.last_detail = Some(detail.clone());
@@ -967,6 +1008,21 @@ impl RouteCursor {
         }
     }
 
+    /// Consume this cursor and produce its final failure diagnostics.
+    ///
+    /// Races call this only after every in-flight dial has been accounted for,
+    /// so the attempt trace is complete. Taking `self` by value makes it
+    /// impossible to ask twice or to keep using a cursor after it finalized.
+    pub fn into_failure_outcome(mut self) -> Arc<crate::status::DomainDiagnostics> {
+        if self.failure.is_none() {
+            self.finish_failure();
+        }
+        self.failure
+            .expect("finish_failure produced an outcome")
+            .diagnostics
+            .clone()
+    }
+
     fn finish_failure(&mut self) {
         if self.failure.is_some() {
             return;
@@ -988,6 +1044,11 @@ impl RouteCursor {
         let mut detail = Vec::new();
         if let Some(error) = &self.doh.error {
             detail.push(format!("DoH: {error}"));
+        } else if self.doh_loaded || self.doh_escalated {
+            detail.push(format!(
+                "DoH added {} new candidate address(es) after the catalog candidates were exhausted",
+                self.doh.added
+            ));
         }
         for error in self.ech_errors.iter().flatten() {
             detail.push(format!("ECH: {error}"));
@@ -1065,6 +1126,7 @@ fn ech_slot(source: EchSource) -> usize {
 }
 
 fn merge_expansion(target: &mut DohExpansion, expansion: DohExpansion) {
+    target.added = target.added.saturating_add(expansion.added);
     if target.source.is_none() {
         target.source = expansion.source;
     }

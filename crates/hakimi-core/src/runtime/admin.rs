@@ -303,9 +303,12 @@ impl HakimiRuntime {
             .map(|plan| plan.mode.as_str())
             .or_else(|| diagnostics.strategy.map(|mode| mode.as_str()));
         let ok = outcome.plan.is_some();
-        let latency_ms = diagnostics
-            .latency_ms
-            .or_else(|| diagnostics.attempts.last().and_then(|attempt| attempt.latency_ms));
+        let latency_ms = diagnostics.latency_ms.or_else(|| {
+            diagnostics
+                .attempts
+                .last()
+                .and_then(|attempt| attempt.latency_ms)
+        });
         let reason = if ok {
             None
         } else {
@@ -387,13 +390,35 @@ impl HakimiRuntime {
         let mirror_source_changed =
             current.advanced.download.mirror_source != config.advanced.download.mirror_source;
         let http1_hosts_changed = current.advanced.http1_hosts != config.advanced.http1_hosts;
-        // A verification mode lives on the masked-SNI attempt, so any edit to it
-        // is a groups edit and goes through `apply_route_change` — which retires
-        // the pooled sockets that carry the old decision.
-        let groups_changed = current.groups != config.groups;
+        // A pooled socket carries the route it was dialled with, so only edits
+        // that can change that route need `apply_route_change`. Renaming a site
+        // or editing its homepage only changes what the UI shows: forgetting
+        // every plan and retiring every pool for those would drop all warm
+        // connections on a cosmetic edit.
+        //
+        // `name` and `homepage` are therefore deliberately absent here. The
+        // remaining fields are exactly the ones a route decision reads: the
+        // id, the domain rules (patterns and their per-rule routes), the
+        // enabled/hidden gates and the default route (whose masked-SNI attempts
+        // now carry the verification mode).
+        fn route_shape(group: &crate::config::GroupConfig) -> impl PartialEq + '_ {
+            (
+                group.id.as_str(),
+                &group.domains,
+                group.enabled,
+                group.hidden,
+                &group.default_route,
+            )
+        }
+        let groups_route_changed = current.groups.len() != config.groups.len()
+            || current
+                .groups
+                .iter()
+                .zip(config.groups.iter())
+                .any(|(before, after)| route_shape(before) != route_shape(after));
         let result = self.config.update(config);
         if result.is_ok() {
-            if groups_changed {
+            if groups_route_changed {
                 self.apply_route_change();
             } else {
                 self.engine.clear_route_rejections();

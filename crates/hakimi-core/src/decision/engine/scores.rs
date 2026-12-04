@@ -2,7 +2,6 @@
 
 use super::*;
 
-
 impl DecisionEngine {
     #[cfg(test)]
     pub(in crate::decision) fn score_ip(&self, domain: &str, ip: IpAddr) -> f64 {
@@ -25,7 +24,11 @@ impl DecisionEngine {
     /// Score a cursor's candidate list under one read lock. A cold route can
     /// have several candidates; taking the score lock once per candidate adds
     /// avoidable synchronization to every new connection.
-    pub(in crate::decision) fn score_candidates(&self, domain: &str, candidates: &[Candidate]) -> Vec<f64> {
+    pub(in crate::decision) fn score_candidates(
+        &self,
+        domain: &str,
+        candidates: &[Candidate],
+    ) -> Vec<f64> {
         let scores = self.ip_scores.read();
         let by_ip = scores.get(domain);
         candidates
@@ -49,14 +52,13 @@ impl DecisionEngine {
         outcome: IpOutcome,
     ) -> bool {
         let mut scores = self.ip_scores.write();
-        let (is_new, degraded) = {
+        let degraded = {
             // Most outcomes update a domain that is already known; avoid
             // allocating a fresh key until the entry is actually missing.
             let by_ip = match scores.get_mut(domain) {
                 Some(by_ip) => by_ip,
                 None => scores.entry(domain.to_string()).or_default(),
             };
-            let is_new = !by_ip.contains_key(&ip);
             let entry = by_ip.entry(ip).or_default();
             let degraded;
             match outcome {
@@ -98,18 +100,16 @@ impl DecisionEngine {
                     };
                 }
             }
-            (is_new, degraded)
+            degraded
         };
-        if is_new {
-            self.ip_score_count.fetch_add(1, Ordering::Relaxed);
-        }
         // Bounded map: when full, drop the least valuable entries — the ones
         // with the worst measured quality — instead of wiping everything. A
         // flood of dead IPs must never erase knowledge of a proven route.
         //
-        // The ranking sorts every entry, so it runs outside the write lock:
-        // the lock covers the update and the removal, not the whole ranking.
-        let total = self.ip_score_count.load(Ordering::Relaxed);
+        // Count entries under the write lock (HashMap::len is O(1)). The
+        // ranking sorts outside the lock; a concurrent outcome may replace an
+        // entry, and the stale check below keeps it.
+        let total: usize = scores.values().map(|by_ip| by_ip.len()).sum();
         if total > IP_SCORE_CAP {
             drop(scores);
             let mut ranked: Vec<((String, IpAddr), f64)> = {
@@ -129,25 +129,21 @@ impl DecisionEngine {
                 .take(total - IP_SCORE_PRUNE_TO)
                 .map(|((domain, ip), score)| (domain, ip, score))
                 .collect();
-            let mut removed = 0usize;
-            {
-                let mut scores = self.ip_scores.write();
-                for (domain, ip, score) in victims {
-                    if let Some(by_ip) = scores.get_mut(&domain) {
-                        // Only drop the observation that was ranked. A
-                        // connection that reported during the unlocked sort
-                        // changed it, and that one is worth keeping.
-                        let stale = by_ip.get(&ip).is_some_and(|entry| entry.rank() == score);
-                        if stale && by_ip.remove(&ip).is_some() {
-                            removed += 1;
-                        }
-                        if by_ip.is_empty() {
-                            scores.remove(&domain);
-                        }
+            let mut scores = self.ip_scores.write();
+            for (domain, ip, score) in victims {
+                if let Some(by_ip) = scores.get_mut(&domain) {
+                    // Only drop the observation that was ranked. A
+                    // connection that reported during the unlocked sort
+                    // changed it, and that one is worth keeping.
+                    let stale = by_ip.get(&ip).is_some_and(|entry| entry.rank() == score);
+                    if stale {
+                        by_ip.remove(&ip);
+                    }
+                    if by_ip.is_empty() {
+                        scores.remove(&domain);
                     }
                 }
             }
-            self.ip_score_count.fetch_sub(removed, Ordering::Relaxed);
         }
         degraded
     }

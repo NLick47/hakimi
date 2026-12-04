@@ -7,7 +7,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::cache::{CacheManager, LastGoodEntry};
 use crate::catalog::RemoteIpProvider;
-use crate::config::{ConfigManager, DomainRule, GroupConfig, RoutePolicy};
+use crate::config::{ConfigManager, DomainRule, GroupConfig, RoutePolicy, VerifyMode};
 use crate::decision::{DecisionEngine, Route};
 use crate::ip_tester::TlsContext;
 use crate::paths::Paths;
@@ -222,6 +222,7 @@ fn engine_for_test(
             enabled: true,
             homepage: None,
             default_route: route,
+            verify: VerifyMode::Real,
             hidden: false,
         })
         .unwrap();
@@ -288,7 +289,7 @@ async fn raw_tunnel_races_past_a_blackholed_candidate() {
     let serial_elapsed = serial_started.elapsed();
 
     let started = Instant::now();
-    let result = race_tcp_plans(&mut cursor, None, Duration::from_secs(1), Duration::ZERO).await;
+    let result = race_tcp_plans(*cursor, None, Duration::from_secs(1), Duration::ZERO).await;
     let elapsed = started.elapsed();
     println!("serial fallback took {serial_elapsed:?}; raw candidate race finished in {elapsed:?}");
     let (plan, _stream, _) = result.expect("the reachable candidate must win");
@@ -327,7 +328,7 @@ async fn raw_tunnel_race_stops_at_its_overall_deadline() {
 
     let started = Instant::now();
     let result = race_tcp_plans(
-        &mut cursor,
+        *cursor,
         None,
         Duration::from_millis(500),
         Duration::from_secs(1),
@@ -335,7 +336,7 @@ async fn raw_tunnel_race_stops_at_its_overall_deadline() {
     .await;
     let elapsed = started.elapsed();
 
-    assert!(result.is_none(), "no candidate is reachable");
+    assert!(result.is_err(), "no candidate is reachable");
     assert!(
         elapsed < Duration::from_secs(4),
         "the race must stop at its deadline instead of waiting out the stalled \
@@ -365,7 +366,7 @@ async fn raw_tunnel_releases_hedge_after_refusal() {
     };
 
     let started = Instant::now();
-    let result = race_tcp_plans(&mut cursor, None, Duration::from_secs(1), Duration::ZERO).await;
+    let result = race_tcp_plans(*cursor, None, Duration::from_secs(1), Duration::ZERO).await;
     let elapsed = started.elapsed();
     let (plan, _stream, _) = result.expect("the reachable candidate must win");
     assert_eq!(plan.ip.to_string(), "127.0.0.1");
@@ -390,7 +391,7 @@ async fn raw_tunnel_success_is_not_remembered_as_a_verified_route() {
         Route::Group(cursor) => cursor,
         _ => panic!("expected a group route"),
     };
-    let result = race_tcp_plans(&mut cursor, None, Duration::from_secs(1), Duration::ZERO).await;
+    let result = race_tcp_plans(*cursor, None, Duration::from_secs(1), Duration::ZERO).await;
     let (plan, _stream, _) = result.expect("the reachable candidate must win");
     assert_eq!(plan.ip.to_string(), "127.0.0.1");
 
@@ -423,7 +424,7 @@ async fn raw_cached_plan_releases_hedge_after_refusal() {
         Route::Group(cursor) => cursor,
         _ => panic!("expected a group route"),
     };
-    cursor.restrict_to_direct();
+    cursor.restrict_to_direct().unwrap();
     let cached = Arc::new(crate::decision::ConnectPlan {
         domain: "upstream.test".into(),
         group_id: "test".into(),
@@ -442,7 +443,7 @@ async fn raw_cached_plan_releases_hedge_after_refusal() {
 
     let started = Instant::now();
     let result = race_tcp_plans(
-        &mut cursor,
+        *cursor,
         Some(cached),
         Duration::from_secs(1),
         Duration::ZERO,
@@ -500,7 +501,7 @@ async fn raw_tunnel_never_waits_for_ech() {
         Route::Group(cursor) => cursor,
         _ => panic!("expected a group route"),
     };
-    assert!(cursor.restrict_to_direct());
+    assert!(cursor.restrict_to_direct().is_ok());
     let plan = tokio::time::timeout(Duration::from_secs(1), cursor.next_plan())
         .await
         .expect("next_plan waited for an ECH lookup")

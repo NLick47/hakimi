@@ -40,7 +40,6 @@ const RAW_RACE_STAGGER: Duration = Duration::from_millis(150);
 /// for as long as the client stays alive.
 const MITM_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 
-
 /// Context attached to a raw CONNECT tunnel. Raw tunnels bypass the pooled HTTP
 /// client, so without this summary a stalled TLS handshake leaves no request-level
 /// trace in the logs.
@@ -260,7 +259,9 @@ async fn tunnel_direct_group(
     // direct plans can be used. Without this, an auto group whose last-good strategy
     // was ECH generates (and awaits DoH for) an ECH plan before every direct
     // candidate, and a fast-failing first address starves the rest of the list.
-    cursor.restrict_to_direct();
+    if let Err(outcome) = cursor.restrict_to_direct() {
+        return upstream::diagnostics_error_page(&host, &outcome.diagnostics, ctx);
+    }
     if let Some(plan) = cached_plan.as_ref() {
         // The cached route is seeded into the race, not generated again.
         cursor.skip_plan(plan);
@@ -270,21 +271,11 @@ async fn tunnel_direct_group(
     // The DoH expansion between candidate waves is bounded by the resolver;
     // hand that bound to the race so the whole attempt has one deadline.
     let doh_budget = crate::resolver::doh_lookup_budget(snapshot.catalogs.timeout_secs);
-    match race_tcp_plans(&mut cursor, cached_plan, timeout, doh_budget).await {
-        Some((_, stream, _)) => {
+    match race_tcp_plans(*cursor, cached_plan, timeout, doh_budget).await {
+        Ok((_, stream, _)) => {
             tunnel_connect(req, stream, TunnelInfo::new(host, port, "raw-direct"))
         }
-        None => {
-            let diagnostics = cursor.outcome().map(|outcome| outcome.diagnostics.clone());
-            match diagnostics {
-                Some(diagnostics) => upstream::diagnostics_error_page(&host, &diagnostics, ctx),
-                None => error_response(
-                    StatusCode::BAD_GATEWAY,
-                    "Upstream connection failed",
-                    &format!("no candidate route succeeded for {host}:{port}"),
-                ),
-            }
-        }
+        Err(diagnostics) => upstream::diagnostics_error_page(&host, &diagnostics, ctx),
     }
 }
 
@@ -296,11 +287,11 @@ async fn tunnel_direct_group(
 /// `doh_budget` bounds one DoH expansion between candidate waves; the whole
 /// race gets a single wall-clock deadline built from it and `timeout`.
 pub(super) async fn race_tcp_plans(
-    cursor: &mut RouteCursor,
+    mut cursor: RouteCursor,
     cached_plan: Option<Arc<ConnectPlan>>,
     timeout: Duration,
     doh_budget: Duration,
-) -> Option<(Arc<ConnectPlan>, TcpStream, u64)> {
+) -> Result<(Arc<ConnectPlan>, TcpStream, u64), Arc<crate::status::DomainDiagnostics>> {
     // Two per-candidate windows — the initial candidates and the DoH wave
     // after the expansion — plus two lookup budgets, because a single-flight
     // queue behind another task's query doubles the expansion. Without one
@@ -316,6 +307,10 @@ pub(super) async fn race_tcp_plans(
 
     let mut pending: FuturesUnordered<Pin<Box<dyn Future<Output = RaceResult> + Send>>> =
         FuturesUnordered::new();
+    // Plans that have been handed to a dial but have not reported back yet.
+    // On the deadline path they are cancelled; recording them here keeps the
+    // cursor's failure trace complete instead of finalizing with a guess.
+    let mut in_flight: Vec<Arc<ConnectPlan>> = Vec::new();
     let mut exhausted = false;
     let mut first_start: Option<Instant> = None;
     // As in the pooled race, a failed candidate releases the remaining
@@ -329,6 +324,7 @@ pub(super) async fn race_tcp_plans(
     if let Some(plan) = cached_plan {
         let address = SocketAddr::new(plan.ip, plan.port);
         let failed_plan = Arc::clone(&plan);
+        in_flight.push(Arc::clone(&plan));
         pending.push(Box::pin(async move {
             let started = Instant::now();
             match tokio::time::timeout(timeout, TcpStream::connect(address)).await {
@@ -354,20 +350,38 @@ pub(super) async fn race_tcp_plans(
         first_start = Some(Instant::now());
     }
 
+    // Finalize a failure after the race has stopped. Every plan still in
+    // flight is cancelled, so account for it explicitly before asking the
+    // cursor for its outcome; that is the contract `outcome()` documents.
+    let finish = |mut cursor: RouteCursor, in_flight: Vec<Arc<ConnectPlan>>| {
+        for plan in in_flight {
+            cursor.forget_plan(&plan);
+            cursor.note_failure(
+                &plan,
+                FailureReason::TlsTimeout,
+                "raw tunnel race deadline: TCP connect did not finish".into(),
+                None,
+            );
+        }
+        cursor.into_failure_outcome()
+    };
+
     loop {
         let event = if !exhausted && pending.len() < RAW_RACE_SIZE {
             tokio::select! {
                 plan = cursor.next_plan() => Event::Plan(plan.map(Arc::new)),
                 Some(result) = pending.next(), if !pending.is_empty() => Event::Result(result),
-                _ = tokio::time::sleep_until(deadline) => return None,
+                _ = tokio::time::sleep_until(deadline) => {
+                    return Err(finish(cursor, in_flight));
+                }
             }
         } else if !pending.is_empty() {
             match tokio::time::timeout_at(deadline, pending.next()).await {
                 Ok(Some(result)) => Event::Result(result),
-                Ok(None) | Err(_) => return None,
+                Ok(None) | Err(_) => return Err(finish(cursor, in_flight)),
             }
         } else {
-            return None;
+            return Err(finish(cursor, Vec::new()));
         };
 
         match event {
@@ -381,12 +395,13 @@ pub(super) async fn race_tcp_plans(
                         None
                     }
                     Some(start) => {
-                        let deadline = start + RAW_RACE_STAGGER;
+                        let stagger_deadline = start + RAW_RACE_STAGGER;
                         let now = Instant::now();
-                        (now < deadline).then(|| deadline - now)
+                        (now < stagger_deadline).then(|| stagger_deadline - now)
                     }
                 };
                 let mut failure_rx = failure_rx.clone();
+                in_flight.push(Arc::clone(&plan));
                 pending.push(Box::pin(async move {
                     if let Some(delay) = delay {
                         if !*failure_rx.borrow() {
@@ -426,10 +441,12 @@ pub(super) async fn race_tcp_plans(
                     // over the tunnel, so the winner proves the address, not the
                     // route. Keeping the recording inside the race is what stops
                     // a caller from reporting it as a validated connection.
+                    in_flight.retain(|p| !Arc::ptr_eq(p, &plan));
                     cursor.note_tunnel_success(plan.clone(), latency);
-                    return Some((plan, stream, latency));
+                    return Ok((plan, stream, latency));
                 }
                 Err((plan, reason, detail, latency)) => {
+                    in_flight.retain(|p| !Arc::ptr_eq(p, &plan));
                     cursor.forget_plan(&plan);
                     cursor.note_failure(&plan, reason, detail, Some(latency));
                     // A recorded failure can unlock a new plan, so ask the
@@ -925,7 +942,6 @@ mod tests {
         }
     }
 
-
     #[test]
     #[ignore = "micro benchmark"]
     fn bench_dns_cache_and_interleave() {
@@ -947,7 +963,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn direct_tunnel_prefetches_doh_before_candidates_exhaust() {
         use crate::catalog::RemoteIpProvider;
-        use crate::config::{DomainRule, GroupConfig};
+        use crate::config::{DomainRule, GroupConfig, VerifyMode};
         use crate::decision::DecisionEngine;
         use crate::ip_tester::TlsContext;
         use crate::paths::Paths;
@@ -1012,6 +1028,7 @@ mod tests {
                 enabled: true,
                 homepage: None,
                 default_route: crate::config::RoutePolicy::auto(),
+                verify: VerifyMode::Real,
                 hidden: false,
             })
             .unwrap();

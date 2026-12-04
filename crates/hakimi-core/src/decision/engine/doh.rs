@@ -2,13 +2,6 @@
 
 use super::*;
 
-/// Below `FOLLOWER_WAIT` (3 s) so concurrent requests still see the answer.
-const ESCALATE_BUDGET: Duration = Duration::from_secs(2);
-/// One post-timeout lookup per domain per window.
-const ESCALATE_COOLDOWN: Duration = Duration::from_secs(60);
-const ESCALATE_MAX_DOMAINS: usize = 256;
-
-
 impl DecisionEngine {
     pub(in crate::decision) async fn expand_doh(
         &self,
@@ -28,7 +21,7 @@ impl DecisionEngine {
         candidates: &mut Vec<Candidate>,
         limit: usize,
     ) -> DohExpansion {
-        if !self.claim_escalation(domain) {
+        if !self.observations.claim_escalation(domain) {
             tracing::debug!(
                 domain,
                 "skipped the post-timeout DoH lookup: this domain had one recently"
@@ -36,18 +29,20 @@ impl DecisionEngine {
             return DohExpansion::default();
         }
         let started = std::time::Instant::now();
-        let result = match tokio::time::timeout(
-            ESCALATE_BUDGET,
-            self.resolver.doh_ips_uncached(domain),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => Err(anyhow::anyhow!(
-                "post-timeout DoH lookup exceeded {} ms",
-                ESCALATE_BUDGET.as_millis()
-            )),
-        };
+        // A full sweep walks every healthy endpoint. Bound it by the same
+        // resolver budget a normal lookup uses instead of a fixed short timer:
+        // the point of the escalation is to reach a source the first lookup
+        // never asked.
+        let budget =
+            crate::resolver::doh_lookup_budget(self.config.snapshot().catalogs.timeout_secs);
+        let result =
+            match tokio::time::timeout(budget, self.resolver.doh_ips_full_sweep(domain)).await {
+                Ok(result) => result,
+                Err(_) => Err(anyhow::anyhow!(
+                    "post-timeout DoH sweep exceeded {} ms",
+                    budget.as_millis()
+                )),
+            };
         self.absorb_doh_result(
             domain,
             candidates,
@@ -56,22 +51,6 @@ impl DecisionEngine {
             started,
             "post-timeout doh expansion",
         )
-    }
-    /// `false` when this domain already had a lookup within the cooldown.
-    fn claim_escalation(&self, domain: &str) -> bool {
-        let now = Instant::now();
-        let mut table = self.escalate_after.lock();
-        if table.get(domain).is_some_and(|until| *until > now) {
-            return false;
-        }
-        if table.len() >= ESCALATE_MAX_DOMAINS {
-            table.retain(|_, until| *until > now);
-            if table.len() >= ESCALATE_MAX_DOMAINS {
-                table.clear();
-            }
-        }
-        table.insert(domain.to_string(), now + ESCALATE_COOLDOWN);
-        true
     }
     fn absorb_doh_result(
         &self,
@@ -152,6 +131,7 @@ impl DecisionEngine {
                     source: Some(source),
                     error: None,
                     stale,
+                    added: candidates.len() - before,
                 }
             }
             Err(error) => {
@@ -166,6 +146,7 @@ impl DecisionEngine {
                     source: None,
                     error: Some(format!("{error:#}")),
                     stale: false,
+                    added: 0,
                 }
             }
         }

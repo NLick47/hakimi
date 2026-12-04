@@ -57,7 +57,6 @@ impl DecisionEngine {
             self.forget_plan(domain, port, tls);
             return None;
         }
-        let plan = plan;
 
         // A catalog update marks affected domains skipOnce: do not reuse the old route
         // before the new remote IPs have been attempted.
@@ -86,27 +85,27 @@ impl DecisionEngine {
             // A route-level fake-SNI list is authoritative. Editing it must not
             // keep using an old name for the rest of the plan-cache lifetime.
             if plan.mode == TlsMode::FakeSni {
-                let allowed = route.attempts.iter().any(|attempt| {
-                    attempt.verify() == plan.verify
-                        && attempt.sni_hosts().is_some_and(|hosts| {
-                        if hosts.is_empty() {
-                            // A global-list route may dial anything the ladder
-                            // contains, including the two implicit entries.
-                            crate::config::global_sni_allowed(
-                                &plan.domain,
-                                plan.sni.as_deref(),
-                                &config.advanced.fake_sni_candidates,
-                            )
-                        } else {
-                            match plan.sni.as_deref() {
-                                Some(sni) => {
-                                    hosts.iter().any(|host| host.eq_ignore_ascii_case(sni))
+                let allowed = group.verify == plan.verify
+                    && route.attempts.iter().any(|attempt| {
+                        attempt.sni_hosts().is_some_and(|hosts| {
+                            if hosts.is_empty() {
+                                // A global-list route may dial anything the ladder
+                                // contains, including the two implicit entries.
+                                crate::config::global_sni_allowed(
+                                    &plan.domain,
+                                    plan.sni.as_deref(),
+                                    &config.advanced.fake_sni_candidates,
+                                )
+                            } else {
+                                match plan.sni.as_deref() {
+                                    Some(sni) => {
+                                        hosts.iter().any(|host| host.eq_ignore_ascii_case(sni))
+                                    }
+                                    None => hosts.iter().any(|host| host.trim().is_empty()),
                                 }
-                                None => hosts.iter().any(|host| host.trim().is_empty()),
                             }
-                        }
-                    })
-                });
+                        })
+                    });
                 if !allowed {
                     return None;
                 }

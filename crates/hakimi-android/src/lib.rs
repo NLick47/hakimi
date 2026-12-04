@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use hakimi_core::config::transfer::{SiteScope, PROBE_GROUP_ID};
-use hakimi_core::config::{AppConfig, DomainRule, GroupConfig, ProxyMode, RoutePolicy};
+use hakimi_core::config::{AppConfig, DomainRule, GroupConfig, ProxyMode, RoutePolicy, VerifyMode};
 use hakimi_core::runtime::HakimiRuntime;
 use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jint, jstring, JNI_FALSE, JNI_TRUE};
@@ -81,6 +81,7 @@ fn initialize(data_dir: &str) -> Result<()> {
             enabled: true,
             homepage: Some("https://crypto.cloudflare.com/cdn-cgi/trace".to_string()),
             default_route: RoutePolicy::ech_shared(),
+            verify: VerifyMode::Real,
             hidden: false,
         });
     }
@@ -167,11 +168,9 @@ fn default_image_relay() -> String {
 
 fn apply_config(raw: &str) -> Result<()> {
     let host = host()?;
-    let mut value: serde_json::Value =
-        serde_json::from_str(raw).context("parsing config JSON")?;
+    let mut value: serde_json::Value = serde_json::from_str(raw).context("parsing config JSON")?;
     AppConfig::adopt_legacy_verify(&mut value);
-    let config: AppConfig =
-        serde_json::from_value(value).context("parsing config JSON")?;
+    let config: AppConfig = serde_json::from_value(value).context("parsing config JSON")?;
     host.runtime.update_config(config)
 }
 
@@ -182,7 +181,14 @@ fn set_group_enabled(id: &str, enabled: bool) -> Result<()> {
 
 fn upsert_group(raw: &str) -> Result<()> {
     let host = host()?;
-    let mut group: GroupConfig = serde_json::from_str(raw).context("parsing group JSON")?;
+    let mut value: serde_json::Value = serde_json::from_str(raw).context("parsing group JSON")?;
+    // The short-lived per-attempt verify shape is lifted back to the group.
+    {
+        let mut wrapper = serde_json::json!({ "groups": [value] });
+        AppConfig::adopt_legacy_verify(&mut wrapper);
+        value = wrapper["groups"][0].clone();
+    }
+    let mut group: GroupConfig = serde_json::from_value(value).context("parsing group JSON")?;
     // The editor omits `hidden`; keep it unless the site is enabled.
     if group.enabled {
         group.hidden = false;

@@ -142,10 +142,7 @@ pub(crate) fn parse_route(spec: &str) -> Result<RoutePolicy> {
                 ech: EchSource::Own,
             }
         } else if part.eq_ignore_ascii_case("sni") {
-            RouteAttempt::Sni {
-                sni: Vec::new(),
-                verify: VerifyMode::Real,
-            }
+            RouteAttempt::Sni { sni: Vec::new() }
         } else if let Some(hosts) = part.strip_prefix("sni:") {
             let hosts = hosts
                 .split(',')
@@ -157,10 +154,7 @@ pub(crate) fn parse_route(spec: &str) -> Result<RoutePolicy> {
                         .map(|host| host.to_ascii_lowercase())
                 })
                 .collect::<Result<Vec<_>>>()?;
-            RouteAttempt::Sni {
-                sni: hosts,
-                verify: VerifyMode::Real,
-            }
+            RouteAttempt::Sni { sni: hosts }
         } else {
             bail!("无法识别的线路 `{part}`");
         };
