@@ -1,0 +1,1556 @@
+//! Route/cursor/DOH/learned-mode tests.
+
+use std::net::IpAddr;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::cache::LastGoodEntry;
+use crate::config::{RouteAttempt, RoutePolicy, VerifyMode};
+use crate::resolver::DohResolution;
+use crate::status::State;
+use crate::strategy::{DohSource, FailureReason, IpSource, TlsMode};
+use crate::util::{network_id, now};
+
+use crate::decision::tests::common::*;
+use crate::decision::*;
+
+#[tokio::test]
+async fn cold_route_prefetch_starts_dns_and_ech_work() {
+    let route = RoutePolicy::ech_shared();
+    let h = harness(&["example.com"], route.clone());
+
+    h.engine
+        .prefetch_cold_route("example.com", 443, &route, true);
+
+    for _ in 0..50 {
+        if h.resolver.doh_calls.load(Ordering::SeqCst) > 0
+            && h.resolver.ech_calls.load(Ordering::SeqCst) > 0
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(
+        h.resolver.doh_calls.load(Ordering::SeqCst),
+        1,
+        "a cold route should start one DoH IP lookup"
+    );
+    assert_eq!(
+        h.resolver.ech_calls.load(Ordering::SeqCst),
+        1,
+        "a cold ECH route should start one ECH lookup"
+    );
+}
+#[tokio::test]
+async fn cold_route_prefetch_queries_doh_when_catalog_is_full() {
+    let h = harness(&["example.com"], RoutePolicy::direct());
+    *h.remote.catalog.lock() = true;
+    let dead: Vec<IpAddr> = (1..=8)
+        .map(|last| format!("203.0.113.{last}").parse().unwrap())
+        .collect();
+    *h.remote.ips.lock() = Some(dead);
+
+    h.engine
+        .prefetch_cold_route("example.com", 443, &RoutePolicy::direct(), true);
+    for _ in 0..50 {
+        if h.resolver.doh_calls.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert_eq!(
+        h.resolver.doh_calls.load(Ordering::SeqCst),
+        1,
+        "a full catalog cannot expand to DoH until a candidate fails; the lookup must start early"
+    );
+}
+#[tokio::test]
+async fn route_sni_hosts_drive_fake_sni_plans() {
+    let route = RoutePolicy::new(vec![RouteAttempt::Sni {
+        sni: vec!["WWW.Baidu.com".into()],
+    }]);
+    let harness = harness(&["example.com"], route);
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec!["203.0.113.10".parse().unwrap()]);
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    let plan = cursor.next_plan().await.expect("a fake-SNI plan");
+    assert_eq!(plan.mode, TlsMode::FakeSni);
+    assert_eq!(plan.sni.as_deref(), Some("www.baidu.com"));
+}
+/// The fake-SNI sweep is candidate-major: every candidate IP must get the
+/// full SNI list. Previously `sni_index` was never reset when the cursor
+/// advanced to the next candidate, so only the first IP was ever tried.
+#[tokio::test]
+async fn fake_sni_sweep_restarts_for_each_candidate() {
+    let harness = harness(&["example.com"], RoutePolicy::sni(Vec::new()));
+    *harness.remote.catalog.lock() = true;
+    let first: IpAddr = "203.0.113.10".parse().unwrap();
+    let second: IpAddr = "203.0.113.11".parse().unwrap();
+    *harness.remote.ips.lock() = Some(vec![first, second]);
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    let mut plans = Vec::new();
+    while let Some(plan) = cursor.next_plan().await {
+        plans.push(plan);
+    }
+
+    let first_plans = plans.iter().filter(|plan| plan.ip == first).count();
+    let second_plans = plans.iter().filter(|plan| plan.ip == second).count();
+    assert!(
+        first_plans > 0,
+        "the first candidate must get the SNI sweep: {plans:?}"
+    );
+    assert_eq!(
+        first_plans, second_plans,
+        "both candidate IPs must be paired with the same SNI list, got {plans:?}"
+    );
+}
+#[tokio::test]
+async fn a_forced_probe_never_expands_to_doh() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    let forced: IpAddr = "203.0.113.99".parse().unwrap();
+    let doh: IpAddr = "203.0.113.100".parse().unwrap();
+    harness.prober.dead_tcp.lock().insert(forced);
+    harness.prober.working.lock().insert(doh);
+    harness.resolver.answers.lock().push_back(Ok(DohResolution {
+        ips: vec![doh],
+        source: DohSource::Primary,
+        endpoint: "primary".into(),
+        stale: false,
+        ttl: 60,
+        fallback_used: false,
+    }));
+
+    let outcome = harness
+        .engine
+        .decide_https_for_ip("example.com", forced)
+        .await;
+    assert!(
+        outcome.plan.is_none(),
+        "a manual probe must report the entered address, not a DoH fallback"
+    );
+    assert_eq!(
+        harness.resolver.doh_calls.load(Ordering::SeqCst),
+        0,
+        "the forced probe must not consult DoH for replacement addresses"
+    );
+}
+#[tokio::test]
+async fn direct_tries_remote_before_doh() {
+    let harness = harness(&["example.com"], RoutePolicy::auto());
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec!["1.1.1.1".parse().unwrap()]);
+    harness
+        .prober
+        .working
+        .lock()
+        .insert("1.1.1.1".parse().unwrap());
+    let outcome = harness.engine.decide_https("example.com").await;
+    let plan = outcome.plan.unwrap();
+    assert_eq!(plan.ip.to_string(), "1.1.1.1");
+    assert_eq!(plan.mode, TlsMode::Direct);
+    assert_eq!(outcome.diagnostics.ip_source, Some(IpSource::Remote));
+    assert!(harness.resolver.answers.lock().is_empty());
+}
+#[tokio::test]
+async fn a_manual_probe_runs_while_routing_is_paused() {
+    let harness = harness(&["example.com"], RoutePolicy::auto());
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec!["1.1.1.1".parse().unwrap()]);
+    harness
+        .prober
+        .working
+        .lock()
+        .insert("1.1.1.1".parse().unwrap());
+    harness.engine.status.set_paused(true);
+
+    // Routing still bypasses while paused...
+    assert!(matches!(
+        harness.engine.route("example.com", 443, true),
+        Route::Bypass(_)
+    ));
+
+    // ...but a diagnostic probe is an observation and must run.
+    let outcome = harness.engine.decide_https("example.com").await;
+    assert_eq!(outcome.diagnostics.state, State::Direct);
+    assert_eq!(outcome.diagnostics.ip, Some("1.1.1.1".parse().unwrap()));
+}
+#[tokio::test]
+async fn route_cursor_needs_no_probe_and_caches_the_plan() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec!["1.1.1.1".parse().unwrap()]);
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    let plan = cursor.next_plan().await.expect("a direct plan");
+    assert_eq!(plan.mode, TlsMode::Direct);
+    assert_eq!(plan.ip.to_string(), "1.1.1.1");
+    assert!(harness.prober.calls.lock().is_empty());
+
+    let plan_ip = plan.ip;
+    let outcome = cursor.note_success(Arc::new(plan), 7);
+    assert_eq!(outcome.diagnostics.state, State::Direct);
+    let cached = harness
+        .engine
+        .cached_plan("example.com", 443, true)
+        .expect("successful plan should be cached");
+    assert_eq!(cached.ip, plan_ip);
+    assert_eq!(cached.source, IpSource::Remote);
+    assert!(harness.prober.calls.lock().is_empty());
+}
+#[tokio::test]
+async fn cached_plan_is_invalidated_when_route_changes() {
+    let harness = harness(&["example.com"], RoutePolicy::auto());
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec!["1.1.1.1".parse().unwrap()]);
+    harness
+        .prober
+        .working
+        .lock()
+        .insert("1.1.1.1".parse().unwrap());
+    let outcome = harness.engine.decide_https("example.com").await;
+    assert!(outcome.plan.is_some());
+    assert!(harness
+        .engine
+        .cached_plan("example.com", 443, true)
+        .is_some());
+
+    harness
+        .engine
+        .config
+        .set_group_default_route(
+            "test",
+            RoutePolicy::new(vec![RouteAttempt::Sni { sni: Vec::new() }]),
+        )
+        .unwrap();
+    assert!(harness
+        .engine
+        .cached_plan("example.com", 443, true)
+        .is_none());
+}
+#[tokio::test]
+async fn a_plan_is_not_reused_after_the_rule_changes_its_verify_mode() {
+    let harness = harness(&["example.com"], RoutePolicy::sni(vec!["fake.test".into()]));
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec!["1.1.1.1".parse().unwrap()]);
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    let plan = cursor.next_plan().await.expect("a fake-SNI plan");
+    assert_eq!(plan.verify, VerifyMode::Real);
+    cursor.note_success(Arc::new(plan), 7);
+    assert!(harness
+        .engine
+        .cached_plan("example.com", 443, true)
+        .is_some());
+
+    // Turning verification off changes what the same handshake proves, so the
+    // remembered plan must not be reused with the old mode.
+    let config = harness.engine.config.snapshot();
+    let mut group = config.group("test").unwrap().clone();
+    group.verify = VerifyMode::Off;
+    harness.engine.config.upsert_group(group).unwrap();
+
+    assert!(harness
+        .engine
+        .cached_plan("example.com", 443, true)
+        .is_none());
+}
+#[tokio::test]
+async fn an_unverified_fake_sni_is_not_remembered() {
+    let harness = harness(&["example.com"], RoutePolicy::sni(vec!["fake.test".into()]));
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec!["1.1.1.1".parse().unwrap()]);
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    let plan = cursor.next_plan().await.expect("a fake-SNI plan");
+    let plan = ConnectPlan {
+        verify: VerifyMode::Off,
+        ..plan
+    };
+    let sni = plan.sni.clone();
+    cursor.note_success(Arc::new(plan), 7);
+
+    let network = network_id();
+    assert!(
+        harness
+            .engine
+            .cache
+            .sni("test", "example.com", &network)
+            .is_none(),
+        "a name that was never verified must not become the learned route \
+         (it was {sni:?})"
+    );
+}
+#[tokio::test]
+async fn duplicate_addresses_from_catalog_and_doh_are_merged() {
+    let h = harness(&["example.com"], RoutePolicy::direct());
+    *h.remote.catalog.lock() = true;
+    *h.remote.ips.lock() = Some(vec!["1.1.1.1".parse().unwrap()]);
+    h.resolver.answers.lock().push_back(Ok(DohResolution {
+        // The first address is already known from the catalog.
+        ips: vec!["1.1.1.1".parse().unwrap(), "2.2.2.2".parse().unwrap()],
+        source: DohSource::Primary,
+        endpoint: "primary".into(),
+        stale: false,
+        ttl: 60,
+        fallback_used: false,
+    }));
+    let mut cursor = match h.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    let mut seen: Vec<IpAddr> = Vec::new();
+    while let Some(plan) = cursor.next_plan().await {
+        seen.push(plan.ip);
+    }
+    let first: IpAddr = "1.1.1.1".parse().unwrap();
+    assert_eq!(
+        seen.iter().filter(|ip| **ip == first).count(),
+        1,
+        "an address known from both sources must be tried once: {seen:?}"
+    );
+    assert!(seen.contains(&"2.2.2.2".parse().unwrap()));
+}
+#[tokio::test]
+async fn catalog_update_bypasses_cached_plan_once() {
+    let harness = harness(&["example.com"], RoutePolicy::auto());
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec!["1.1.1.1".parse().unwrap()]);
+    harness
+        .prober
+        .working
+        .lock()
+        .insert("1.1.1.1".parse().unwrap());
+    assert!(harness
+        .engine
+        .decide_https("example.com")
+        .await
+        .plan
+        .is_some());
+    assert!(harness
+        .engine
+        .cached_plan("example.com", 443, true)
+        .is_some());
+
+    harness.cache.mark_skip_once(["example.com"]);
+    assert!(harness
+        .engine
+        .cached_plan("example.com", 443, true)
+        .is_none());
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    assert!(cursor.skip_once());
+    let plan = cursor.next_plan().await.expect("remote plan");
+    assert_eq!(plan.source, IpSource::Remote);
+}
+#[tokio::test]
+async fn falls_back_to_second_remote_ip_in_order() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec!["1.1.1.1".parse().unwrap(), "8.8.8.8".parse().unwrap()]);
+    harness
+        .prober
+        .working
+        .lock()
+        .insert("8.8.8.8".parse().unwrap());
+    let outcome = harness.engine.decide_https("example.com").await;
+    assert_eq!(outcome.plan.unwrap().ip.to_string(), "8.8.8.8");
+    let calls = harness.prober.calls.lock();
+    assert_eq!(calls[0].0.to_string(), "1.1.1.1");
+    assert_eq!(calls[1].0.to_string(), "8.8.8.8");
+}
+/// Masked failures must not become the headline reason.
+#[tokio::test]
+async fn masked_attempts_do_not_mask_the_real_failure() {
+    let harness = harness(&["example.com"], RoutePolicy::auto());
+    let ip: IpAddr = "203.0.113.11".parse().unwrap();
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec![ip]);
+    harness
+        .prober
+        .stalled_tls
+        .lock()
+        .push((ip, TlsMode::FakeSni));
+
+    let outcome = harness.engine.decide_https("example.com").await;
+
+    assert!(outcome.plan.is_none());
+    assert_eq!(
+        outcome.diagnostics.error,
+        Some(FailureReason::TlsReset),
+        "the real-domain reset must stay the headline"
+    );
+}
+/// A forced-address diagnostic must not become the remembered route: it would
+/// pin real traffic (and the plan cache) to whichever IP the user just tested.
+#[tokio::test]
+async fn a_forced_ip_probe_does_not_change_the_remembered_route() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    *harness.remote.catalog.lock() = true;
+    let remembered: IpAddr = "203.0.113.1".parse().unwrap();
+    let tested: IpAddr = "203.0.113.2".parse().unwrap();
+    harness.cache.put_last_good(LastGoodEntry {
+        domain: "example.com".into(),
+        ip: remembered,
+        source: IpSource::Remote,
+        saved_at: now(),
+        catalog_version: 0,
+        mode: None,
+    });
+    harness.prober.working.lock().insert(tested);
+
+    let outcome = harness
+        .engine
+        .decide_https_for_ip("example.com", tested)
+        .await;
+    assert_eq!(outcome.plan.expect("the tested ip works").ip, tested);
+
+    let stored = harness
+        .cache
+        .last_good("example.com", 7)
+        .expect("still stored");
+    assert_eq!(
+        stored.ip, remembered,
+        "a diagnostic must not rewrite the route"
+    );
+    assert!(harness
+        .engine
+        .cached_plan("example.com", 443, true)
+        .is_none());
+}
+/// The learned mode leads the next cold route.
+#[tokio::test]
+async fn a_learned_mode_leads_the_next_cold_route() {
+    let harness = harness(&["example.com"], RoutePolicy::auto());
+    let ip: IpAddr = "203.0.113.12".parse().unwrap();
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec![ip]);
+    harness
+        .prober
+        .working_fake_sni
+        .lock()
+        .insert((ip, Some("www.bing.com".into())));
+
+    let outcome = harness.engine.decide_https("example.com").await;
+    assert_eq!(
+        outcome.plan.expect("the masked route works").mode,
+        TlsMode::FakeSni
+    );
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group cursor"),
+    };
+    let first = cursor.next_plan().await.expect("a plan");
+    assert_eq!(first.mode, TlsMode::FakeSni, "the learned mode must lead");
+}
+/// Learning a mode only moves it to the front of the ladder; it must never
+/// pin the route. A later failure of that mode still has to release the
+/// remaining variants on an address that answered.
+#[tokio::test]
+async fn a_failed_learned_mode_still_runs_the_next_variant() {
+    let harness = harness(
+        &["example.com"],
+        RoutePolicy::new(vec![
+            RouteAttempt::Direct,
+            RouteAttempt::Ech {
+                ech: crate::config::EchSource::Shared,
+            },
+            RouteAttempt::Sni {
+                sni: vec!["www.bing.com".into(), "www.apple.com".into()],
+            },
+        ]),
+    );
+    let ip: IpAddr = "203.0.113.31".parse().unwrap();
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec![ip]);
+
+    // First discovery learns fake SNI with the first name.
+    harness
+        .prober
+        .working_fake_sni
+        .lock()
+        .insert((ip, Some("www.bing.com".into())));
+    let first = harness.engine.decide_https("example.com").await;
+    assert_eq!(
+        first.plan.expect("the first discovery works").mode,
+        TlsMode::FakeSni
+    );
+    assert_eq!(
+        harness
+            .cache
+            .last_good("example.com", 7)
+            .expect("route remembered")
+            .mode,
+        Some(TlsMode::FakeSni)
+    );
+
+    // The learned name is now reset while another rung still works.
+    harness.prober.working_fake_sni.lock().clear();
+    harness
+        .prober
+        .working_fake_sni
+        .lock()
+        .insert((ip, Some("www.apple.com".into())));
+    harness.prober.calls.lock().clear();
+
+    let second = harness.engine.decide_https("example.com").await;
+    let plan = second
+        .plan
+        .expect("a failed learned mode must not pin the route");
+    assert_eq!(plan.mode, TlsMode::FakeSni);
+    assert_eq!(plan.sni.as_deref(), Some("www.apple.com"));
+
+    let calls = harness.prober.calls.lock().clone();
+    assert_eq!(
+        calls.first().map(|call| (call.1, call.2.as_deref())),
+        Some((TlsMode::FakeSni, Some("www.bing.com"))),
+        "the learned mode still leads: {calls:?}"
+    );
+    assert!(
+        calls.iter().any(|(_, mode, sni)| {
+            *mode == TlsMode::FakeSni && sni.as_deref() == Some("www.apple.com")
+        }),
+        "the working fallback rung must still be dialled: {calls:?}"
+    );
+}
+/// A learned ECH mode must not turn a failed HTTPS-RR lookup into a dead end.
+/// The lookup is allowed to fail; the cursor still has to reach the modes
+/// configured after it.
+#[tokio::test]
+async fn a_failed_learned_ech_lookup_still_reaches_the_fallback() {
+    let harness = harness(&["example.com"], RoutePolicy::auto());
+    let ip: IpAddr = "203.0.113.32".parse().unwrap();
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec![ip]);
+    harness.cache.put_last_good(LastGoodEntry {
+        domain: "example.com".into(),
+        ip,
+        source: IpSource::Remote,
+        saved_at: now(),
+        catalog_version: 0,
+        mode: Some(TlsMode::Ech),
+    });
+    harness.prober.working.lock().insert(ip);
+
+    let outcome = harness.engine.decide_https("example.com").await;
+
+    let plan = outcome
+        .plan
+        .expect("a failed ECH lookup must not block the direct fallback");
+    assert_eq!(plan.mode, TlsMode::Direct);
+    let calls = harness.prober.calls.lock().clone();
+    assert_eq!(
+        calls,
+        vec![(ip, TlsMode::Direct, None)],
+        "with no ECHConfig the only dialable fallback is direct: {calls:?}"
+    );
+    assert_eq!(
+        harness.resolver.ech_calls.load(Ordering::SeqCst),
+        1,
+        "the learned ECH lookup must still be attempted"
+    );
+}
+/// A remembered mode is only a hint. When the configuration removes it,
+/// planning must fall back to what is actually configured.
+#[tokio::test]
+async fn a_mode_missing_from_the_config_is_ignored() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    let ip: IpAddr = "203.0.113.33".parse().unwrap();
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec![ip]);
+    harness.cache.put_last_good(LastGoodEntry {
+        domain: "example.com".into(),
+        ip,
+        source: IpSource::Remote,
+        saved_at: now(),
+        catalog_version: 0,
+        mode: Some(TlsMode::FakeSni),
+    });
+    harness.prober.working.lock().insert(ip);
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group cursor"),
+    };
+    while let Some(plan) = cursor.next_plan().await {
+        assert_eq!(
+            plan.mode,
+            TlsMode::Direct,
+            "a stale learned mode must not resurrect a removed route"
+        );
+    }
+}
+/// A timeout after the address answered is transient.
+#[tokio::test]
+async fn a_tcp_timeout_after_an_answer_keeps_the_next_variant() {
+    let harness = harness(
+        &["example.com"],
+        RoutePolicy::new(vec![
+            RouteAttempt::Direct,
+            RouteAttempt::Sni {
+                sni: vec!["www.bing.com".into(), "www.apple.com".into()],
+            },
+        ]),
+    );
+    let ip: IpAddr = "203.0.113.9".parse().unwrap();
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec![ip]);
+    harness
+        .prober
+        .working_fake_sni
+        .lock()
+        .insert((ip, Some("www.apple.com".into())));
+    harness
+        .prober
+        .tcp_dead_names
+        .lock()
+        .push((ip, Some("www.bing.com".into())));
+
+    let outcome = harness.engine.decide_https("example.com").await;
+
+    let plan = outcome
+        .plan
+        .expect("the ladder must continue after the timeout");
+    assert_eq!(plan.mode, TlsMode::FakeSni);
+    assert_eq!(plan.sni.as_deref(), Some("www.apple.com"));
+    let calls = harness.prober.calls.lock().clone();
+    assert_eq!(
+        calls.len(),
+        3,
+        "direct, the timed-out name, then the working one: {calls:?}"
+    );
+}
+/// A TCP-level failure belongs to the address, so it retires every variant.
+#[tokio::test]
+async fn a_tcp_dead_address_is_probed_once_not_once_per_variant() {
+    let harness = harness(&["example.com"], RoutePolicy::auto());
+    let ip: IpAddr = "203.0.113.7".parse().unwrap();
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec![ip]);
+    harness.prober.dead_tcp.lock().insert(ip);
+
+    let outcome = harness.engine.decide_https("example.com").await;
+
+    let calls = harness.prober.calls.lock().clone();
+    assert_eq!(
+        calls.len(),
+        1,
+        "the first TCP verdict must retire the address for every variant: {calls:?}"
+    );
+    assert_eq!(outcome.diagnostics.error, Some(FailureReason::TcpTimeout));
+}
+/// The other half of the same verdict: a stalled handshake proves the address
+/// answered. Retiring it there would drop the direct fallback of a filtered
+/// fake SNI, which is the whole point of the auto route.
+#[tokio::test]
+async fn a_stalled_handshake_keeps_the_other_variants_of_the_address() {
+    let harness = harness(
+        &["example.com"],
+        RoutePolicy::new(vec![
+            RouteAttempt::Sni {
+                sni: vec!["www.bing.com".into()],
+            },
+            RouteAttempt::Direct,
+        ]),
+    );
+    let ip: IpAddr = "203.0.113.8".parse().unwrap();
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec![ip]);
+    harness.prober.working.lock().insert(ip);
+    harness
+        .prober
+        .stalled_tls
+        .lock()
+        .push((ip, TlsMode::FakeSni));
+
+    let outcome = harness.engine.decide_https("example.com").await;
+
+    let plan = outcome
+        .plan
+        .expect("the direct fallback must still be planned");
+    assert_eq!(plan.ip, ip);
+    assert_eq!(plan.mode, TlsMode::Direct);
+    let calls = harness.prober.calls.lock().clone();
+    assert_eq!(
+        calls.len(),
+        2,
+        "both variants of the reachable address must be dialled, got {calls:?}"
+    );
+    assert_eq!(calls[0].1, TlsMode::FakeSni);
+    assert_eq!(calls[1].1, TlsMode::Direct);
+}
+#[tokio::test]
+async fn doh_is_used_after_initial_candidates_fail() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec!["1.1.1.1".parse().unwrap()]);
+    harness
+        .prober
+        .working
+        .lock()
+        .insert("9.9.9.9".parse().unwrap());
+    harness.resolver.answers.lock().push_back(Ok(DohResolution {
+        ips: vec!["9.9.9.9".parse().unwrap()],
+        source: DohSource::Primary,
+        endpoint: "primary".into(),
+        stale: false,
+        ttl: 60,
+        fallback_used: false,
+    }));
+    let outcome = harness.engine.decide_https("example.com").await;
+    let plan = outcome.plan.unwrap();
+    assert_eq!(plan.ip.to_string(), "9.9.9.9");
+    assert_eq!(outcome.diagnostics.ip_source, Some(IpSource::Doh));
+    assert_eq!(outcome.diagnostics.doh_source, Some(DohSource::Primary));
+}
+/// A catalog entry may legally fill the whole candidate cap. If every one of
+/// those addresses is black-holed, DoH must still get a chance: otherwise a
+/// full (but stale or poisoned) catalog permanently disables the fallback.
+#[tokio::test]
+async fn doh_is_used_when_the_catalog_fills_the_candidate_cap() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    *harness.remote.catalog.lock() = true;
+    let dead: Vec<IpAddr> = (1..=8)
+        .map(|last| format!("203.0.113.{last}").parse().unwrap())
+        .collect();
+    *harness.remote.ips.lock() = Some(dead.clone());
+    harness
+        .prober
+        .working
+        .lock()
+        .insert("9.9.9.9".parse().unwrap());
+    harness.resolver.answers.lock().push_back(Ok(DohResolution {
+        ips: vec!["9.9.9.9".parse().unwrap()],
+        source: DohSource::Primary,
+        endpoint: "primary".into(),
+        stale: false,
+        ttl: 60,
+        fallback_used: false,
+    }));
+
+    let outcome = harness.engine.decide_https("example.com").await;
+    assert_eq!(
+        harness.resolver.doh_calls.load(Ordering::SeqCst),
+        1,
+        "the full catalog must not suppress the DoH fallback"
+    );
+    let plan = outcome
+        .plan
+        .expect("the working DoH address must be used after the catalog is exhausted");
+    assert_eq!(plan.ip.to_string(), "9.9.9.9");
+    assert_eq!(outcome.diagnostics.ip_source, Some(IpSource::Doh));
+    assert_eq!(outcome.diagnostics.doh_source, Some(DohSource::Primary));
+    let calls = harness.prober.calls.lock();
+    assert_eq!(
+        calls.len(),
+        dead.len() + 1,
+        "each catalog address must be attempted before the DoH address: {calls:?}"
+    );
+    assert!(
+        calls[..dead.len()]
+            .iter()
+            .all(|(ip, _, _)| dead.contains(ip)),
+        "the catalog addresses must be exhausted first: {calls:?}"
+    );
+    let doh_ip: IpAddr = "9.9.9.9".parse().unwrap();
+    assert_eq!(calls[dead.len()].0, doh_ip);
+}
+/// A full catalog must not truncate a multi-address DoH answer to a single
+/// fallback: if the first DoH address is also black-holed, the next one has to
+/// be tried too.
+#[tokio::test]
+async fn every_doh_address_is_tried_after_a_full_catalog_fails() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    *harness.remote.catalog.lock() = true;
+    let dead: Vec<IpAddr> = (1..=8)
+        .map(|last| format!("203.0.113.{last}").parse().unwrap())
+        .collect();
+    *harness.remote.ips.lock() = Some(dead);
+    let first_doh: IpAddr = "9.9.9.9".parse().unwrap();
+    let working_doh: IpAddr = "8.8.8.8".parse().unwrap();
+    harness.prober.working.lock().insert(working_doh);
+    harness.resolver.answers.lock().push_back(Ok(DohResolution {
+        ips: vec![first_doh, working_doh],
+        source: DohSource::Primary,
+        endpoint: "primary".into(),
+        stale: false,
+        ttl: 60,
+        fallback_used: false,
+    }));
+
+    let outcome = harness.engine.decide_https("example.com").await;
+    let plan = outcome.plan.expect("the second DoH address must be tried");
+    assert_eq!(plan.ip, working_doh);
+    let calls = harness.prober.calls.lock();
+    assert_eq!(calls.len(), 10, "eight catalog + two DoH probes: {calls:?}");
+    assert_eq!(calls[8].0, first_doh);
+    assert_eq!(calls[9].0, working_doh);
+}
+/// The fallback must not depend on the configured cap or on the catalog
+/// having fewer addresses than the cap. Exercise every legal combination:
+/// a catalog with 0..=8 addresses and `maxCandidatesPerDomain` 1..=8.
+#[tokio::test]
+async fn doh_fallback_works_for_every_catalog_and_cap_combination() {
+    let doh_ip: IpAddr = "9.9.9.9".parse().unwrap();
+    for max in 1..=8usize {
+        for catalog_len in 0..=8usize {
+            let harness = harness(&["example.com"], RoutePolicy::direct());
+            harness
+                .engine
+                .config
+                .mutate(|config| {
+                    config.advanced.max_candidates_per_domain = max;
+                    Ok(())
+                })
+                .unwrap();
+            *harness.remote.catalog.lock() = true;
+            let dead: Vec<IpAddr> = (1..=catalog_len)
+                .map(|last| format!("203.0.113.{last}").parse().unwrap())
+                .collect();
+            *harness.remote.ips.lock() = Some(dead);
+            harness.prober.working.lock().insert(doh_ip);
+            harness.resolver.answers.lock().push_back(Ok(DohResolution {
+                ips: vec![doh_ip],
+                source: DohSource::Primary,
+                endpoint: "primary".into(),
+                stale: false,
+                ttl: 60,
+                fallback_used: false,
+            }));
+
+            let outcome = harness.engine.decide_https("example.com").await;
+            let plan = outcome.plan.unwrap_or_else(|| {
+                panic!("max={max} catalog_len={catalog_len}: DoH address was not used")
+            });
+            assert_eq!(
+                plan.ip, doh_ip,
+                "max={max} catalog_len={catalog_len}: wrong winning address"
+            );
+            assert_eq!(
+                harness.resolver.doh_calls.load(Ordering::SeqCst),
+                1,
+                "max={max} catalog_len={catalog_len}: DoH must be queried exactly once"
+            );
+            let calls = harness.prober.calls.lock();
+            assert_eq!(
+                calls.len(),
+                catalog_len.min(max) + 1,
+                "max={max} catalog_len={catalog_len}: every initial candidate and \
+                 then the DoH address must be probed: {calls:?}"
+            );
+            assert_eq!(
+                calls.last().map(|call| call.0),
+                Some(doh_ip),
+                "max={max} catalog_len={catalog_len}: DoH must be the last attempt"
+            );
+        }
+    }
+}
+/// DoH is a fallback, not an unconditional second source: a healthy catalog
+/// address must satisfy the route without a lookup, even when the list is full.
+#[tokio::test]
+async fn a_working_full_catalog_does_not_query_doh() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    *harness.remote.catalog.lock() = true;
+    let ips: Vec<IpAddr> = (1..=8)
+        .map(|last| format!("203.0.113.{last}").parse().unwrap())
+        .collect();
+    let working = ips[2];
+    *harness.remote.ips.lock() = Some(ips.clone());
+    harness.prober.working.lock().insert(working);
+
+    let outcome = harness.engine.decide_https("example.com").await;
+    assert_eq!(outcome.plan.unwrap().ip, working);
+    assert_eq!(
+        harness.resolver.doh_calls.load(Ordering::SeqCst),
+        0,
+        "a working catalog address must not trigger an unnecessary lookup"
+    );
+}
+#[tokio::test]
+async fn skip_once_prefers_new_remote_ip() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec!["8.8.8.8".parse().unwrap()]);
+    harness.cache.put_last_good(LastGoodEntry {
+        domain: "example.com".into(),
+        ip: "1.1.1.1".parse().unwrap(),
+        source: IpSource::Remote,
+        saved_at: now(),
+        catalog_version: 1,
+        mode: None,
+    });
+    harness.cache.mark_skip_once(["example.com"]);
+    harness
+        .prober
+        .working
+        .lock()
+        .insert("1.1.1.1".parse().unwrap());
+    harness
+        .prober
+        .working
+        .lock()
+        .insert("8.8.8.8".parse().unwrap());
+    let outcome = harness.engine.decide_https("example.com").await;
+    assert_eq!(outcome.plan.unwrap().ip.to_string(), "8.8.8.8");
+    assert!(!harness.cache.has_skip_once("example.com"));
+}
+#[tokio::test]
+async fn skip_once_is_consumed_by_the_first_planner_not_by_construction() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec!["8.8.8.8".parse().unwrap()]);
+    harness.cache.put_last_good(LastGoodEntry {
+        domain: "example.com".into(),
+        ip: "1.1.1.1".parse().unwrap(),
+        source: IpSource::Remote,
+        saved_at: now(),
+        catalog_version: 1,
+        mode: None,
+    });
+    harness.cache.mark_skip_once(["example.com"]);
+
+    let follower = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    assert!(follower.skip_once());
+    assert!(
+        harness.cache.has_skip_once("example.com"),
+        "constructing a follower/preconnect cursor must not consume the hint"
+    );
+    drop(follower);
+
+    let mut leader = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    assert!(harness.cache.has_skip_once("example.com"));
+    let plan = leader.next_plan().await.expect("a remote plan");
+    assert_eq!(plan.ip.to_string(), "8.8.8.8");
+    assert!(
+        !harness.cache.has_skip_once("example.com"),
+        "the first cursor that actually plans must consume the one-shot hint"
+    );
+}
+#[tokio::test]
+async fn auto_interleaves_the_accelerated_route_after_direct() {
+    // Even when direct works, the accelerated route must be the very next
+    // plan so the connection race can pick the faster one.
+    let harness = harness(&["example.com"], RoutePolicy::auto());
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec!["1.1.1.1".parse().unwrap()]);
+    let ip: IpAddr = "1.1.1.1".parse().unwrap();
+    harness
+        .prober
+        .working_fake_sni
+        .lock()
+        .insert((ip, Some("www.bing.com".into())));
+    match harness.engine.route("example.com", 443, true) {
+        Route::Group(mut cursor) => {
+            let first = cursor.next_plan().await.unwrap();
+            assert_eq!(first.mode, TlsMode::Direct);
+            let second = cursor.next_plan().await.unwrap();
+            assert_eq!(second.mode, TlsMode::FakeSni);
+            assert_eq!(second.ip, ip);
+            assert_eq!(
+                second.sni, None,
+                "the global ladder starts with a ClientHello that carries no SNI"
+            );
+            let third = cursor.next_plan().await.unwrap();
+            assert_eq!(third.sni.as_deref(), Some("example.com."));
+            let fourth = cursor.next_plan().await.unwrap();
+            assert_eq!(fourth.sni.as_deref(), Some("www.bing.com"));
+        }
+        _ => panic!("expected a group cursor"),
+    }
+}
+#[tokio::test]
+async fn auto_falls_back_to_fake_sni_and_caches_it() {
+    let harness = harness(&["example.com"], RoutePolicy::auto());
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec!["1.1.1.1".parse().unwrap()]);
+    let ip: IpAddr = "1.1.1.1".parse().unwrap();
+    harness
+        .prober
+        .working_fake_sni
+        .lock()
+        .insert((ip, Some("www.bing.com".into())));
+    let outcome = harness.engine.decide_https("example.com").await;
+    let plan = outcome.plan.expect("fake SNI should succeed");
+    assert_eq!(plan.mode, TlsMode::FakeSni);
+    assert_eq!(plan.sni.as_deref(), Some("www.bing.com"));
+    let cached = harness
+        .cache
+        .sni("test", "example.com", &network_id())
+        .expect("winning SNI should be cached");
+    assert_eq!(cached.sni.as_deref(), Some("www.bing.com"));
+}
+#[tokio::test]
+async fn every_configured_variant_is_planned_for_a_catalog_address() {
+    // Pruning an address after a TCP failure belongs to the race gate, which
+    // sees the TCP handshake while the dial is still in flight. The cursor only
+    // enumerates variants: it cannot observe an attempt that has not reported
+    // back yet, and the old skip-set here was always applied after the whole
+    // variant list had been handed to the race. See
+    // `proxy::gate::tests::a_tcp_failure_retires_the_address_and_its_queue`.
+    let harness = harness(
+        &["example.com"],
+        RoutePolicy::new(vec![
+            RouteAttempt::Sni {
+                sni: vec!["www.bing.com".into(), "www.apple.com".into()],
+            },
+            RouteAttempt::Direct,
+        ]),
+    );
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec!["1.1.1.1".parse().unwrap()]);
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group cursor"),
+    };
+    let mut modes = Vec::new();
+    while let Some(plan) = cursor.next_plan().await {
+        modes.push(plan.mode);
+    }
+    assert_eq!(
+        modes,
+        vec![TlsMode::FakeSni, TlsMode::FakeSni, TlsMode::Direct],
+        "the cursor must enumerate every variant; the gate decides what dials"
+    );
+}
+#[tokio::test]
+async fn a_timed_out_fake_sni_still_allows_the_direct_fallback() {
+    // A TLS handshake can be blocked for one fake SNI while the same address
+    // answers the real SNI. Marking the whole address dead after that timeout
+    // skipped the configured direct fallback and reported a total failure even
+    // though direct would have worked.
+    let harness = harness(&["example.com"], RoutePolicy::sni(Vec::new()));
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec!["1.1.1.1".parse().unwrap()]);
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group cursor"),
+    };
+    // Every rung of the ladder fails after TCP came up. The collected names
+    // also pin the ladder: no SNI, the domain's root-dot name, then the
+    // configured name.
+    let mut dialled = Vec::new();
+    let mut address = None;
+    loop {
+        let plan = cursor
+            .next_plan()
+            .await
+            .expect("the direct fallback for the same address must still be planned");
+        if plan.mode == TlsMode::Direct {
+            assert_eq!(Some(plan.ip), address);
+            break;
+        }
+        if address.is_none() {
+            address = Some(plan.ip);
+        }
+        dialled.push(plan.sni.clone());
+        cursor.note_failure(
+            &plan,
+            FailureReason::TlsTimeout,
+            "TLS handshake with 1.1.1.1:443 timed out".into(),
+            None,
+        );
+    }
+    assert_eq!(
+        dialled,
+        vec![
+            None,
+            Some("example.com.".to_string()),
+            Some("www.bing.com".to_string())
+        ],
+        "no SNI, then the domain's root-dot name, then the configured name"
+    );
+}
+/// A no-SNI handshake is a learned route like any other. If `cached_plan` did
+/// not accept it, every later connection would re-walk the whole ladder even
+/// though the first rung already works.
+#[tokio::test]
+async fn a_learned_no_sni_route_is_reused_from_the_plan_cache() {
+    let harness = harness(&["example.com"], RoutePolicy::sni(Vec::new()));
+    *harness.remote.catalog.lock() = true;
+    let ip: IpAddr = "1.1.1.1".parse().unwrap();
+    *harness.remote.ips.lock() = Some(vec![ip]);
+    harness.prober.working_fake_sni.lock().insert((ip, None));
+
+    let outcome = harness.engine.decide_https("example.com").await;
+    let plan = outcome.plan.expect("the no-SNI rung must work");
+    assert_eq!(plan.mode, TlsMode::FakeSni);
+    assert_eq!(plan.sni, None);
+
+    let cached = harness
+        .engine
+        .cached_plan("example.com", 443, true)
+        .expect("a learned no-SNI route must stay in the plan cache");
+    assert_eq!(cached.sni, None);
+    assert_eq!(cached.ip, ip);
+
+    // The root-dot rung is a ladder entry too, so a route that only works with
+    // it must be reusable instead of re-walking the ladder every connection.
+    let dotted = ConnectPlan {
+        sni: Some("example.com.".to_string()),
+        ..(*plan).clone()
+    };
+    harness.engine.remember_plan_arc(Arc::new(dotted));
+    let cached = harness
+        .engine
+        .cached_plan("example.com", 443, true)
+        .expect("the root-dot name must be accepted by the plan cache");
+    assert_eq!(cached.sni.as_deref(), Some("example.com."));
+}
+/// A name whose certificate cannot cover the domain is wrong for that domain on
+/// every address, so redialling it on the next cold connection is pure waste.
+#[tokio::test]
+async fn a_certificate_mismatch_retires_the_name_for_that_domain() {
+    let harness = harness(&["example.com", "other.test"], RoutePolicy::sni(Vec::new()));
+    *harness.remote.catalog.lock() = true;
+    let ip: IpAddr = "1.1.1.1".parse().unwrap();
+    *harness.remote.ips.lock() = Some(vec![ip]);
+    // The no-SNI handshake gets a foreign certificate.
+    harness.prober.bad_cert.lock().push((ip, None));
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group cursor"),
+    };
+    let first = cursor.next_plan().await.expect("a fake-SNI plan");
+    assert_eq!(first.sni, None);
+    cursor.note_failure(
+        &first,
+        FailureReason::CertInvalid,
+        "foreign cert".into(),
+        None,
+    );
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group cursor"),
+    };
+    let next = cursor.next_plan().await.expect("a fake-SNI plan");
+    assert_eq!(
+        next.sni.as_deref(),
+        Some("example.com."),
+        "the rejected name must not be dialled again"
+    );
+
+    // The rejection is per domain: another host keeps the full ladder.
+    let mut cursor = match harness.engine.route("other.test", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group cursor"),
+    };
+    let other = cursor.next_plan().await.expect("a fake-SNI plan");
+    assert_eq!(other.sni, None);
+
+    // A success (a concurrent attempt on another edge, a changed certificate)
+    // puts the name back without waiting for the TTL.
+    harness.engine.clear_sni_rejection("example.com", None);
+    assert!(!harness.engine.sni_rejected("example.com", None));
+}
+/// Only a certificate mismatch is a verdict about the name. A reset or a stalled
+/// handshake may be about the address, so the name keeps its turn.
+#[tokio::test]
+async fn a_handshake_failure_keeps_the_name_in_the_sweep() {
+    let harness = harness(&["example.com"], RoutePolicy::sni(Vec::new()));
+    *harness.remote.catalog.lock() = true;
+    let ip: IpAddr = "1.1.1.1".parse().unwrap();
+    *harness.remote.ips.lock() = Some(vec![ip]);
+    harness
+        .prober
+        .stalled_tls
+        .lock()
+        .push((ip, TlsMode::FakeSni));
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group cursor"),
+    };
+    let first = cursor.next_plan().await.expect("a fake-SNI plan");
+    cursor.note_failure(
+        &first,
+        FailureReason::TlsTimeout,
+        "handshake stalled".into(),
+        None,
+    );
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group cursor"),
+    };
+    let next = cursor.next_plan().await.expect("a fake-SNI plan");
+    assert_eq!(
+        next.sni, None,
+        "a stalled handshake must not retire the name"
+    );
+}
+/// A long configured list is not a longer sweep: three names is the budget.
+#[tokio::test]
+async fn the_sni_sweep_stops_at_three_names() {
+    let route = RoutePolicy::sni(vec![
+        "a.example".into(),
+        "b.example".into(),
+        "c.example".into(),
+        "d.example".into(),
+    ]);
+    let harness = harness(&["example.com"], route);
+    *harness.remote.catalog.lock() = true;
+    let ip: IpAddr = "1.1.1.1".parse().unwrap();
+    *harness.remote.ips.lock() = Some(vec![ip]);
+    harness.prober.bad_cert.lock().push((ip, None));
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group cursor"),
+    };
+    let mut dialled = Vec::new();
+    while let Some(plan) = cursor.next_plan().await {
+        if plan.mode != TlsMode::FakeSni {
+            break;
+        }
+        dialled.push(plan.sni.clone().unwrap_or_default());
+    }
+    assert_eq!(dialled, vec!["a.example", "b.example", "c.example"]);
+}
+/// An explicit list is dialled exactly as written, including an empty entry
+/// first. The old code sorted "no SNI" to the end, which silently reversed the
+/// order the user configured.
+#[tokio::test]
+async fn an_explicit_sni_list_keeps_the_written_order() {
+    let route = RoutePolicy::sni(vec![
+        String::new(),
+        "example.com.".into(),
+        "www.bing.com".into(),
+    ]);
+    let harness = harness(&["example.com"], route);
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec!["1.1.1.1".parse().unwrap()]);
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group cursor"),
+    };
+    let first = cursor.next_plan().await.expect("a fake-SNI plan");
+    assert_eq!(first.sni, None);
+    let second = cursor.next_plan().await.expect("a fake-SNI plan");
+    assert_eq!(second.sni.as_deref(), Some("example.com."));
+}
+/// A rejected name is out only for the TTL: a changed certificate or a new CDN
+/// edge must recover without restarting the app.
+#[tokio::test]
+async fn a_rejected_sni_name_returns_after_the_ttl() {
+    let harness = harness(&["example.com"], RoutePolicy::sni(Vec::new()));
+    *harness.remote.catalog.lock() = true;
+    let ip: IpAddr = "1.1.1.1".parse().unwrap();
+    *harness.remote.ips.lock() = Some(vec![ip]);
+    harness.prober.bad_cert.lock().push((ip, None));
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group cursor"),
+    };
+    let first = cursor.next_plan().await.expect("a fake-SNI plan");
+    cursor.note_failure(
+        &first,
+        FailureReason::CertInvalid,
+        "foreign cert".into(),
+        None,
+    );
+    assert!(harness.engine.sni_rejected("example.com", None));
+
+    {
+        let mut rejected = harness.engine.sni_rejections.write();
+        for by_name in rejected.values_mut() {
+            for at in by_name.values_mut() {
+                *at = Instant::now()
+                    - crate::decision::engine::SNI_REJECTION_TTL
+                    - Duration::from_secs(1);
+            }
+        }
+    }
+    assert!(
+        !harness.engine.sni_rejected("example.com", None),
+        "the rejection must expire on its own"
+    );
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group cursor"),
+    };
+    let next = cursor.next_plan().await.expect("a fake-SNI plan");
+    assert_eq!(next.sni, None, "the name is dialled again after the TTL");
+}
+/// Learning belongs to the network it was made on: a different path may behave
+/// completely differently, so the whole table is forgotten.
+#[tokio::test]
+async fn a_network_change_forgets_rejected_sni_names() {
+    let harness = harness(&["example.com"], RoutePolicy::sni(Vec::new()));
+    harness
+        .engine
+        .note_sni_rejection("example.com", Some("www.bing.com".into()));
+    assert!(harness
+        .engine
+        .sni_rejected("example.com", Some("www.bing.com")));
+
+    harness.engine.on_network_change();
+    assert!(!harness
+        .engine
+        .sni_rejected("example.com", Some("www.bing.com")));
+}
+/// When every name is out, the route has no fake-SNI attempt left: it must fall
+/// straight through to the next configured mode instead of dialling nothing.
+#[tokio::test]
+async fn a_fully_rejected_sweep_plans_no_fake_sni_attempt() {
+    let harness = harness(
+        &["example.com"],
+        RoutePolicy::sni(vec!["www.bing.com".into()]),
+    );
+    *harness.remote.catalog.lock() = true;
+    let ip: IpAddr = "1.1.1.1".parse().unwrap();
+    *harness.remote.ips.lock() = Some(vec![ip]);
+    harness
+        .prober
+        .bad_cert
+        .lock()
+        .push((ip, Some("www.bing.com".into())));
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group cursor"),
+    };
+    let first = cursor.next_plan().await.expect("a fake-SNI plan");
+    assert_eq!(first.mode, TlsMode::FakeSni);
+    cursor.note_failure(
+        &first,
+        FailureReason::CertInvalid,
+        "foreign cert".into(),
+        None,
+    );
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group cursor"),
+    };
+    let next = cursor.next_plan().await.expect("the direct fallback");
+    assert_eq!(
+        next.mode,
+        TlsMode::Direct,
+        "an empty sweep must be skipped, not planned"
+    );
+}
+/// The cap drops configured names from the tail, never the name this network
+/// already proved.
+#[tokio::test]
+async fn the_cap_keeps_the_learned_name() {
+    let route = RoutePolicy::sni(vec![
+        "a.example".into(),
+        "b.example".into(),
+        "c.example".into(),
+        "d.example".into(),
+    ]);
+    let harness = harness(&["example.com"], route);
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec!["1.1.1.1".parse().unwrap()]);
+    harness.cache.put_sni(crate::cache::CachedSni {
+        group: "test".into(),
+        domain: "example.com".into(),
+        network_id: network_id(),
+        sni: Some("d.example".into()),
+        saved_at: now(),
+    });
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group cursor"),
+    };
+    let mut dialled = Vec::new();
+    while let Some(plan) = cursor.next_plan().await {
+        if plan.mode != TlsMode::FakeSni {
+            break;
+        }
+        dialled.push(plan.sni.unwrap_or_default());
+    }
+    assert_eq!(
+        dialled,
+        vec!["d.example", "a.example", "b.example"],
+        "the learned name leads and the tail is what the cap drops"
+    );
+}
+/// A rejection says "do not spend another handshake", not "throw the proven
+/// route away": the cached plan points at an address that already answered.
+#[tokio::test]
+async fn a_rejection_keeps_the_learned_plan() {
+    let harness = harness(&["example.com"], RoutePolicy::sni(Vec::new()));
+    *harness.remote.catalog.lock() = true;
+    let ip: IpAddr = "1.1.1.1".parse().unwrap();
+    *harness.remote.ips.lock() = Some(vec![ip]);
+    harness.prober.working_fake_sni.lock().insert((ip, None));
+
+    let outcome = harness.engine.decide_https("example.com").await;
+    assert!(outcome.plan.is_some());
+    assert!(harness
+        .engine
+        .cached_plan("example.com", 443, true)
+        .is_some());
+
+    harness.engine.note_sni_rejection("example.com", None);
+    assert!(
+        harness
+            .engine
+            .cached_plan("example.com", 443, true)
+            .is_some(),
+        "the proven route must survive a rejection recorded elsewhere"
+    );
+}
+/// A direct handshake that fails certificate validation says nothing about the
+/// no-SNI rung, even though both have `sni = None`.
+#[tokio::test]
+async fn a_direct_certificate_failure_does_not_reject_the_no_sni_rung() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    *harness.remote.catalog.lock() = true;
+    let ip: IpAddr = "1.1.1.1".parse().unwrap();
+    *harness.remote.ips.lock() = Some(vec![ip]);
+    harness.prober.bad_cert.lock().push((ip, None));
+
+    let outcome = harness.engine.decide_https("example.com").await;
+    assert_eq!(outcome.diagnostics.error, Some(FailureReason::CertInvalid));
+    assert!(
+        !harness.engine.sni_rejected("example.com", None),
+        "only a fake-SNI attempt may reject a name"
+    );
+}
+#[tokio::test]
+async fn failure_returns_reasons_and_attempts() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec!["1.1.1.1".parse().unwrap()]);
+    let outcome = harness.engine.decide_https("example.com").await;
+    assert!(outcome.plan.is_none());
+    assert_eq!(outcome.diagnostics.state, State::Failed);
+    assert_eq!(outcome.diagnostics.attempts.len(), 1);
+    assert_eq!(
+        outcome.diagnostics.attempts[0].error,
+        Some(FailureReason::TlsReset)
+    );
+}
+/// A total failure must be published only after the racing attempts reported
+/// back.
+///
+/// The plan list runs out long before the in-flight connections do. Publishing
+/// the failure at that moment computed the aggregate reason from an empty
+/// attempt history, so every real timeout was reported as "no candidate
+/// address was available" and the attempt trace stayed empty.
+#[tokio::test]
+async fn a_failure_is_published_only_after_the_attempts_reported_back() {
+    let h = harness(&["example.com"], RoutePolicy::direct());
+    *h.remote.catalog.lock() = true;
+    *h.remote.ips.lock() = Some(vec!["1.1.1.1".parse().unwrap()]);
+
+    let mut cursor = match h.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    let plan = cursor.next_plan().await.expect("a direct plan");
+
+    // The plan list is exhausted while the connection is still in flight.
+    assert!(
+        cursor.next_plan().await.is_none(),
+        "the cursor must run out of plans"
+    );
+    let published = h
+        .engine
+        .status
+        .get("example.com")
+        .expect("the cursor publishes a checking state");
+    assert!(
+        published.error.is_none(),
+        "an exhausted plan list must not publish a failure: the attempts that \
+         explain it have not reported back yet, so the reason would be a guess \
+         (got {:?})",
+        published.error
+    );
+
+    // Now the connection fails.
+    cursor.note_failure(&plan, FailureReason::TcpTimeout, "timed out".into(), None);
+
+    let outcome = cursor.outcome().expect("a failure outcome");
+    assert_eq!(
+        outcome.diagnostics.error,
+        Some(FailureReason::TcpTimeout),
+        "the published reason must be the real one, not a guess made before \
+         the attempts reported back"
+    );
+    assert_eq!(
+        outcome.diagnostics.attempts.len(),
+        1,
+        "the attempt trace must reach the diagnostics: {:?}",
+        outcome.diagnostics.attempts
+    );
+    assert_eq!(outcome.diagnostics.attempts[0].ip, plan.ip);
+    assert_eq!(
+        outcome.diagnostics.attempts[0].error,
+        Some(FailureReason::TcpTimeout)
+    );
+}
+/// The same rule applies to the pool and raw races: the reason must be the
+/// error of the attempt that actually failed, never "no candidate".
+#[tokio::test]
+async fn an_exhausted_cursor_reports_the_last_attempt_error() {
+    let h = harness(&["example.com"], RoutePolicy::direct());
+    *h.remote.catalog.lock() = true;
+    let addresses: Vec<IpAddr> = vec!["1.1.1.1".parse().unwrap(), "2.2.2.2".parse().unwrap()];
+    *h.remote.ips.lock() = Some(addresses.clone());
+
+    let mut cursor = match h.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    let mut plans = Vec::new();
+    while let Some(plan) = cursor.next_plan().await {
+        plans.push(plan);
+    }
+    assert_eq!(plans.len(), addresses.len());
+    for plan in &plans {
+        cursor.note_failure(plan, FailureReason::TcpTimeout, "timed out".into(), None);
+    }
+
+    let outcome = cursor.outcome().expect("a failure outcome");
+    assert_eq!(outcome.diagnostics.error, Some(FailureReason::TcpTimeout));
+    assert_eq!(
+        outcome.diagnostics.attempts.len(),
+        addresses.len(),
+        "every candidate that was tried must appear in the trace"
+    );
+    for address in &addresses {
+        assert!(
+            outcome
+                .diagnostics
+                .attempts
+                .iter()
+                .any(|attempt| attempt.ip == *address),
+            "the trace must name {address}: {:?}",
+            outcome.diagnostics.attempts
+        );
+    }
+}
