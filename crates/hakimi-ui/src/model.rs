@@ -110,8 +110,8 @@ pub(crate) fn format_route(route: &RoutePolicy) -> String {
             RouteAttempt::Ech {
                 ech: EchSource::Shared,
             } => "ech".to_string(),
-            RouteAttempt::Sni { sni } if sni.is_empty() => "sni".to_string(),
-            RouteAttempt::Sni { sni } => format!("sni:{}", sni.join(",")),
+            RouteAttempt::Sni { sni, .. } if sni.is_empty() => "sni".to_string(),
+            RouteAttempt::Sni { sni, .. } => format!("sni:{}", sni.join(",")),
         })
         .collect::<Vec<_>>()
         .join("+")
@@ -142,7 +142,10 @@ pub(crate) fn parse_route(spec: &str) -> Result<RoutePolicy> {
                 ech: EchSource::Own,
             }
         } else if part.eq_ignore_ascii_case("sni") {
-            RouteAttempt::Sni { sni: Vec::new() }
+            RouteAttempt::Sni {
+                sni: Vec::new(),
+                verify: VerifyMode::Real,
+            }
         } else if let Some(hosts) = part.strip_prefix("sni:") {
             let hosts = hosts
                 .split(',')
@@ -154,7 +157,10 @@ pub(crate) fn parse_route(spec: &str) -> Result<RoutePolicy> {
                         .map(|host| host.to_ascii_lowercase())
                 })
                 .collect::<Result<Vec<_>>>()?;
-            RouteAttempt::Sni { sni: hosts }
+            RouteAttempt::Sni {
+                sni: hosts,
+                verify: VerifyMode::Real,
+            }
         } else {
             bail!("无法识别的线路 `{part}`");
         };
@@ -827,6 +833,9 @@ impl UserIpProbe {
             "tcp_unreachable" => "不可达".to_string(),
             "tls_reset" => "重置".to_string(),
             "cert_invalid" => "证书不符".to_string(),
+            "cert_unverifiable" => "证书无法判定".to_string(),
+            "cert_intercepted" => "证书被劫持".to_string(),
+            "ech_profile_mismatch" => "ECH 配置不适用".to_string(),
             "not_routed" => "未启用线路".to_string(),
             other => other.to_string(),
         }

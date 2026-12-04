@@ -2,8 +2,8 @@
 
 mod benches;
 mod common;
+mod freeze;
 mod plan_cache;
-mod recheck;
 mod routing;
 mod score;
 mod status;

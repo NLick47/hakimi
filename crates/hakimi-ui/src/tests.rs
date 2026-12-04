@@ -82,26 +82,27 @@ fn the_site_verify_mode_is_stored_on_the_group() {
     );
     site.verify = 1;
     let group = build_group(&config, &site).unwrap();
-    assert_eq!(group.verify, VerifyMode::Sni);
+    assert_eq!(group.masked_verify(), VerifyMode::Sni);
 }
 
 #[test]
 fn editing_a_site_keeps_its_verify_mode() {
     let mut config = AppConfig::default();
-    config.groups.push(GroupConfig {
+    let mut kept = GroupConfig {
         id: "kept".into(),
         name: "Kept".into(),
         domains: vec![DomainRule::new("a.example")],
         enabled: true,
         homepage: None,
         default_route: RoutePolicy::auto(),
-        verify: VerifyMode::Off,
         hidden: false,
-    });
+    };
+    kept.set_verify(VerifyMode::Off);
+    config.groups.push(kept);
     let mut site = draft_with("kept", false, vec![row("a.example", 0)], 0);
     site.verify = 2;
     let group = build_group(&config, &site).unwrap();
-    assert_eq!(group.verify, VerifyMode::Off);
+    assert_eq!(group.masked_verify(), VerifyMode::Off);
 }
 
 #[test]
@@ -114,7 +115,6 @@ fn editing_a_hidden_site_keeps_it_hidden() {
         enabled: false,
         homepage: None,
         default_route: RoutePolicy::auto(),
-        verify: VerifyMode::Real,
         hidden: true,
     });
     let site = draft_with("kept", false, vec![row("a.example", 0)], 0);
@@ -448,7 +448,8 @@ fn sni_hostnames_are_normalized() {
     assert_eq!(
         route.attempts[0],
         RouteAttempt::Sni {
-            sni: vec!["www.baidu.com".into()]
+            sni: vec!["www.baidu.com".into()],
+            verify: VerifyMode::Real,
         }
     );
 }

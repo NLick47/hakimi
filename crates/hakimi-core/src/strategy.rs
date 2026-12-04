@@ -122,7 +122,15 @@ pub enum FailureReason {
     /// The address could not be reached at the IP layer (no route, network down).
     TcpUnreachable,
     TlsReset,
+    /// The origin's own certificate does not cover the requested name.
     CertInvalid,
+    /// The certificate could not be attributed: expired, unknown issuer, or no
+    /// subject name to compare. No evidence, so nothing may be retired.
+    CertUnverifiable,
+    /// A certificate naming unrelated hosts answered instead of the origin.
+    CertIntercepted,
+    /// The ECH profile's `public_name` is not covered by the certificate.
+    EchProfileMismatch,
     EchUnavailable,
     SniRejected,
     CaUntrusted,
@@ -148,6 +156,9 @@ impl FailureReason {
             Self::TcpUnreachable => "tcp_unreachable",
             Self::TlsReset => "tls_reset",
             Self::CertInvalid => "cert_invalid",
+            Self::CertUnverifiable => "cert_unverifiable",
+            Self::CertIntercepted => "cert_intercepted",
+            Self::EchProfileMismatch => "ech_profile_mismatch",
             Self::EchUnavailable => "ech_unavailable",
             Self::SniRejected => "sni_rejected",
             Self::CaUntrusted => "ca_untrusted",
@@ -190,6 +201,15 @@ impl FailureReason {
             }
             Self::CertInvalid => {
                 "The server certificate did not match the real domain. Do not disable verification; try direct or ECH."
+            }
+            Self::CertIntercepted => {
+                "A third party answered with its own certificate instead of the origin. This is interception, not a property of the route; retry later."
+            }
+            Self::CertUnverifiable => {
+                "The server's certificate could not be attributed (expired, unknown issuer, or no subject names). Nothing was retired; retry later or check the origin's certificate."
+            }
+            Self::EchProfileMismatch => {
+                "This ECH profile's public name is not covered by the origin's certificate. The profile does not apply to this site."
             }
             Self::EchUnavailable => {
                 "No usable ECHConfig was found in the HTTPS RR. Use auto/SNI or lock a different strategy."
@@ -234,6 +254,21 @@ impl FailureReason {
             self,
             Self::TcpTimeout | Self::TcpUnreachable | Self::TcpRefused
         )
+    }
+
+    /// A profile verdict describes one optional variant, so the aggregate reason prefers any other verdict.
+    pub fn is_profile_level(self) -> bool {
+        matches!(self, Self::EchProfileMismatch | Self::EchUnavailable)
+    }
+
+    pub fn rank(self) -> u8 {
+        if self.is_ip_level() || matches!(self, Self::TlsTimeout | Self::TlsReset | Self::TlsError) {
+            3
+        } else if self.is_profile_level() {
+            1
+        } else {
+            2
+        }
     }
 }
 

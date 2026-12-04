@@ -43,7 +43,7 @@ use tower_service::Service;
 use crate::config::AppConfig;
 use crate::decision::{ConnectPlan, DecisionEngine, Route, RouteCursor};
 use crate::domain::DomainMatcher;
-use crate::ip_tester::{tcp_phase_budget, tls_phase_budget, TlsContext};
+use crate::ip_tester::{Dial, TlsContext, ALPN_H2, ALPN_HTTP11};
 use crate::status::DomainDiagnostics;
 use crate::strategy::{FailureReason, TlsMode};
 
@@ -1291,16 +1291,6 @@ impl UpstreamPool {
         self.h2.evict_host(host);
     }
 
-    /// Retire one host's pooled sockets so its next request opens a fresh
-    /// connection and re-races the route.
-    ///
-    /// Reuses the replacement-pool machinery: the host gets a dedicated pool
-    /// for one idle window, which is exactly long enough for the old sockets
-    /// to age out. In-flight requests keep their sockets.
-    pub(crate) fn retire_host(&self, host: &str) {
-        self.mark_rejected(host);
-    }
-
     pub(crate) fn note_body_failure(&self, host: &str, port: u16, tls: bool) {
         self.mark_slow(host);
         self.engine.forget_plan(host, port, tls);
@@ -1960,10 +1950,10 @@ impl RouteConnector {
 
     /// Open one candidate plan.
     ///
-    /// The two legs are timed and classified separately. That split is what
-    /// lets the gate tell "this address is unreachable" from "this SNI was
-    /// rejected": only a TCP-level failure retires the address, a stalled or
-    /// reset handshake still proves the address answered.
+    /// The dial itself lives in [`TlsContext::dial`] so this and the probe path
+    /// cannot classify the two legs differently: only a TCP-level failure
+    /// retires the address, a stalled or reset handshake still proves the
+    /// address answered.
     async fn connect_plan(
         &self,
         plan: &ConnectPlan,
@@ -1971,85 +1961,48 @@ impl RouteConnector {
         timeout: Duration,
     ) -> std::result::Result<PooledIo, (FailureReason, String)> {
         let address = SocketAddr::new(plan.ip, plan.port);
-        let started = Instant::now();
-
-        let tcp = TlsContext::open_tcp(plan.ip, plan.port, tcp_phase_budget(timeout))
-            .await
-            .map_err(|error| {
-                tracing::debug!(
-                    ip = %plan.ip,
-                    mode = %plan.mode,
-                    sni = ?plan.sni,
-                    tcp_ms = started.elapsed().as_millis() as u64,
-                    reason = %error.reason(),
-                    "upstream tcp failed"
-                );
-                (
-                    error.reason(),
-                    format!("connecting to {address}: {error}"),
-                )
-            })?;
-        if !plan.tls {
-            return Ok(PooledIo {
-                io: Transport::Tcp(tcp),
-                h2: false,
-            });
-        }
-
-        let tcp_ms = started.elapsed().as_millis() as u64;
-        let remaining = tls_phase_budget(timeout, started.elapsed());
-        let result = tokio::time::timeout(
-            remaining,
-            self.tls.handshake_with_verify(
-                tcp,
-                plan.domain.as_str(),
+        let alpn: &[&[u8]] = if self.http1_only || force_http1 {
+            &[ALPN_HTTP11]
+        } else {
+            &[ALPN_H2, ALPN_HTTP11]
+        };
+        match self
+            .tls
+            .dial(
+                plan.ip,
+                plan.port,
+                &plan.domain,
                 plan.mode,
                 plan.sni.as_deref(),
                 plan.ech_config.as_deref(),
                 plan.verify,
-                self.http1_only || force_http1,
-            ),
-        )
-        .await;
-        match result {
-            Ok(Ok(stream)) => {
-                tracing::debug!(
-                    ip = %plan.ip,
-                    mode = %plan.mode,
-                    tcp_ms,
-                    tls_ms = started.elapsed().as_millis() as u64 - tcp_ms,
-                    "upstream connected"
-                );
-                let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+                alpn,
+                timeout,
+                plan.tls,
+            )
+            .await
+        {
+            Ok(Dial::Tcp { stream, .. }) => Ok(PooledIo {
+                io: Transport::Tcp(stream),
+                h2: false,
+            }),
+            Ok(Dial::Tls(dialed)) => {
+                let h2 = dialed.alpn.as_deref() == Some(ALPN_H2);
                 Ok(PooledIo {
-                    io: Transport::Tls(Box::new(stream)),
+                    io: Transport::Tls(Box::new(dialed.stream)),
                     h2,
                 })
             }
-            Ok(Err(error)) => {
+            Err(error) => {
+                let reason = error.reason_for(&plan.domain, plan.mode);
                 tracing::debug!(
                     ip = %plan.ip,
                     mode = %plan.mode,
                     sni = ?plan.sni,
-                    tcp_ms,
-                    tls_ms = started.elapsed().as_millis() as u64 - tcp_ms,
-                    reason = %error.reason(),
-                    "upstream handshake failed after TCP connected"
+                    reason = %reason,
+                    "upstream dial failed"
                 );
-                Err((error.reason(), error.detail()))
-            }
-            Err(_) => {
-                tracing::debug!(
-                    ip = %plan.ip,
-                    mode = %plan.mode,
-                    sni = ?plan.sni,
-                    tcp_ms,
-                    "upstream handshake stalled after TCP connected"
-                );
-                Err((
-                    FailureReason::TlsTimeout,
-                    format!("TLS handshake with {address} timed out"),
-                ))
+                Err((reason, format!("connecting to {address}: {error}")))
             }
         }
     }
@@ -2066,7 +2019,7 @@ impl RouteConnector {
         let deadline = tokio::time::Instant::now() + SYSTEM_CONNECT_TIMEOUT;
         let dns_timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
         let resolved =
-            tokio::time::timeout(dns_timeout, super::connect::lookup_host_cached(host, port))
+            tokio::time::timeout(dns_timeout, super::dns::lookup_host_cached(host, port))
                 .await
                 .map_err(|_| anyhow!("resolving {host}:{port} timed out"))?
                 .with_context(|| format!("resolving {host}:{port}"))?;

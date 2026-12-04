@@ -605,8 +605,8 @@ struct SiteDraft {
 
 fn domain_sni_hosts(route: &RoutePolicy) -> Option<Vec<String>> {
     match route.attempts.as_slice() {
-        [RouteAttempt::Sni { sni }] => Some(sni.clone()),
-        [RouteAttempt::Sni { sni }, RouteAttempt::Direct] => Some(sni.clone()),
+        [RouteAttempt::Sni { sni, .. }] => Some(sni.clone()),
+        [RouteAttempt::Sni { sni, .. }, RouteAttempt::Direct] => Some(sni.clone()),
         _ => None,
     }
 }
@@ -705,7 +705,7 @@ fn build_group(config: &AppConfig, draft: &SiteDraft) -> Result<GroupConfig> {
     group.domains = domains;
     group.homepage = homepage;
     group.default_route = default_route;
-    group.verify = model::verify_from_preset(draft.verify);
+    group.set_verify(model::verify_from_preset(draft.verify));
     if draft.is_new {
         group.enabled = true;
     }
@@ -1925,7 +1925,7 @@ impl Ui {
                             String::new()
                         });
                         s.editor_verify
-                            .set(model::verify_preset_index(group.verify) as usize);
+                            .set(model::verify_preset_index(group.masked_verify()) as usize);
                         s.editor_off_armed.set(false);
                         s.editor_deletable
                             .set(!hakimi_core::config::is_builtin_group(&group.id));

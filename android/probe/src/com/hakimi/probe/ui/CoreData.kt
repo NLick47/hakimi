@@ -296,7 +296,16 @@ object CoreParser {
             val rawDomains = rules.map { it.pattern }
             val exactDomains = rawDomains.filter { !it.startsWith("*.") }
             val defaultRoute = routeSpec(group.optJSONObject("defaultRoute"))
-            val verify = group.str("verify").ifEmpty { "real" }
+            // Verification lives on the masked-SNI attempt; `real` when the
+            // route never masks the name.
+            val verify = group
+                .optJSONObject("defaultRoute")
+                ?.optJSONArray("attempts")
+                ?.objects()
+                ?.firstOrNull { it.str("mode") == "sni" }
+                ?.str("verify")
+                ?.takeIf { it.isNotEmpty() }
+                ?: "real"
             val (_, routeDetail) = groupRouteSummary(defaultRoute, rules)
             val displayDomains = exactDomains.take(24).map { host ->
                 domainInfo(host, diagnostics[host], enabled)

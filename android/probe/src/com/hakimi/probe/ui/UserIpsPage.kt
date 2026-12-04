@@ -716,6 +716,9 @@ class UserIpsPage(
             "tcp_unreachable" -> "不可达"
             "tls_reset" -> "重置"
             "cert_invalid" -> "证书不符"
+            "cert_unverifiable" -> "证书无法判定"
+            "cert_intercepted" -> "证书被劫持"
+            "ech_profile_mismatch" -> "ECH 配置不适用"
             "not_routed" -> "未启用线路"
             "" -> "未知"
             else -> json.optString("reason")
@@ -1238,6 +1241,9 @@ private class UserIpsEditor(
             "tcp_unreachable" -> "不可达"
             "tls_reset" -> "重置"
             "cert_invalid" -> "证书不符"
+            "cert_unverifiable" -> "证书无法判定"
+            "cert_intercepted" -> "证书被劫持"
+            "ech_profile_mismatch" -> "ECH 配置不适用"
             "not_routed" -> "未启用线路"
             "" -> "未知"
             else -> json.optString("reason")

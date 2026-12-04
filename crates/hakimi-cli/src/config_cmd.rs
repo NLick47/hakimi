@@ -186,6 +186,7 @@ fn update(runtime: &HakimiRuntime, file: Option<&Path>) -> Result<()> {
     let current = runtime.config().snapshot();
     let mut merged = serde_json::to_value(&*current)?;
     merge(&mut merged, patch);
+    AppConfig::adopt_legacy_verify(&mut merged);
     let config: AppConfig =
         serde_json::from_value(merged.clone()).context("invalid configuration after merge")?;
     // `AppConfig` uses serde defaults, so a typo in the patch would silently
@@ -418,13 +419,25 @@ mod tests {
     }
 
     #[test]
-    fn verify_is_addressable_by_dotted_path() {
-        let mut root = serde_json::to_value(AppConfig::default()).unwrap();
-        assert_eq!(root["groups"][0]["verify"], "real");
-        assign(&mut root, "groups.0.verify", json!("off")).unwrap();
-        assert_eq!(root["groups"][0]["verify"], "off");
+    fn the_verify_mode_is_addressable_by_dotted_path() {
+        // It belongs to the masked-SNI attempt, so `auto` puts it at index 2.
+        let mut config = AppConfig::default();
+        config.groups[0].default_route = hakimi_core::config::RoutePolicy::auto();
+        let mut root = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            root["groups"][0]["defaultRoute"]["attempts"][2]["verify"],
+            "real"
+        );
+        assign(&mut root, "groups.0.defaultRoute.attempts.2.verify", json!("off")).unwrap();
+        assert_eq!(
+            root["groups"][0]["defaultRoute"]["attempts"][2]["verify"],
+            "off"
+        );
 
         let config: AppConfig = serde_json::from_value(root).unwrap();
-        assert_eq!(config.groups[0].verify, VerifyMode::Off);
+        assert_eq!(
+            config.groups[0].default_route.masked_verify(),
+            Some(VerifyMode::Off)
+        );
     }
 }

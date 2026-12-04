@@ -121,34 +121,79 @@ impl TlsContext {
         timeout: Duration,
     ) -> Result<ProbeSuccess, ConnectError> {
         let started = Instant::now();
-        // The two legs are timed and classified separately, exactly like the
-        // pooled connector. Collapsing both into one deadline reported a
-        // filtered SNI as `tcp_timeout`: the address had answered, only the
-        // handshake stalled, and the operator was pointed at the wrong layer.
+        let alpn = match self
+            .dial(
+                ip,
+                port,
+                domain,
+                mode,
+                sni,
+                ech,
+                verify,
+                &[ALPN_H2, ALPN_HTTP11],
+                timeout,
+                true,
+            )
+            .await?
+        {
+            Dial::Tls(dialed) => dialed.alpn,
+            Dial::Tcp { .. } => unreachable!("a probe always terminates TLS"),
+        };
+        Ok(ProbeSuccess {
+            latency_ms: started.elapsed().as_millis() as u64,
+            alpn,
+        })
+    }
+
+    /// One dial, with the two legs timed and classified separately.
+    ///
+    /// Collapsing both into one deadline reported a filtered SNI as
+    /// `tcp_timeout`: the address had answered, only the handshake stalled, and
+    /// the operator was pointed at the wrong layer. Every dialer goes through
+    /// here (probe and pooled connector), so the two cannot drift again.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn dial(
+        &self,
+        ip: IpAddr,
+        port: u16,
+        domain: &str,
+        mode: TlsMode,
+        sni: Option<&str>,
+        ech: Option<&[u8]>,
+        verify: VerifyMode,
+        alpn: &[&[u8]],
+        timeout: Duration,
+        tls: bool,
+    ) -> Result<Dial, ConnectError> {
+        let started = Instant::now();
         let tcp = Self::open_tcp_with(ip, port, tcp_phase_budget(timeout)).await?;
         let tcp_ms = started.elapsed().as_millis() as u64;
+        if !tls {
+            tracing::debug!(ip = %ip, mode = %mode, tcp_ms, "dial connected");
+            return Ok(Dial::Tcp {
+                stream: tcp,
+                tcp_ms,
+            });
+        }
         let stream = tokio::time::timeout(
             tls_phase_budget(timeout, started.elapsed()),
-            self.handshake_with_verify(tcp, domain, mode, sni, ech, verify, false),
+            self.handshake_alpn(tcp, domain, mode, sni, ech, verify, alpn),
         )
         .await
         .map_err(|_| ConnectError::TlsTimeout)??;
-        tracing::debug!(
-            ip = %ip,
-            mode = %mode,
-            tcp_ms,
-            tls_ms = started.elapsed().as_millis() as u64 - tcp_ms,
-            "probe connected"
-        );
+        let tls_ms = started.elapsed().as_millis() as u64 - tcp_ms;
+        tracing::debug!(ip = %ip, mode = %mode, tcp_ms, tls_ms, "dial connected");
         let alpn = stream
             .get_ref()
             .1
             .alpn_protocol()
             .map(|protocol| protocol.to_vec());
-        Ok(ProbeSuccess {
-            latency_ms: started.elapsed().as_millis() as u64,
+        Ok(Dial::Tls(Box::new(DialedTls {
+            stream,
+            tcp_ms,
+            tls_ms,
             alpn,
-        })
+        })))
     }
 
     /// Establish an upstream TLS connection to a specific IP. The TLS SNI and certificate
@@ -470,6 +515,25 @@ fn alpn_name(alpn: &[&[u8]]) -> &'static str {
     }
 }
 
+/// What one dial produced. The TCP-only arm exists because the raw-CONNECT and
+/// plaintext routes never terminate TLS in this process.
+pub enum Dial {
+    Tcp {
+        stream: TcpStream,
+        tcp_ms: u64,
+    },
+    /// Boxed: the TLS arm carries the whole rustls stream state and is always
+    /// destructured immediately, so the indirection costs one allocation.
+    Tls(Box<DialedTls>),
+}
+
+pub struct DialedTls {
+    pub stream: tokio_rustls::client::TlsStream<TcpStream>,
+    pub tcp_ms: u64,
+    pub tls_ms: u64,
+    pub alpn: Option<Vec<u8>>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ProbeSuccess {
     pub latency_ms: u64,
@@ -587,6 +651,19 @@ impl ServerCertVerifier for NoCertVerifier {
     }
 }
 
+/// rustls renders SAN entries as `DnsName("…")` / `IpAddress(…)`; the classifier
+/// needs the bare name, not the debug wrapper.
+fn presented_name(raw: &str) -> String {
+    let raw = raw.trim();
+    for prefix in ["DnsName(", "IpAddress(", "UniformResourceIdentifier("] {
+        match raw.strip_prefix(prefix).and_then(|rest| rest.strip_suffix(')')) {
+            Some(inner) => return inner.trim_matches('"').to_string(),
+            None => continue,
+        }
+    }
+    raw.to_string()
+}
+
 fn dns_name(host: &str) -> Result<ServerName<'static>, ConnectError> {
     // The trailing root label is preserved: `host.` resolves to the same server while
     // a filter matching the bare name lets it through. rustls carries it verbatim, so
@@ -595,6 +672,63 @@ fn dns_name(host: &str) -> Result<ServerName<'static>, ConnectError> {
     // unaffected.
     ServerName::try_from(host.trim().to_ascii_lowercase())
         .map_err(|error| ConnectError::Name(error.to_string()))
+}
+
+/// What the peer's certificate proved about the name being dialled.
+pub enum CertEvidence {
+    /// No name to compare: an expired certificate, an unknown issuer, a leaf
+    /// without SANs, or a malformed first SAN (webpki drops the whole replay).
+    None,
+    Names {
+        presented: Vec<String>,
+        expected: Option<String>,
+    },
+}
+
+/// The §二 attribution table, as a type instead of a branch soup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CertVerdict {
+    /// A third party answered with its own namespace: transient, retire nothing.
+    Intercepted,
+    /// The origin answered, and its certificate does not cover this name.
+    NameUntrusted,
+    /// The ECH profile's `public_name` is what failed.
+    ProfileMismatch,
+    /// No evidence either way: nothing may be retired.
+    Unverifiable,
+}
+
+impl CertEvidence {
+    pub fn verdict(&self, domain: &str, mode: TlsMode) -> CertVerdict {
+        let Self::Names { presented, expected } = self else {
+            return CertVerdict::Unverifiable;
+        };
+        if !crate::decision::cert_belongs_to_origin(presented, domain) {
+            return CertVerdict::Intercepted;
+        }
+        // A rejection makes rustls authenticate the profile's public name, so an
+        // expected name other than the domain is the profile that failed.
+        let domain = domain.trim_end_matches('.');
+        if mode == TlsMode::Ech
+            && expected
+                .as_deref()
+                .is_some_and(|name| !name.trim_end_matches('.').eq_ignore_ascii_case(domain))
+        {
+            return CertVerdict::ProfileMismatch;
+        }
+        CertVerdict::NameUntrusted
+    }
+}
+
+impl CertVerdict {
+    pub fn reason(self) -> FailureReason {
+        match self {
+            Self::Intercepted => FailureReason::CertIntercepted,
+            Self::NameUntrusted => FailureReason::CertInvalid,
+            Self::ProfileMismatch => FailureReason::EchProfileMismatch,
+            Self::Unverifiable => FailureReason::CertUnverifiable,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -615,8 +749,13 @@ pub enum ConnectError {
     Tcp(String),
     #[error("TLS connection reset: {0}")]
     TlsReset(String),
-    #[error("certificate is invalid for the real domain: {0}")]
-    CertInvalid(String),
+    #[error("certificate is invalid for the real domain: {detail}")]
+    CertInvalid {
+        detail: String,
+        presented: Vec<String>,
+        /// The name rustls was authenticating; an ECH fallback uses the profile's.
+        expected: Option<String>,
+    },
     #[error("ECH unavailable: {0}")]
     EchUnavailable(String),
     #[error("invalid server name: {0}")]
@@ -636,7 +775,7 @@ impl ConnectError {
             Self::Tcp(_) => FailureReason::TcpUnreachable,
             Self::TlsTimeout => FailureReason::TlsTimeout,
             Self::TlsReset(_) => FailureReason::TlsReset,
-            Self::CertInvalid(_) => FailureReason::CertInvalid,
+            Self::CertInvalid { .. } => FailureReason::CertInvalid,
             Self::EchUnavailable(_) => FailureReason::EchUnavailable,
             Self::Name(_) => FailureReason::TlsError,
             Self::Tls(_) => FailureReason::TlsError,
@@ -645,6 +784,55 @@ impl ConnectError {
 
     pub fn detail(&self) -> String {
         self.to_string()
+    }
+
+    fn from_certificate(cert: &rustls::CertificateError) -> Self {
+        let (presented, expected) = match cert {
+            rustls::CertificateError::NotValidForNameContext {
+                presented,
+                expected,
+            } => (
+                presented.iter().map(|raw| presented_name(raw)).collect(),
+                Some(expected.to_str().into_owned()),
+            ),
+            _ => (Vec::new(), None),
+        };
+        Self::CertInvalid {
+            detail: cert.to_string(),
+            presented,
+            expected,
+        }
+    }
+
+    /// The certificate evidence the handshake actually produced, before any
+    /// policy is applied. Keeping the shape — instead of only a reason — is what
+    /// lets a caller tell "the origin's certificate does not cover this name"
+    /// from "there was nothing to compare".
+    pub fn cert_evidence(&self) -> Option<CertEvidence> {
+        let Self::CertInvalid {
+            presented,
+            expected,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        Some(if presented.is_empty() {
+            CertEvidence::None
+        } else {
+            CertEvidence::Names {
+                presented: presented.clone(),
+                expected: expected.clone(),
+            }
+        })
+    }
+
+    /// An ECH rejection and an interception both fail on a name the origin does serve.
+    pub fn reason_for(&self, domain: &str, mode: TlsMode) -> FailureReason {
+        match self.cert_evidence() {
+            Some(evidence) => evidence.verdict(domain, mode).reason(),
+            None => self.reason(),
+        }
     }
 
     fn from_io(error: io::Error) -> Self {
@@ -687,7 +875,7 @@ impl ConnectError {
 
     fn from_rustls(error: rustls::Error) -> Self {
         match &error {
-            rustls::Error::InvalidCertificate(cert) => Self::CertInvalid(cert.to_string()),
+            rustls::Error::InvalidCertificate(cert) => Self::from_certificate(cert),
             rustls::Error::InvalidEncryptedClientHello(inner) => {
                 Self::EchUnavailable(format!("{inner:?}"))
             }
@@ -721,6 +909,156 @@ impl From<io::Error> for ConnectError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cert_error(names: &[&str]) -> ConnectError {
+        cert_error_expected(names, None)
+    }
+
+    fn cert_error_expected(names: &[&str], expected: Option<&str>) -> ConnectError {
+        ConnectError::CertInvalid {
+            detail: "not valid for name".into(),
+            presented: names.iter().map(|name| name.to_string()).collect(),
+            expected: expected.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn a_foreign_certificate_is_interception_under_every_mode() {
+        let error = cert_error(&["*.en-wp.com", "*.wiikipedia.com"]);
+        assert_eq!(
+            error.reason_for("zh.wikipedia.org", TlsMode::FakeSni),
+            FailureReason::CertIntercepted
+        );
+        assert_eq!(
+            error.reason_for("zh.wikipedia.org", TlsMode::Ech),
+            FailureReason::CertIntercepted
+        );
+    }
+
+    #[test]
+    fn the_origin_answering_for_another_name_is_a_profile_mismatch() {
+        // The shape a rejected ECH offer produces: rustls authenticates the
+        // profile's public name and the origin's own certificate cannot cover it.
+        let error = cert_error_expected(
+            &["*.wikipedia.org", "wikipedia.org"],
+            Some("cloudflare-ech.com"),
+        );
+        assert_eq!(
+            error.reason_for("zh.wikipedia.org", TlsMode::Ech),
+            FailureReason::EchProfileMismatch
+        );
+        assert_eq!(
+            error.reason_for("zh.wikipedia.org", TlsMode::FakeSni),
+            FailureReason::CertInvalid
+        );
+    }
+
+    /// ECH accepted, but the origin's certificate misses the requested name:
+    /// the profile worked, so it must not be retired for an hour.
+    #[test]
+    fn an_origin_certificate_failure_is_not_an_ech_profile_mismatch() {
+        let error = cert_error_expected(&["example.com"], Some("www.example.com"));
+        assert_eq!(
+            error.reason_for("www.example.com", TlsMode::Ech),
+            FailureReason::CertInvalid
+        );
+    }
+
+    /// A third party's certificate is not the profile's fault either.
+    #[test]
+    fn an_intercepted_ech_handshake_keeps_the_profile() {
+        let error = cert_error_expected(&["*.en-wp.com"], Some("cloudflare-ech.com"));
+        assert_eq!(
+            error.reason_for("zh.wikipedia.org", TlsMode::Ech),
+            FailureReason::CertIntercepted
+        );
+    }
+
+    /// rustls renders SAN entries as `DnsName("…")` / `IpAddress(…)`. Comparing the
+    /// raw debug strings against a bare domain made every certificate failure look
+    /// like interception, which disabled both the name and the profile verdicts.
+    fn real_cert_error(presented: &[&str], expected: &str) -> ConnectError {
+        ConnectError::from_rustls(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::NotValidForNameContext {
+                expected: ServerName::try_from(expected.to_string()).unwrap(),
+                presented: presented.iter().map(|name| name.to_string()).collect(),
+            },
+        ))
+    }
+
+    #[test]
+    fn the_origin_verdict_survives_the_rustls_debug_format() {
+        let error = real_cert_error(&[r#"DnsName("*.wikipedia.org")"#], "zh.wikipedia.org");
+        assert_eq!(
+            error.reason_for("zh.wikipedia.org", TlsMode::FakeSni),
+            FailureReason::CertInvalid,
+            "an origin certificate must still retire the name"
+        );
+    }
+
+    #[test]
+    fn an_interception_verdict_survives_the_rustls_debug_format() {
+        let error = real_cert_error(&[r#"DnsName("*.wiikipedia.com")"#], "zh.wikipedia.org");
+        assert_eq!(
+            error.reason_for("zh.wikipedia.org", TlsMode::FakeSni),
+            FailureReason::CertIntercepted
+        );
+    }
+
+    #[test]
+    fn an_ech_profile_verdict_survives_the_rustls_debug_format() {
+        let error = real_cert_error(&[r#"DnsName("*.wikipedia.org")"#], "cloudflare-ech.com");
+        assert_eq!(
+            error.reason_for("zh.wikipedia.org", TlsMode::Ech),
+            FailureReason::EchProfileMismatch
+        );
+    }
+
+    #[test]
+    fn an_ip_san_survives_the_rustls_debug_format() {
+        let error = real_cert_error(&["IpAddress(192.0.2.1)"], "192.0.2.1");
+        assert_eq!(
+            error.reason_for("192.0.2.1", TlsMode::Direct),
+            FailureReason::CertInvalid
+        );
+    }
+
+    /// With no presented names there is no evidence about the peer, so neither
+    /// interception nor a profile verdict may be asserted.
+    #[test]
+    fn a_certificate_error_without_names_blames_neither_the_peer_nor_the_profile() {
+        let error = ConnectError::CertInvalid {
+            detail: "unknown issuer".into(),
+            presented: Vec::new(),
+            expected: None,
+        };
+        assert_eq!(
+            error.reason_for("zh.wikipedia.org", TlsMode::FakeSni),
+            FailureReason::CertUnverifiable,
+            "no evidence retires nothing, including the name"
+        );
+        assert_eq!(
+            error.reason_for("zh.wikipedia.org", TlsMode::Ech),
+            FailureReason::CertUnverifiable
+        );
+    }
+
+    /// A rejected ECH offer authenticates the profile's public name, so an empty
+    /// `presented` list used to look exactly like a mismatch and retired the
+    /// profile for an hour without a single name to compare.
+    #[test]
+    fn an_ech_rejection_without_presented_names_does_not_retire_the_profile() {
+        let error = ConnectError::CertInvalid {
+            detail: "the leaf has no SAN".into(),
+            presented: Vec::new(),
+            expected: Some("cloudflare-ech.com".into()),
+        };
+        assert_eq!(
+            error.reason_for("zh.wikipedia.org", TlsMode::Ech),
+            FailureReason::CertUnverifiable,
+            "no presented name is no evidence for a profile verdict"
+        );
+    }
 
     #[test]
     fn empty_sni_uses_ip_server_name() {

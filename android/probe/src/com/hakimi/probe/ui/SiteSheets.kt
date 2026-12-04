@@ -103,6 +103,20 @@ private val VERIFY_LABELS = listOf("真实域名", "跟随 SNI", "关闭校验")
 
 private fun verifyIndex(mode: String): Int = VERIFY_MODES.indexOf(mode)
 
+/// The verification mode belongs to the masked-SNI attempt, so saving it means
+/// rewriting that attempt instead of writing a group-level field.
+private fun routeWithVerify(route: JSONObject, verify: String): JSONObject {
+    val copy = JSONObject(route.toString())
+    val attempts = copy.optJSONArray("attempts") ?: return copy
+    for (index in 0 until attempts.length()) {
+        val attempt = attempts.optJSONObject(index) ?: continue
+        if (attempt.optString("mode") == "sni") {
+            attempt.put("verify", verify)
+        }
+    }
+    return copy
+}
+
 private fun EditText.watchText(action: (String) -> Unit) {
     addTextChangedListener(object : TextWatcher {
         override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
@@ -452,8 +466,10 @@ class SiteEditorSheet(
                     put("id", site?.id ?: uniqueId(rules.first().pattern))
                     put("name", nameText.ifEmpty { primary })
                     put("domains", domainRulesJson(rules))
-                    put("defaultRoute", defaultRoute)
-                    put("verify", VERIFY_MODES[selectedVerify])
+                    put(
+                        "defaultRoute",
+                        routeWithVerify(defaultRoute, VERIFY_MODES[selectedVerify]),
+                    )
                     put("enabled", site?.enabled ?: true)
                     put("homepage", homepageText)
                 }

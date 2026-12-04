@@ -1,0 +1,279 @@
+//! Everything a decision can be denied by, and the two events that reset it.
+//!
+//! The fields are private to the module on purpose: a verdict's lifetime is only
+//! meaningful together with the `clear` arm that ends it, so they are kept in one
+//! place rather than spread across the engine.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use parking_lot::RwLock;
+
+use crate::config::EchSource;
+use crate::strategy::TlsMode;
+
+/// How long an HTTP-rejected route stays out of the candidate set. The same
+/// mode flips between working and rejected within seconds on this network, so
+/// this is a burst brake, not a verdict; ranking carries the long memory.
+const ROUTE_REJECTION_TTL: Duration = Duration::from_secs(10);
+/// How long a block-page IP stays out of a domain's candidate set.
+const IP_REJECTION_TTL: Duration = Duration::from_secs(300);
+/// How long a fake-SNI name stays out after the origin answered for another name.
+pub(crate) const SNI_REJECTION_TTL: Duration = Duration::from_secs(30);
+/// How long a shared ECH profile stays out after its public name proved unusable.
+const ECH_PROFILE_TTL: Duration = Duration::from_secs(60 * 60);
+/// How long a host without a working IPv6 path keeps its v6 candidates out.
+const V6_DEAD_TTL: Duration = Duration::from_secs(600);
+/// Entry cap for every table here, matching the other observation tables.
+const CAP: usize = 1024;
+
+/// What changed. Every field in [`Observations`] must name its arm here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClearCause {
+    /// The route a verdict was learned for no longer exists.
+    Route,
+    /// The local network changed; verdicts describe the old path.
+    Network,
+}
+
+#[derive(Default)]
+pub(crate) struct Observations {
+    pub(super) route_rejections: RwLock<HashMap<String, Instant>>,
+    pub(super) ip_rejections: RwLock<HashMap<String, HashMap<IpAddr, Instant>>>,
+    pub(super) sni_rejections: RwLock<HashMap<String, HashMap<Option<String>, Instant>>>,
+    pub(super) ech_profile_off: RwLock<HashMap<String, HashMap<EchSource, Instant>>>,
+    v6_timeouts: AtomicUsize,
+    v6_dead_until: RwLock<Option<Instant>>,
+}
+
+impl Observations {
+    // ---- routes ----------------------------------------------------------
+
+    pub(super) fn route_rejected(&self, domain: &str, mode: TlsMode) -> bool {
+        // The overwhelmingly common case is an empty rejection map. Check it
+        // under a shared lock before formatting a key or taking the exclusive
+        // lock that `note_route_rejection` needs. This runs for every route
+        // attempt of every cold connection.
+        if self.route_rejections.read().is_empty() {
+            return false;
+        }
+        let key = format!("{domain}|{}", mode.as_str());
+        let expired = {
+            let rejections = self.route_rejections.read();
+            match rejections.get(&key) {
+                Some(at) if at.elapsed() < ROUTE_REJECTION_TTL => return true,
+                Some(_) => true,
+                None => false,
+            }
+        };
+        if !expired {
+            return false;
+        }
+        let mut rejections = self.route_rejections.write();
+        match rejections.get(&key) {
+            Some(at) if at.elapsed() < ROUTE_REJECTION_TTL => true,
+            Some(_) => {
+                rejections.remove(&key);
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub(super) fn note_route_rejection(&self, domain: &str, mode: TlsMode) {
+        let mut rejections = self.route_rejections.write();
+        if rejections.len() > CAP {
+            rejections.retain(|_, at| at.elapsed() < ROUTE_REJECTION_TTL);
+        }
+        rejections.insert(format!("{domain}|{}", mode.as_str()), Instant::now());
+    }
+
+    pub(super) fn clear_route_rejections(&self) {
+        self.route_rejections.write().clear();
+    }
+
+    // ---- addresses -------------------------------------------------------
+
+    pub(super) fn ip_rejected(&self, domain: &str, ip: IpAddr) -> bool {
+        self.ip_rejections
+            .read()
+            .get(domain)
+            .and_then(|by_ip| by_ip.get(&ip))
+            .is_some_and(|at| at.elapsed() < IP_REJECTION_TTL)
+    }
+
+    pub(super) fn note_ip_rejection(&self, domain: &str, ip: IpAddr) {
+        let mut rejected = self.ip_rejections.write();
+        if rejected.len() > CAP {
+            let now = Instant::now();
+            for by_ip in rejected.values_mut() {
+                by_ip.retain(|_, at| now.duration_since(*at) < IP_REJECTION_TTL);
+            }
+            rejected.retain(|_, by_ip| !by_ip.is_empty());
+        }
+        rejected.entry(domain.to_string()).or_default().insert(ip, Instant::now());
+    }
+
+    // ---- fake-SNI names --------------------------------------------------
+
+    pub(super) fn sni_rejected(&self, domain: &str, name: Option<&str>) -> bool {
+        let rejected = self.sni_rejections.read();
+        let Some(by_name) = rejected.get(domain) else {
+            return false;
+        };
+        by_name
+            .iter()
+            .any(|(known, at)| known.as_deref() == name && at.elapsed() < SNI_REJECTION_TTL)
+    }
+
+    pub(super) fn note_sni_rejection(&self, domain: &str, name: Option<&str>) {
+        let mut rejected = self.sni_rejections.write();
+        if rejected.len() > CAP {
+            let now = Instant::now();
+            for by_name in rejected.values_mut() {
+                by_name.retain(|_, at| now.duration_since(*at) < SNI_REJECTION_TTL);
+            }
+            rejected.retain(|_, by_name| !by_name.is_empty());
+        }
+        rejected
+            .entry(domain.to_string())
+            .or_default()
+            .insert(name.map(ToOwned::to_owned), Instant::now());
+    }
+
+    pub(super) fn clear_sni_rejection(&self, domain: &str, name: Option<&str>) {
+        if self.sni_rejections.read().is_empty() {
+            return;
+        }
+        let mut rejected = self.sni_rejections.write();
+        if let Some(by_name) = rejected.get_mut(domain) {
+            by_name.retain(|known, _| known.as_deref() != name);
+            if by_name.is_empty() {
+                rejected.remove(domain);
+            }
+        }
+    }
+
+    // ---- ECH profiles ----------------------------------------------------
+
+    pub(super) fn ech_profile_disabled(&self, domain: &str, source: EchSource) -> bool {
+        let off = self.ech_profile_off.read();
+        off.get(domain)
+            .and_then(|by_source| by_source.get(&source))
+            .is_some_and(|at| at.elapsed() < ECH_PROFILE_TTL)
+    }
+
+    /// The shared profile borrows Cloudflare's public name, so a non-Cloudflare
+    /// origin can never cover it: one verdict retires it for this domain.
+    pub(super) fn disable_ech_profile(&self, domain: &str, source: EchSource) {
+        let mut off = self.ech_profile_off.write();
+        if off.len() > CAP {
+            let now = Instant::now();
+            for by_source in off.values_mut() {
+                by_source.retain(|_, at| now.duration_since(*at) < ECH_PROFILE_TTL);
+            }
+            off.retain(|_, by_source| !by_source.is_empty());
+        }
+        off.entry(domain.to_string()).or_default().insert(source, Instant::now());
+    }
+
+    // ---- local IPv6 path -------------------------------------------------
+
+    pub(super) fn ipv6_dead(&self) -> bool {
+        self.v6_dead_until
+            .read()
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Two timeouts are proof: without a route every v6 dial pays the full probe
+    /// timeout and can never answer.
+    pub(super) fn note_v6_timeout(&self) {
+        if self.v6_timeouts.fetch_add(1, Ordering::Relaxed) + 1 < 2 {
+            return;
+        }
+        let mut until = self.v6_dead_until.write();
+        if until.is_none_or(|at| Instant::now() >= at) {
+            tracing::info!("ipv6 dials keep timing out; dropping v6 candidates for a while");
+        }
+        *until = Some(Instant::now() + V6_DEAD_TTL);
+    }
+
+    pub(super) fn note_v6_alive(&self) {
+        self.v6_timeouts.store(0, Ordering::Relaxed);
+        *self.v6_dead_until.write() = None;
+    }
+
+    /// Retire everything learned about the configuration or the path that just ended.
+    pub(super) fn clear(&self, cause: ClearCause) {
+        self.clear_route_rejections();
+        self.sni_rejections.write().clear();
+        self.ech_profile_off.write().clear();
+        match cause {
+            ClearCause::Route => {}
+            ClearCause::Network => {
+                // Address and IPv6 verdicts are answers about a specific path,
+                // so a route edit must leave them alone and a network move must not.
+                self.ip_rejections.write().clear();
+                self.v6_timeouts.store(0, Ordering::Relaxed);
+                *self.v6_dead_until.write() = None;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn domain() -> &'static str {
+        "example.test"
+    }
+
+    #[test]
+    fn a_route_change_keeps_address_verdicts() {
+        let obs = Observations::default();
+        obs.note_route_rejection(domain(), TlsMode::Direct);
+        obs.note_sni_rejection(domain(), Some("fake.test"));
+        obs.disable_ech_profile(domain(), EchSource::Shared);
+        obs.note_ip_rejection(domain(), "1.1.1.1".parse().unwrap());
+        obs.note_v6_timeout();
+        obs.note_v6_timeout();
+
+        obs.clear(ClearCause::Route);
+
+        assert!(!obs.route_rejected(domain(), TlsMode::Direct));
+        assert!(!obs.sni_rejected(domain(), Some("fake.test")));
+        assert!(!obs.ech_profile_disabled(domain(), EchSource::Shared));
+        assert!(obs.ip_rejected(domain(), "1.1.1.1".parse().unwrap()));
+        assert!(obs.ipv6_dead());
+    }
+
+    #[test]
+    fn a_network_change_clears_the_path_verdicts_too() {
+        let obs = Observations::default();
+        obs.note_ip_rejection(domain(), "1.1.1.1".parse().unwrap());
+        obs.note_v6_timeout();
+        obs.note_v6_timeout();
+
+        obs.clear(ClearCause::Network);
+
+        assert!(!obs.ip_rejected(domain(), "1.1.1.1".parse().unwrap()));
+        assert!(!obs.ipv6_dead());
+    }
+
+    /// Destructuring without `..` is the checklist: a new field fails to compile
+    /// here until its lifetime is decided in `clear`.
+    #[test]
+    fn every_verdict_is_named_where_it_is_cleared() {
+        let Observations {
+            route_rejections: _,
+            ip_rejections: _,
+            sni_rejections: _,
+            ech_profile_off: _,
+            v6_timeouts: _,
+            v6_dead_until: _,
+        } = Observations::default();
+    }
+}

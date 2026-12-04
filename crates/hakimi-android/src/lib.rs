@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use hakimi_core::config::transfer::{SiteScope, PROBE_GROUP_ID};
-use hakimi_core::config::{AppConfig, DomainRule, GroupConfig, ProxyMode, RoutePolicy, VerifyMode};
+use hakimi_core::config::{AppConfig, DomainRule, GroupConfig, ProxyMode, RoutePolicy};
 use hakimi_core::runtime::HakimiRuntime;
 use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jint, jstring, JNI_FALSE, JNI_TRUE};
@@ -81,7 +81,6 @@ fn initialize(data_dir: &str) -> Result<()> {
             enabled: true,
             homepage: Some("https://crypto.cloudflare.com/cdn-cgi/trace".to_string()),
             default_route: RoutePolicy::ech_shared(),
-            verify: VerifyMode::Real,
             hidden: false,
         });
     }
@@ -168,7 +167,11 @@ fn default_image_relay() -> String {
 
 fn apply_config(raw: &str) -> Result<()> {
     let host = host()?;
-    let config: AppConfig = serde_json::from_str(raw).context("parsing config JSON")?;
+    let mut value: serde_json::Value =
+        serde_json::from_str(raw).context("parsing config JSON")?;
+    AppConfig::adopt_legacy_verify(&mut value);
+    let config: AppConfig =
+        serde_json::from_value(value).context("parsing config JSON")?;
     host.runtime.update_config(config)
 }
 

@@ -8,7 +8,7 @@ use tokio::net::TcpListener;
 use crate::ca::CertificateAuthority;
 use crate::cache::{CacheManager, LastGoodEntry};
 use crate::catalog::CatalogManager;
-use crate::config::{ConfigManager, DomainRule, GroupConfig, RoutePolicy, VerifyMode};
+use crate::config::{ConfigManager, DomainRule, GroupConfig, RoutePolicy};
 use crate::decision::DecisionEngine;
 use crate::paths::Paths;
 use crate::resolver::{DohResolution, EchOutcome, IpResolver, Resolver};
@@ -89,7 +89,6 @@ fn engine_for_with_resolver(
                 enabled: true,
                 homepage: None,
                 default_route: RoutePolicy::direct(),
-                verify: VerifyMode::Real,
                 hidden: false,
             });
             Ok(())
@@ -830,7 +829,7 @@ async fn retiring_the_pools_reopens_the_connection() {
     );
 }
 
-/// The recheck retires one host, not the whole pool. The next request for that
+/// Retiring one host must not touch the whole pool. The next request for that
 /// host has to open a fresh connection so the route is re-raced, while every
 /// other host keeps its sockets.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -885,7 +884,7 @@ async fn retiring_one_host_reopens_only_its_connection() {
     assert_eq!(&body[..], b"ok");
     assert_eq!(accepts.load(Ordering::SeqCst), 1);
 
-    pool.retire_host("upstream.test");
+    pool.mark_rejected("upstream.test");
 
     let second = pool.send(request("/two"), false).await.unwrap();
     assert_eq!(second.status(), http::StatusCode::OK);
@@ -1664,6 +1663,7 @@ async fn concurrent_cold_connections_share_one_discovery() {
         sni: None,
         verify: Default::default(),
         ech_config: None,
+        ech_source: None,
         tls: true,
         source: IpSource::Cache,
         rule_index: None,
@@ -1797,6 +1797,7 @@ async fn concurrent_recovery_requests_share_one_race() {
         sni: None,
         verify: Default::default(),
         ech_config: None,
+        ech_source: None,
         tls: true,
         source: IpSource::Cache,
         rule_index: None,

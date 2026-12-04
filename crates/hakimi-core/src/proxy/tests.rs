@@ -7,7 +7,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::cache::{CacheManager, LastGoodEntry};
 use crate::catalog::RemoteIpProvider;
-use crate::config::{ConfigManager, DomainRule, GroupConfig, RoutePolicy, VerifyMode};
+use crate::config::{ConfigManager, DomainRule, GroupConfig, RoutePolicy};
 use crate::decision::{DecisionEngine, Route};
 use crate::ip_tester::TlsContext;
 use crate::paths::Paths;
@@ -222,7 +222,6 @@ fn engine_for_test(
             enabled: true,
             homepage: None,
             default_route: route,
-            verify: VerifyMode::Real,
             hidden: false,
         })
         .unwrap();
@@ -376,6 +375,35 @@ async fn raw_tunnel_releases_hedge_after_refusal() {
     );
 }
 
+/// The raw race only dials TCP, so its winner must not overwrite the remembered
+/// route: the certificate is validated by the browser, not by this process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raw_tunnel_success_is_not_remembered_as_a_verified_route() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _listener = listener;
+
+    let dir = tempfile::tempdir().unwrap();
+    let seeded: IpAddr = "192.0.2.1".parse().unwrap();
+    let engine = engine_for_direct_test(dir.path(), seeded, vec!["127.0.0.1".parse().unwrap()]);
+    let mut cursor = match engine.route("upstream.test", port, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    let result = race_tcp_plans(&mut cursor, None, Duration::from_secs(1), Duration::ZERO).await;
+    let (plan, _stream, _) = result.expect("the reachable candidate must win");
+    assert_eq!(plan.ip.to_string(), "127.0.0.1");
+
+    let stored = engine
+        .cache
+        .last_good("upstream.test", 7)
+        .expect("the seeded route survives");
+    assert_eq!(
+        stored.ip, seeded,
+        "a TCP-only winner must not relabel the remembered route"
+    );
+}
+
 /// The cached direct route is the first race member now. A refused cached
 /// address must release the catalog candidate immediately, exactly like any
 /// other first candidate.
@@ -405,6 +433,7 @@ async fn raw_cached_plan_releases_hedge_after_refusal() {
         sni: None,
         verify: Default::default(),
         ech_config: None,
+        ech_source: None,
         tls: true,
         source: IpSource::Cache,
         rule_index: None,

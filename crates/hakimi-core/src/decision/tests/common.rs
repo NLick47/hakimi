@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 
 use crate::cache::CacheManager;
 use crate::catalog::RemoteIpProvider;
-use crate::config::{ConfigManager, DomainRule, GroupConfig, RoutePolicy, VerifyMode};
+use crate::config::{ConfigManager, DomainRule, GroupConfig, RoutePolicy};
 use crate::ip_tester::{ConnectError, ProbeSuccess};
 use crate::paths::Paths;
 use crate::resolver::{DohResolution, EchOutcome, IpResolver};
@@ -41,6 +41,9 @@ pub(super) struct FakeResolver {
     pub(super) doh_calls: AtomicUsize,
     pub(super) uncached_calls: AtomicUsize,
     pub(super) ech_calls: AtomicUsize,
+    pub(super) ech_config: Mutex<Option<Vec<u8>>>,
+    /// Overrides the record the fake resolver claims; `None` means the own one.
+    pub(super) ech_kind: Mutex<Option<crate::config::EchSource>>,
 }
 #[async_trait]
 impl IpResolver for FakeResolver {
@@ -64,7 +67,19 @@ impl IpResolver for FakeResolver {
 
     async fn doh_ech_config(&self, _domain: &str, _allow_shared: bool) -> Result<EchOutcome> {
         self.ech_calls.fetch_add(1, Ordering::SeqCst);
-        Err(anyhow::anyhow!("no ECH"))
+        match self.ech_config.lock().clone() {
+            Some(config) => Ok(EchOutcome {
+                config,
+                kind: self
+                    .ech_kind
+                    .lock()
+                    .unwrap_or(crate::config::EchSource::Own),
+                source: crate::strategy::DohSource::Cache,
+                endpoint: None,
+                stale: false,
+            }),
+            None => Err(anyhow::anyhow!("no ECH")),
+        }
     }
 }
 #[derive(Default)]
@@ -122,9 +137,14 @@ impl Prober for FakeProber {
             .iter()
             .any(|(bad_ip, bad_sni)| *bad_ip == ip && bad_sni.as_deref() == sni)
         {
-            return Err(ConnectError::CertInvalid(
-                "certificate does not cover the domain".into(),
-            ));
+            return Err(ConnectError::CertInvalid {
+                detail: "certificate does not cover the domain".into(),
+                // The origin answered for a sibling name: that is evidence about
+                // the name. An empty list means "no evidence" and retires nothing
+                // (see `freeze.rs`), which is a different case on purpose.
+                presented: vec!["other.example.com".into()],
+                expected: Some("example.com".into()),
+            });
         }
         let works = match mode {
             TlsMode::FakeSni => self
@@ -182,7 +202,6 @@ pub(super) fn harness(group_domains: &[&str], default_route: RoutePolicy) -> Har
             enabled: true,
             homepage: None,
             default_route,
-            verify: VerifyMode::Real,
             hidden: false,
         })
         .unwrap();
@@ -219,6 +238,7 @@ pub(super) fn test_plan(mode: TlsMode, sni: Option<&str>) -> ConnectPlan {
         sni: sni.map(ToOwned::to_owned),
         verify: Default::default(),
         ech_config: None,
+        ech_source: None,
         tls: true,
         source: IpSource::Remote,
         rule_index: None,

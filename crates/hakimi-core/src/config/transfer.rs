@@ -301,7 +301,7 @@ impl SiteBundle {
 mod tests {
     use super::*;
     use crate::config::{
-        DohEndpoint, DomainRule, ImageRelayRule, ProxyMode, RoutePolicy, VerifyMode,
+        DohEndpoint, DomainRule, ImageRelayRule, ProxyMode, RoutePolicy,
     };
     use crate::paths::Paths;
     use serde_json::json;
@@ -488,7 +488,6 @@ mod tests {
             ],
             homepage: Some("https://custom.example/".to_string()),
             default_route: RoutePolicy::sni(vec!["front.example".to_string()]),
-            verify: VerifyMode::Sni,
             ..GroupConfig::default()
         };
         site.enabled = true;

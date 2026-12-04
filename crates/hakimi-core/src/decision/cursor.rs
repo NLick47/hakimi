@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use crate::config::{AppConfig, EchSource, GroupConfig, RouteAttempt, RoutePolicy};
+use crate::config::{AppConfig, EchSource, GroupConfig, RouteAttempt, RoutePolicy, VerifyMode};
 use crate::resolver::EchOutcome;
 use crate::status::AttemptRecord;
 use crate::strategy::{FailureReason, IpSource, TlsMode};
@@ -19,6 +19,9 @@ use super::types::{Candidate, DohExpansion};
 /// to the race window, and names that cannot work are dropped by the rejection
 /// list anyway.
 const MAX_SNI_CANDIDATES: usize = 3;
+
+/// A variant that produced no plan leaves no attempt record, so it must say so here.
+const MAX_SKIP_NOTES: usize = 8;
 
 /// Result of matching a host against the configured groups.
 pub enum Route {
@@ -77,6 +80,9 @@ pub struct RouteCursor {
     current: Option<Candidate>,
     /// ECHConfigList cache per source (own / shared).
     ech_configs: [Option<Vec<u8>>; 2],
+    /// Which record each slot's config came from; a borrowed profile answers
+    /// an `ech:shared` attempt, but the ladder may have found an own record.
+    ech_kinds: [Option<EchSource>; 2],
     ech_checked: [bool; 2],
     ech_errors: [Option<String>; 2],
     /// Fake SNI candidates for the current SNI attempt.
@@ -85,6 +91,7 @@ pub struct RouteCursor {
     sni_index: usize,
     network: Arc<str>,
     attempts: Vec<AttemptRecord>,
+    skips: Vec<String>,
     last_reason: Option<FailureReason>,
     last_detail: Option<String>,
     skipped: HashSet<u64>,
@@ -114,6 +121,7 @@ impl RouteCursor {
         config: Arc<AppConfig>,
         user: Option<Arc<[IpAddr]>>,
         only_ip: Option<IpAddr>,
+        remember: bool,
     ) -> Self {
         let group = &config.groups[group_index];
         let max = config.advanced.max_candidates_per_domain;
@@ -235,8 +243,30 @@ impl RouteCursor {
             })
             .collect();
         ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        let candidates: Vec<Candidate> =
+        let mut candidates: Vec<Candidate> =
             ranked.into_iter().map(|(_, candidate)| candidate).collect();
+        if engine.ipv6_dead() && candidates.iter().any(|candidate| candidate.ip.is_ipv4()) {
+            candidates.retain(|candidate| candidate.ip.is_ipv4());
+        }
+
+        let mut skips: Vec<String> = Vec::new();
+        let known = user
+            .iter()
+            .flat_map(|ips| ips.iter().copied())
+            .map(|ip| (ip, "user"))
+            .chain(
+                remote
+                    .iter()
+                    .flat_map(|ips| ips.iter().copied())
+                    .map(|ip| (ip, "remote")),
+            );
+        for (ip, label) in known {
+            if engine.ip_rejected(&domain, ip) {
+                skips.push(format!(
+                    "{ip} ({label}) not dialled: address rejection window is active"
+                ));
+            }
+        }
 
         let route = group
             .domains
@@ -249,8 +279,14 @@ impl RouteCursor {
             vec![RouteAttempt::Direct]
         };
         // Lead with the mode that last worked: the configured first attempt is
-        // often the handshake this network resets.
-        if let Some(mode) = last_good.as_ref().and_then(|entry| entry.mode) {
+        // often the handshake this network resets. `Direct` never leads over a
+        // configured accelerated mode: the race sees handshakes, so a throttled
+        // direct route keeps winning while its transfers crawl.
+        if let Some(mode) = last_good
+            .as_ref()
+            .and_then(|entry| entry.mode)
+            .filter(|mode| *mode != TlsMode::Direct)
+        {
             if let Some(index) = route_attempts.iter().position(|attempt| attempt.mode() == mode) {
                 let attempt = route_attempts.remove(index);
                 route_attempts.insert(0, attempt);
@@ -288,14 +324,16 @@ impl RouteCursor {
             attempt_index: 0,
             current: None,
             ech_configs: [None, None],
+            ech_kinds: [None, None],
             ech_checked: [false, false],
             ech_errors: [None, None],
             sni_candidates: Vec::new(),
             sni_attempt: None,
             sni_index: 0,
             network: network_id_arc(),
-            remember: only_ip.is_none(),
+            remember: remember && only_ip.is_none(),
             attempts: Vec::new(),
+            skips,
             last_reason: None,
             last_detail: None,
             skipped: HashSet::new(),
@@ -516,6 +554,11 @@ impl RouteCursor {
             }
             let attempt = self.route_attempts[self.attempt_index].clone();
             if self.engine.route_rejected(&self.domain, attempt.mode()) {
+                let mode = attempt.mode();
+                self.note_skip(format!(
+                    "{} not dialled: route rejected by an HTTP error in the window",
+                    mode.as_str()
+                ));
                 self.attempt_index += 1;
                 continue;
             }
@@ -527,8 +570,9 @@ impl RouteCursor {
             match attempt {
                 RouteAttempt::Direct => {
                     self.attempt_index += 1;
-                    let plan = self.build_plan(candidate, TlsMode::Direct, None, None);
-                    if self.take_skipped(&plan) {
+                    let plan =
+                        self.build_plan(candidate, TlsMode::Direct, None, None, None, VerifyMode::Real);
+                    if self.take_skipped_plan(&plan) {
                         continue;
                     }
                     return Some(plan);
@@ -536,45 +580,86 @@ impl RouteCursor {
                 RouteAttempt::Ech { ech } => {
                     let slot = ech_slot(ech);
                     if !self.ech_checked[slot] {
-                        match self
-                            .engine
-                            .resolver
-                            .doh_ech_config(&self.domain, ech == EchSource::Shared)
-                            .await
+                        // Only an `own` request can be skipped before the lookup:
+                        // it never borrows, so the retired profile is the only
+                        // answer it could get. `ech:shared` is answered by the
+                        // domain's own record first, and that record has its own
+                        // verdict, which is checked on the resolved `kind` below.
+                        if ech == EchSource::Own
+                            && self.engine.ech_profile_disabled(&self.domain, ech)
                         {
-                            Ok(EchOutcome {
-                                config,
-                                source,
-                                stale,
-                                ..
-                            }) => {
-                                self.ech_configs[slot] = Some(config);
-                                if self.doh.source.is_none() {
-                                    self.doh.source = Some(source);
+                            self.ech_errors[slot] = Some(format!(
+                                "{ech:?} profile retired: its public name is not covered by this origin's certificate"
+                            ));
+                            self.ech_checked[slot] = true;
+                        } else {
+                            match self
+                                .engine
+                                .resolver
+                                .doh_ech_config(&self.domain, ech == EchSource::Shared)
+                                .await
+                            {
+                                Ok(EchOutcome {
+                                    config,
+                                    kind,
+                                    source,
+                                    stale,
+                                    ..
+                                }) => {
+                                    self.ech_kinds[slot] = Some(kind);
+                                    self.ech_configs[slot] = Some(config);
+                                    if self.doh.source.is_none() {
+                                        self.doh.source = Some(source);
+                                    }
+                                    self.doh.stale |= stale;
                                 }
-                                self.doh.stale |= stale;
+                                Err(error) => {
+                                    self.ech_errors[slot] = Some(format!("{error:#}"));
+                                }
                             }
-                            Err(error) => {
-                                self.ech_errors[slot] = Some(format!("{error:#}"));
-                            }
+                            // Mark the attempt only after the await: if the race that
+                            // requested this plan is cancelled mid-query, the next plan
+                            // request retries instead of permanently dropping ECH.
+                            self.ech_checked[slot] = true;
                         }
-                        // Mark the attempt only after the await: if the race that
-                        // requested this plan is cancelled mid-query, the next plan
-                        // request retries instead of permanently dropping ECH.
-                        self.ech_checked[slot] = true;
                     }
                     self.attempt_index += 1;
                     // A missing config never dialled; keep the real reason.
                     let Some(config) = self.ech_configs[slot].clone() else {
+                        self.note_skip(format!(
+                            "ech:{} not dialled: no ECHConfig was resolved",
+                            if ech == EchSource::Shared { "shared" } else { "own" }
+                        ));
                         continue;
                     };
-                    let plan = self.build_plan(candidate, TlsMode::Ech, None, Some(config));
-                    if self.take_skipped(&plan) {
+                    let kind = self.ech_kinds[slot].unwrap_or(ech);
+                    // The declared source is only a request: the ladder may have
+                    // answered with the other record, and that is the one whose
+                    // verdict applies.
+                    if self.engine.ech_profile_disabled(&self.domain, kind) {
+                        self.ech_errors[slot] = Some(format!(
+                            "{kind:?} profile retired: the resolved record is disabled for this domain"
+                        ));
+                        self.note_skip(format!(
+                            "ech:{} not dialled: the resolved profile is retired",
+                            if kind == EchSource::Shared { "shared" } else { "own" }
+                        ));
+                        continue;
+                    }
+                    let plan = self.build_plan(
+                        candidate,
+                        TlsMode::Ech,
+                        None,
+                        Some(config),
+                        Some(kind),
+                        VerifyMode::Real,
+                    );
+                    if self.take_skipped_plan(&plan) {
                         continue;
                     }
                     return Some(plan);
                 }
-                RouteAttempt::Sni { sni: hosts } => {
+                RouteAttempt::Sni { sni: hosts, verify } => {
                     if self.sni_attempt != Some(self.attempt_index) {
                         self.sni_candidates = self.sni_candidates_for(&hosts);
                         self.sni_attempt = Some(self.attempt_index);
@@ -583,13 +668,20 @@ impl RouteCursor {
                     if self.sni_index >= self.sni_candidates.len() {
                         // The SNI list is exhausted for this candidate; the next
                         // candidate sweeps the same list again.
+                        if self.sni_candidates.is_empty() {
+                            self.note_skip(
+                                "sni not dialled: every candidate name is in a rejection window"
+                                    .to_string(),
+                            );
+                        }
                         self.attempt_index += 1;
                         continue;
                     }
                     let sni = self.sni_candidates[self.sni_index].clone();
                     self.sni_index += 1;
-                    let plan = self.build_plan(candidate, TlsMode::FakeSni, sni, None);
-                    if self.take_skipped(&plan) {
+                    let plan =
+                        self.build_plan(candidate, TlsMode::FakeSni, sni, None, None, verify);
+                    if self.take_skipped_plan(&plan) {
                         continue;
                     }
                     return Some(plan);
@@ -604,6 +696,8 @@ impl RouteCursor {
         mode: TlsMode,
         sni: Option<String>,
         ech: Option<Vec<u8>>,
+        ech_source: Option<EchSource>,
+        verify: VerifyMode,
     ) -> ConnectPlan {
         ConnectPlan {
             domain: self.domain.clone(),
@@ -612,7 +706,8 @@ impl RouteCursor {
             port: self.port,
             mode,
             sni,
-            verify: self.group().verify,
+            verify,
+            ech_source,
             ech_config: ech,
             tls: self.tls,
             source: candidate.source,
@@ -628,6 +723,25 @@ impl RouteCursor {
             return false;
         }
         self.skipped.remove(&plan.identity())
+    }
+
+    fn take_skipped_plan(&mut self, plan: &ConnectPlan) -> bool {
+        if !self.take_skipped(plan) {
+            return false;
+        }
+        self.note_skip(format!(
+            "{}@{} not dialled: already attempted through the cached route",
+            plan.mode.as_str(),
+            plan.ip
+        ));
+        true
+    }
+
+    fn note_skip(&mut self, detail: String) {
+        tracing::debug!(domain = %self.domain, detail = %detail, "candidate not dialled");
+        if self.skips.len() < MAX_SKIP_NOTES {
+            self.skips.push(detail);
+        }
     }
 
     async fn next_candidate(&mut self) -> Option<Candidate> {
@@ -669,6 +783,24 @@ impl RouteCursor {
                 let expansion = engine
                     .expand_doh(&self.domain, &mut self.candidates, limit)
                     .await;
+                if self.engine.ipv6_dead()
+                    && self.candidates.iter().any(|candidate| candidate.ip.is_ipv4())
+                {
+                    // `retain` shifts the list under the cursor: recompute how many
+                    // survivors sit before it, or the appended v4 answer is skipped.
+                    let mut kept_before = 0;
+                    let mut seen = 0;
+                    let cursor = self.candidate_index;
+                    self.candidates.retain(|candidate| {
+                        let keep = candidate.ip.is_ipv4();
+                        if keep && seen < cursor {
+                            kept_before += 1;
+                        }
+                        seen += 1;
+                        keep
+                    });
+                    self.candidate_index = kept_before;
+                }
                 // Set the flag only after the await: a cancelled race must not
                 // permanently skip the DoH expansion for this route cursor.
                 self.doh_loaded = true;
@@ -728,9 +860,13 @@ impl RouteCursor {
             detail = %detail,
             "upstream candidate failed"
         );
-        // Masked names only prove reachability, so they explain a failure last.
+        // Masked names only prove reachability, and a profile verdict covers one
+        // optional variant: neither may become the headline over a tighter verdict.
         let masked = plan.mode == TlsMode::FakeSni;
-        if !masked || self.last_reason.is_none() {
+        let outranks = self
+            .last_reason
+            .is_none_or(|known| !masked && reason.rank() > known.rank());
+        if outranks {
             self.last_reason = Some(reason);
             self.last_detail = Some(detail.clone());
         }
@@ -743,16 +879,32 @@ impl RouteCursor {
             detail: Some(detail),
             latency_ms,
         });
-        if reason.is_ip_level() {
+        // A diagnostic is an observation, not routing: its samples must not
+        // move the ranking that real traffic races on.
+        if self.remember && reason.is_ip_level() {
             self.engine
                 .record_ip(&plan.domain, plan.ip, None, IpOutcome::AddressFailed);
         }
-        // A certificate that cannot cover the domain is a verdict about the
-        // name, not the address: drop it for this domain so the next cold
-        // connection does not spend another handshake on it.
-        if plan.mode == TlsMode::FakeSni && reason == FailureReason::CertInvalid {
-            self.engine
-                .note_sni_rejection(&plan.domain, plan.sni.clone());
+        // Only a timeout says anything about the local IPv6 path; a refusal or
+        // an unreachable network is the peer's answer, and a healthy stack must
+        // not be written off for it.
+        if self.remember && plan.ip.is_ipv6() && reason == FailureReason::TcpTimeout {
+            self.engine.note_v6_timeout();
+        }
+        // Only the origin's own verdict retires a name; interception is transient.
+        // A diagnostic is an observation, not routing: it must not retire a name
+        // or a profile that real traffic still depends on.
+        if self.remember {
+            if plan.mode == TlsMode::FakeSni && reason == FailureReason::CertInvalid {
+                self.engine
+                    .note_sni_rejection(&plan.domain, plan.sni.clone());
+            }
+            if plan.mode == TlsMode::Ech && reason == FailureReason::EchProfileMismatch {
+                // Blame the profile that was dialled, not every borrowed one.
+                if let Some(source) = plan.ech_source {
+                    self.engine.disable_ech_profile(&plan.domain, source);
+                }
+            }
         }
     }
 
@@ -762,6 +914,25 @@ impl RouteCursor {
     /// the plan cache and the outcome can share it instead of deep-copying
     /// the domain, group and SNI strings.
     pub fn note_success(&mut self, plan: Arc<ConnectPlan>, latency_ms: u64) -> DecisionOutcome {
+        self.succeed(plan, latency_ms, true)
+    }
+
+    /// Record a successful raw-CONNECT dial: TCP answered, the browser performs
+    /// the TLS handshake on the tunnel, so only the address is proven.
+    pub fn note_tunnel_success(
+        &mut self,
+        plan: Arc<ConnectPlan>,
+        latency_ms: u64,
+    ) -> DecisionOutcome {
+        self.succeed(plan, latency_ms, false)
+    }
+
+    fn succeed(
+        &mut self,
+        plan: Arc<ConnectPlan>,
+        latency_ms: u64,
+        tls_proven: bool,
+    ) -> DecisionOutcome {
         let diagnostics = self.engine.record_success(
             &plan,
             latency_ms,
@@ -769,22 +940,24 @@ impl RouteCursor {
             &self.doh,
             &self.config,
             self.remember,
+            tls_proven,
         );
-        if plan.mode == TlsMode::FakeSni {
+        if self.remember
+            && tls_proven
+            && plan.mode == TlsMode::FakeSni
+            && plan.verify == crate::config::VerifyMode::Real
+        {
             self.engine
                 .clear_sni_rejection(&plan.domain, plan.sni.as_deref());
-            // A name that was not verified is not a proven route: remembering
-            // it would lead the next `real` connection with a handshake that
-            // is expected to fail.
-            if plan.verify == crate::config::VerifyMode::Real {
-                self.engine.cache.put_sni(crate::cache::CachedSni {
-                    group: self.group().id.clone(),
-                    domain: self.domain.clone(),
-                    network_id: self.network.to_string(),
-                    sni: plan.sni.clone(),
-                    saved_at: now(),
-                });
-            }
+            // Only a verified name is a proven route; an unverified handshake
+            // would lead the next `real` connection into a known failure.
+            self.engine.cache.put_sni(crate::cache::CachedSni {
+                group: self.group().id.clone(),
+                domain: self.domain.clone(),
+                network_id: self.network.to_string(),
+                sni: plan.sni.clone(),
+                saved_at: now(),
+            });
         }
         self.finished = true;
         self.succeeded = true;
@@ -827,6 +1000,9 @@ impl RouteCursor {
         }
         if self.skip_once {
             detail.push("last-good cache was skipped once after a catalog update".into());
+        }
+        if !self.skips.is_empty() {
+            detail.push(format!("not dialled: {}", self.skips.join(", ")));
         }
         // An empty route policy and an empty candidate list both end the
         // cursor, but they are different problems. Without this note the

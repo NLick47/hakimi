@@ -22,6 +22,8 @@ pub struct ConnectPlan {
     pub verify: VerifyMode,
     /// Raw ECHConfigList for `TlsMode::Ech`.
     pub ech_config: Option<Vec<u8>>,
+    /// Which ECH profile produced `ech_config`; a failure is blamed on that one.
+    pub ech_source: Option<crate::config::EchSource>,
     /// Whether this plan terminates TLS (false only for plaintext HTTP forwarding).
     pub tls: bool,
     /// Which candidate list produced this IP.
@@ -34,6 +36,10 @@ pub struct ConnectPlan {
 }
 
 impl ConnectPlan {
+    /// `Off` proves nothing about the peer, so it is the one setting that cannot vouch for a route.
+    pub fn is_verified(&self) -> bool {
+        self.tls && !(self.mode == TlsMode::FakeSni && self.verify == VerifyMode::Off)
+    }
     /// A key that tells two plans apart.
     ///
     /// The skip set is consulted once per generated plan, and formatting the

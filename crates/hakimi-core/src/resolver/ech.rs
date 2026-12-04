@@ -3,6 +3,7 @@ use std::time::Instant;
 use anyhow::{bail, Result};
 
 use crate::cache::CachedEch;
+use crate::config::EchSource;
 use crate::dns::TYPE_HTTPS;
 use crate::domain::normalize_hostname_cow;
 use crate::strategy::DohSource;
@@ -18,6 +19,8 @@ const SHARED_ECH_TTL_SECS: u32 = 30 * 60;
 #[derive(Debug, Clone)]
 pub struct EchOutcome {
     pub config: Vec<u8>,
+    /// Which record produced `config`; the caller blames that one on failure.
+    pub kind: EchSource,
     pub source: DohSource,
     pub endpoint: Option<String>,
     pub stale: bool,
@@ -28,6 +31,7 @@ impl Resolver {
         if let Some(cached) = self.cache.ech(domain, true) {
             return Ok(Some(EchOutcome {
                 config: cached.ech_config,
+                kind: EchSource::Own,
                 source: DohSource::Cache,
                 endpoint: None,
                 stale: false,
@@ -57,6 +61,7 @@ impl Resolver {
         }
         Some(EchOutcome {
             config: cached.ech_config,
+            kind: EchSource::Own,
             source: DohSource::Cache,
             endpoint: None,
             stale: true,
@@ -136,16 +141,18 @@ impl Resolver {
     async fn fetch_ech_live(&self, domain: &str, allow_shared: bool) -> Result<EchOutcome> {
         let mut live_error: Option<anyhow::Error> = None;
         let mut live_failed = false;
-        // A remembered authoritative NODATA proves the HTTPS RR and its ECH
-        // config are gone. Skipping the live query is fine; resurrecting the
-        // stale config is not. A mere failure entry must keep falling through
-        // to query_one_type so the stale config stays available as a last
-        // resort.
-        if self.cache.doh_negative_authoritative(&domain, TYPE_HTTPS) {
-            bail!("HTTPS RR for `{domain}` does not contain an ECH config");
-        }
-        match self.query_one_type(&domain, TYPE_HTTPS).await {
-            Ok(query) => {
+        // A remembered authoritative NODATA proves this host publishes no record.
+        // It says nothing about the borrowed profile, whose record lives on
+        // another name, so the shared fallback below still has to run.
+        let owned_gone = self.cache.doh_negative_authoritative(&domain, TYPE_HTTPS);
+        let queried = if owned_gone {
+            None
+        } else {
+            Some(self.query_one_type(&domain, TYPE_HTTPS).await)
+        };
+        match queried {
+            None => {}
+            Some(Ok(query)) => {
                 // A successful NODATA answer is authoritative when every
                 // endpoint agreed. If another endpoint failed or was cut off
                 // before answering, keep the stale config as a last resort,
@@ -163,13 +170,14 @@ impl Resolver {
                     });
                     return Ok(EchOutcome {
                         config: ech,
+                        kind: EchSource::Own,
                         source: query.source,
                         endpoint: Some(query.endpoint),
                         stale: false,
                     });
                 }
             }
-            Err(error) => {
+            Some(Err(error)) => {
                 live_failed = true;
                 live_error = Some(error);
             }
@@ -178,14 +186,8 @@ impl Resolver {
         if allow_shared && domain != SHARED_ECH_DOMAIN {
             match self.shared_cloudflare_ech().await {
                 Ok(outcome) => {
-                    // Cache the shared config under the requesting host too, so subsequent
-                    // decisions for this host skip the (always empty) HTTPS RR query.
-                    self.cache.put_ech(CachedEch {
-                        domain: domain.to_string(),
-                        ech_config: outcome.config.clone(),
-                        ttl_secs: SHARED_ECH_TTL_SECS,
-                        fetched_at: now(),
-                    });
+                    // Not cached under this host: the borrowed profile must stay
+                    // distinguishable from the host's own record.
                     return Ok(outcome);
                 }
                 Err(error) => {
@@ -212,6 +214,7 @@ impl Resolver {
                 );
                 return Ok(EchOutcome {
                     config,
+                    kind: EchSource::Own,
                     source: DohSource::Cache,
                     endpoint: None,
                     stale: true,
@@ -243,6 +246,7 @@ impl Resolver {
             let config = cached.ech_config;
             return Ok(EchOutcome {
                 config,
+                kind: EchSource::Shared,
                 source: DohSource::Cache,
                 endpoint: None,
                 stale: false,
@@ -266,6 +270,7 @@ impl Resolver {
                     );
                     return Ok(EchOutcome {
                         config: ech,
+                        kind: EchSource::Shared,
                         source: query.source,
                         endpoint: Some(query.endpoint),
                         stale: false,
@@ -296,6 +301,7 @@ impl Resolver {
                     tracing::info!("using shared Cloudflare ECH config from AliDNS");
                     return Ok(EchOutcome {
                         config: ech,
+                        kind: EchSource::Shared,
                         source: DohSource::Custom,
                         endpoint: Some("AliDNS".to_string()),
                         stale: false,
@@ -309,6 +315,7 @@ impl Resolver {
             if let Some(cached) = self.cache.ech(SHARED_ECH_DOMAIN, false) {
                 return Ok(EchOutcome {
                     config: cached.ech_config,
+                    kind: EchSource::Shared,
                     source: DohSource::Cache,
                     endpoint: None,
                     stale: true,
