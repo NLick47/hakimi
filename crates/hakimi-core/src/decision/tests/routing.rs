@@ -1554,3 +1554,132 @@ async fn an_exhausted_cursor_reports_the_last_attempt_error() {
         );
     }
 }
+
+// -- post-timeout DoH lookup ------------------------------------------------
+
+fn resolution(ips: &[IpAddr]) -> DohResolution {
+    DohResolution {
+        ips: ips.to_vec(),
+        source: DohSource::Primary,
+        endpoint: "primary".into(),
+        stale: false,
+        ttl: 60,
+        fallback_used: false,
+    }
+}
+
+/// Every known address times out, so the answer set itself must be re-resolved.
+#[tokio::test]
+async fn a_post_timeout_lookup_runs_when_every_candidate_tcp_times_out() {
+    let h = harness(&["example.com"], RoutePolicy::direct());
+    *h.remote.catalog.lock() = true;
+    let catalog: IpAddr = "203.0.113.7".parse().unwrap();
+    let burned: IpAddr = "203.0.113.9".parse().unwrap();
+    let live: IpAddr = "9.9.9.9".parse().unwrap();
+    *h.remote.ips.lock() = Some(vec![catalog]);
+    h.prober.dead_tcp.lock().extend([catalog, burned]);
+    h.prober.working.lock().insert(live);
+    h.resolver.answers.lock().push_back(Ok(resolution(&[burned])));
+    h.resolver
+        .uncached_answers
+        .lock()
+        .push_back(Ok(resolution(&[live])));
+
+    let outcome = h.engine.decide_https("example.com").await;
+
+    let plan = outcome
+        .plan
+        .expect("the address from the cache-bypassing lookup must be dialled");
+    assert_eq!(plan.ip, live);
+    assert_eq!(
+        h.resolver.doh_calls.load(Ordering::SeqCst),
+        1,
+        "the cached lookup still supplies the first answer"
+    );
+    assert_eq!(
+        h.resolver.uncached_calls.load(Ordering::SeqCst),
+        1,
+        "the burned answer set must be re-resolved without the cache"
+    );
+}
+
+#[tokio::test]
+async fn a_second_connection_reuses_the_post_timeout_cooldown() {
+    let h = harness(&["example.com"], RoutePolicy::direct());
+    *h.remote.catalog.lock() = true;
+    let catalog: IpAddr = "203.0.113.7".parse().unwrap();
+    let burned: IpAddr = "203.0.113.9".parse().unwrap();
+    let also_dead: IpAddr = "203.0.113.10".parse().unwrap();
+    *h.remote.ips.lock() = Some(vec![catalog]);
+    h.prober
+        .dead_tcp
+        .lock()
+        .extend([catalog, burned, also_dead]);
+
+    h.resolver.answers.lock().push_back(Ok(resolution(&[burned])));
+    h.resolver
+        .uncached_answers
+        .lock()
+        .push_back(Ok(resolution(&[also_dead])));
+    let first = h.engine.decide_https("example.com").await;
+    assert!(first.plan.is_none(), "every address times out");
+
+    h.resolver.answers.lock().push_back(Ok(resolution(&[burned])));
+    h.resolver
+        .uncached_answers
+        .lock()
+        .push_back(Ok(resolution(&[also_dead])));
+    let second = h.engine.decide_https("example.com").await;
+    assert!(second.plan.is_none());
+
+    assert_eq!(
+        h.resolver.doh_calls.load(Ordering::SeqCst),
+        2,
+        "each connection still runs the ordinary lookup"
+    );
+    assert_eq!(
+        h.resolver.uncached_calls.load(Ordering::SeqCst),
+        1,
+        "the per-domain cooldown must absorb the second connection"
+    );
+}
+
+#[tokio::test]
+async fn a_mixed_failure_set_never_triggers_the_post_timeout_lookup() {
+    let h = harness(&["example.com"], RoutePolicy::direct());
+    *h.remote.catalog.lock() = true;
+    let silent: IpAddr = "203.0.113.12".parse().unwrap();
+    let reset: IpAddr = "203.0.113.13".parse().unwrap();
+    *h.remote.ips.lock() = Some(vec![silent, reset]);
+    h.prober.dead_tcp.lock().insert(silent);
+
+    let outcome = h.engine.decide_https("example.com").await;
+
+    assert!(outcome.plan.is_none());
+    assert_eq!(
+        h.resolver.uncached_calls.load(Ordering::SeqCst),
+        0,
+        "only an all-timeout trace justifies re-resolving"
+    );
+}
+
+/// A manual probe must stay on the address the user typed.
+#[tokio::test]
+async fn a_forced_probe_never_triggers_the_post_timeout_lookup() {
+    let h = harness(&["example.com"], RoutePolicy::direct());
+    let ip: IpAddr = "203.0.113.14".parse().unwrap();
+    h.prober.dead_tcp.lock().insert(ip);
+    h.resolver
+        .uncached_answers
+        .lock()
+        .push_back(Ok(resolution(&["9.9.9.9".parse().unwrap()])));
+
+    let outcome = h.engine.decide_https_for_ip("example.com", ip).await;
+
+    assert!(outcome.plan.is_none());
+    assert_eq!(
+        h.resolver.uncached_calls.load(Ordering::SeqCst),
+        0,
+        "the forced probe must stay on the entered address"
+    );
+}

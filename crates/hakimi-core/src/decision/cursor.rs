@@ -61,6 +61,7 @@ pub struct RouteCursor {
     /// Manual probe: dial exactly the forced address and never expand to DoH.
     forced_ip: bool,
     doh_loaded: bool,
+    doh_escalated: bool,
     doh: DohExpansion,
     skip_once: bool,
     /// Whether this cursor already consumed the one-shot catalog update hint.
@@ -278,6 +279,7 @@ impl RouteCursor {
             candidate_index: 0,
             forced_ip: false,
             doh_loaded: false,
+            doh_escalated: false,
             doh: DohExpansion::default(),
             skip_once,
             skip_consumed: false,
@@ -675,8 +677,30 @@ impl RouteCursor {
                     continue;
                 }
             }
+            // Every attempt failed with a TCP timeout: the answer set is
+            // exhausted, not the name. Ask once more without the cache.
+            if !self.doh_escalated && self.only_tcp_timeouts() {
+                self.doh_escalated = true;
+                let limit = self.candidates.len().saturating_add(self.max);
+                let engine = self.engine.clone();
+                let expansion = engine
+                    .expand_doh_after_timeouts(&self.domain, &mut self.candidates, limit)
+                    .await;
+                merge_expansion(&mut self.doh, expansion);
+                if self.candidate_index < self.candidates.len() {
+                    continue;
+                }
+            }
             return None;
         }
+    }
+
+    fn only_tcp_timeouts(&self) -> bool {
+        !self.attempts.is_empty()
+            && self
+                .attempts
+                .iter()
+                .all(|attempt| attempt.error == Some(FailureReason::TcpTimeout))
     }
 
     /// Record a failed real connection attempt. The caller then asks for the next plan.

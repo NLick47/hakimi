@@ -1548,3 +1548,72 @@ async fn expired_ech_is_served_without_waiting_for_doh() {
 
     std::mem::forget(dir);
 }
+
+/// Two addresses from one peer are not enough when the caller knows that peer's
+/// answer is dead: the walk has to reach the next endpoint for a new address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_uncached_lookup_walks_to_a_second_source() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let (resolver, servers) = resolver_with(&[DohMode::Wide, DohMode::Answer([203, 0, 113, 7])])
+        .await;
+
+    let cached = resolver.resolve_ips("example.com").await.unwrap();
+    assert_eq!(cached.ips.len(), 4, "two addresses per family");
+    assert_eq!(
+        servers[1].requests.load(Ordering::Relaxed),
+        0,
+        "one peer's wide answer completes an ordinary lookup"
+    );
+
+    let forced = resolver.resolve_uncached("example.com", 2).await.unwrap();
+    assert_eq!(servers[1].requests.load(Ordering::Relaxed), 2, "A and AAAA");
+    let added: std::net::IpAddr = "203.0.113.7".parse().unwrap();
+    assert!(
+        forced.ips.contains(&added),
+        "the second source must add its address: {:?}",
+        forced.ips
+    );
+    assert_eq!(forced.ips.len(), 5, "three IPv4 plus two IPv6");
+}
+
+/// A negative entry written after a failed endpoint round must not answer a
+/// lookup whose whole purpose is to ask again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_uncached_lookup_clears_a_negative_entry() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path());
+    paths.ensure().unwrap();
+    let ca = CertificateAuthority::load_or_create(&paths).unwrap();
+    let roots = dir.path().join("extra-root.pem");
+    std::fs::write(&roots, ca.ca_pem()).unwrap();
+    std::env::set_var("HAKIMI_EXTRA_ROOT_CA", &roots);
+
+    let primary = DohServer::spawn(ca.server_config("127.0.0.1").unwrap(), [93, 184, 216, 34], false)
+        .await;
+    let config = Arc::new(ConfigManager::load_or_create(&paths).unwrap());
+    config
+        .mutate(|config| {
+            config.doh.primary = format!("https://127.0.0.1:{}/dns-query", primary.addr.port());
+            config.doh.fallback = config.doh.primary.clone();
+            config.catalogs.timeout_secs = 1;
+            Ok(())
+        })
+        .unwrap();
+    let cache = Arc::new(CacheManager::load(paths.state_file()).unwrap());
+    let catalogs = CatalogManager::load(&paths, config.clone(), cache.clone()).unwrap();
+    let resolver = Resolver::new(cache.clone(), config, catalogs);
+
+    cache.put_doh_negative("example.com", TYPE_A, 60, true);
+    assert!(
+        resolver.resolve_ips("example.com").await.is_err(),
+        "the negative entry blocks the ordinary path"
+    );
+
+    let forced = resolver.resolve_uncached("example.com", 1).await.unwrap();
+    assert_eq!(
+        forced.ips,
+        vec!["93.184.216.34".parse::<std::net::IpAddr>().unwrap()]
+    );
+    assert!(primary.requests.load(Ordering::Relaxed) > 0);
+}

@@ -37,7 +37,9 @@ impl RemoteIpProvider for FakeRemote {
 #[derive(Default)]
 pub(super) struct FakeResolver {
     pub(super) answers: Mutex<VecDeque<Result<DohResolution, String>>>,
+    pub(super) uncached_answers: Mutex<VecDeque<Result<DohResolution, String>>>,
     pub(super) doh_calls: AtomicUsize,
+    pub(super) uncached_calls: AtomicUsize,
     pub(super) ech_calls: AtomicUsize,
 }
 #[async_trait]
@@ -48,6 +50,15 @@ impl IpResolver for FakeResolver {
             Some(Ok(answer)) => Ok(answer),
             Some(Err(error)) => Err(anyhow::anyhow!(error)),
             None => Err(anyhow::anyhow!("no answer queued")),
+        }
+    }
+
+    async fn doh_ips_uncached(&self, _domain: &str) -> Result<DohResolution> {
+        self.uncached_calls.fetch_add(1, Ordering::SeqCst);
+        match self.uncached_answers.lock().pop_front() {
+            Some(Ok(answer)) => Ok(answer),
+            Some(Err(error)) => Err(anyhow::anyhow!(error)),
+            None => Err(anyhow::anyhow!("no uncached answer queued")),
         }
     }
 

@@ -41,6 +41,9 @@ pub struct DohResolution {
 #[async_trait::async_trait]
 pub trait IpResolver: Send + Sync {
     async fn doh_ips(&self, domain: &str) -> Result<DohResolution>;
+    async fn doh_ips_uncached(&self, domain: &str) -> Result<DohResolution> {
+        self.doh_ips(domain).await
+    }
     async fn doh_ech_config(&self, domain: &str, allow_shared: bool) -> Result<EchOutcome>;
 }
 
@@ -48,6 +51,11 @@ pub trait IpResolver: Send + Sync {
 impl IpResolver for Resolver {
     async fn doh_ips(&self, domain: &str) -> Result<DohResolution> {
         self.resolve_ips(domain).await
+    }
+
+    async fn doh_ips_uncached(&self, domain: &str) -> Result<DohResolution> {
+        // The burned answer was the first peer's, so one source is not enough.
+        self.resolve_uncached(domain, 2).await
     }
 
     async fn doh_ech_config(&self, domain: &str, allow_shared: bool) -> Result<EchOutcome> {
@@ -132,7 +140,31 @@ impl Resolver {
         self.resolve_live_ips(&domain).await
     }
 
+    /// Resolve ignoring every cached answer, for a caller whose addresses just
+    /// failed. Skips the fresh/stale answer and the negative entry, keeps the
+    /// single-flight lock.
+    pub async fn resolve_uncached(
+        &self,
+        domain: &str,
+        sources_floor: usize,
+    ) -> Result<DohResolution> {
+        let domain = normalize_hostname_cow(domain)?;
+        let _guard = self.query_lock(format!("ip|{domain}")).await;
+        // A negative entry would bail out without asking anyone.
+        self.cache.clear_doh_negative(&domain, TYPE_A);
+        self.cache.clear_doh_negative(&domain, TYPE_AAAA);
+        self.resolve_live_ips_with(&domain, sources_floor).await
+    }
+
     pub(super) async fn resolve_live_ips(&self, domain: &str) -> Result<DohResolution> {
+        self.resolve_live_ips_with(domain, 1).await
+    }
+
+    pub(super) async fn resolve_live_ips_with(
+        &self,
+        domain: &str,
+        sources_floor: usize,
+    ) -> Result<DohResolution> {
         let mut attempts = Vec::new();
         let mut fallback_used = false;
         let mut last_error: Option<anyhow::Error> = None;
@@ -145,9 +177,9 @@ impl Resolver {
         // path at one round trip, and it is the only way a dual-stack host gets an IPv6
         // candidate: the old "AAAA only when A came back empty" rule quietly made every
         // host with an A record IPv4-only, even when IPv4 was the filtered family.
-        let a = self.query_one_type(domain, TYPE_A);
+        let a = self.query_one_type_with(domain, TYPE_A, sources_floor);
         tokio::pin!(a);
-        let aaaa = self.query_one_type(domain, TYPE_AAAA);
+        let aaaa = self.query_one_type_with(domain, TYPE_AAAA, sources_floor);
         tokio::pin!(aaaa);
         let mut a_result: Option<Result<TypeQuery>> = None;
         let mut aaaa_result: Option<Result<TypeQuery>> = None;

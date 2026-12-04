@@ -91,6 +91,8 @@ pub struct DecisionEngine {
     /// re-probed every minute forever. Keyed by address only: the probe is a
     /// TCP dial, and many catalog domains share the same address.
     pub(super) probe_backoff: parking_lot::Mutex<HashMap<IpAddr, (u32, Instant)>>,
+    /// Per-domain post-timeout lookup cooldown; memory only, like `ip_scores`.
+    pub(super) escalate_after: parking_lot::Mutex<HashMap<String, Instant>>,
 }
 
 pub(super) const PLAN_CACHE_MAX: usize = 2048;
@@ -128,6 +130,11 @@ const RECHECK_CONFIRMATIONS: u8 = 2;
 const RECHECK_CHECKS_PER_MIN: f64 = 3.0;
 /// A domain with no successful connection for this long is not worth a probe.
 const ROUTE_ACTIVE_WINDOW: Duration = Duration::from_secs(900);
+/// Below `FOLLOWER_WAIT` (3 s) so concurrent requests still see the answer.
+const ESCALATE_BUDGET: Duration = Duration::from_secs(2);
+/// One post-timeout lookup per domain per window.
+const ESCALATE_COOLDOWN: Duration = Duration::from_secs(60);
+const ESCALATE_MAX_DOMAINS: usize = 256;
 
 /// One live route, kept so the background task can compare it.
 struct RouteQuality {
@@ -205,6 +212,7 @@ impl DecisionEngine {
             route_quality: parking_lot::RwLock::new(HashMap::new()),
             recheck_budget: parking_lot::Mutex::new((1.0, Instant::now())),
             probe_backoff: parking_lot::Mutex::new(HashMap::new()),
+            escalate_after: parking_lot::Mutex::new(HashMap::new()),
             warming: AtomicBool::new(false),
         })
     }
@@ -1996,7 +2004,75 @@ impl DecisionEngine {
         limit: usize,
     ) -> DohExpansion {
         let started = std::time::Instant::now();
-        match self.resolver.doh_ips(domain).await {
+        let result = self.resolver.doh_ips(domain).await;
+        self.absorb_doh_result(domain, candidates, limit, result, started, "doh expansion")
+    }
+
+    /// Last resort after every candidate failed with a TCP timeout: bypass the
+    /// cache that produced those addresses and ask for a second source.
+    pub(super) async fn expand_doh_after_timeouts(
+        &self,
+        domain: &str,
+        candidates: &mut Vec<Candidate>,
+        limit: usize,
+    ) -> DohExpansion {
+        if !self.claim_escalation(domain) {
+            tracing::debug!(
+                domain,
+                "skipped the post-timeout DoH lookup: this domain had one recently"
+            );
+            return DohExpansion::default();
+        }
+        let started = std::time::Instant::now();
+        let result = match tokio::time::timeout(
+            ESCALATE_BUDGET,
+            self.resolver.doh_ips_uncached(domain),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(anyhow::anyhow!(
+                "post-timeout DoH lookup exceeded {} ms",
+                ESCALATE_BUDGET.as_millis()
+            )),
+        };
+        self.absorb_doh_result(
+            domain,
+            candidates,
+            limit,
+            result,
+            started,
+            "post-timeout doh expansion",
+        )
+    }
+
+    /// `false` when this domain already had a lookup within the cooldown.
+    fn claim_escalation(&self, domain: &str) -> bool {
+        let now = Instant::now();
+        let mut table = self.escalate_after.lock();
+        if table.get(domain).is_some_and(|until| *until > now) {
+            return false;
+        }
+        if table.len() >= ESCALATE_MAX_DOMAINS {
+            table.retain(|_, until| *until > now);
+            if table.len() >= ESCALATE_MAX_DOMAINS {
+                table.clear();
+            }
+        }
+        table.insert(domain.to_string(), now + ESCALATE_COOLDOWN);
+        true
+    }
+
+    fn absorb_doh_result(
+        &self,
+        domain: &str,
+        candidates: &mut Vec<Candidate>,
+        limit: usize,
+        result: anyhow::Result<DohResolution>,
+        started: std::time::Instant,
+        label: &str,
+    ) -> DohExpansion {
+        match result {
             Ok(DohResolution {
                 ips,
                 source,
@@ -2046,7 +2122,8 @@ impl DecisionEngine {
                         answered_ips = %format_ips(&ips),
                         added = candidates.len() - before,
                         elapsed_ms = elapsed,
-                        "doh expansion was slow"
+                        "{}",
+                        format!("{label} was slow")
                     );
                 } else {
                     tracing::info!(
@@ -2057,7 +2134,8 @@ impl DecisionEngine {
                         answered_ips = %format_ips(&ips),
                         added = candidates.len() - before,
                         elapsed_ms = elapsed,
-                        "doh expansion"
+                        "{}",
+                        label
                     );
                 }
                 DohExpansion {
@@ -2071,7 +2149,8 @@ impl DecisionEngine {
                     domain = %domain,
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     error = %format!("{error:#}"),
-                    "doh expansion failed"
+                    "{}",
+                    format!("{label} failed")
                 );
                 DohExpansion {
                     source: None,

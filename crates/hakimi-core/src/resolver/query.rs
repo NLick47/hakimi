@@ -119,6 +119,7 @@ struct MergedAnswers {
     /// Empty votes required before this query concludes NODATA: two for the
     /// terminal families (A, HTTPS), one for AAAA.
     empty_confirmations: usize,
+    sources_floor: usize,
     ips: Vec<IpAddr>,
     ech: Option<Vec<u8>>,
     ttl: u32,
@@ -139,10 +140,11 @@ struct MergedAnswers {
 }
 
 impl MergedAnswers {
-    fn new(address_query: bool, empty_confirmations: usize) -> Self {
+    fn new(address_query: bool, empty_confirmations: usize, sources_floor: usize) -> Self {
         Self {
             address_query,
             empty_confirmations,
+            sources_floor,
             ips: Vec::new(),
             ech: None,
             ttl: u32::MAX,
@@ -201,7 +203,7 @@ impl MergedAnswers {
             // Two addresses give the engine a real choice; one is a single
             // point of failure. A peer repeating that one address has nothing
             // left to add, so the walk stops instead of querying the catalog.
-            self.ips.len() >= MIN_ADDRESS_CANDIDATES
+            (self.ips.len() >= MIN_ADDRESS_CANDIDATES && self.sources >= self.sources_floor)
                 || self.redundant > 0
                 || self.sources >= MAX_ANSWER_SOURCES
                 || confirmed_empty
@@ -229,6 +231,15 @@ impl MergedAnswers {
 
 impl Resolver {
     pub(super) async fn query_one_type(&self, domain: &str, qtype: u16) -> Result<TypeQuery> {
+        self.query_one_type_with(domain, qtype, 1).await
+    }
+
+    pub(super) async fn query_one_type_with(
+        &self,
+        domain: &str,
+        qtype: u16,
+        sources_floor: usize,
+    ) -> Result<TypeQuery> {
         let endpoints = self.effective_endpoints();
         if endpoints.is_empty() {
             bail!("no DoH endpoint is configured");
@@ -252,6 +263,7 @@ impl Resolver {
             } else {
                 EMPTY_CONFIRMATIONS
             },
+            sources_floor.max(1),
         );
         let mut attempts: Vec<DohAttemptError> = Vec::new();
         // Per-endpoint outcome of this query: None until the endpoint produced

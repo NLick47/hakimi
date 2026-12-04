@@ -526,6 +526,9 @@ pub(super) async fn race_tcp_plans(
                 Err((plan, reason, detail, latency)) => {
                     cursor.forget_plan(&plan);
                     cursor.note_failure(&plan, reason, detail, Some(latency));
+                    // A recorded failure can unlock a new plan, so ask the
+                    // cursor again instead of treating `None` as final.
+                    exhausted = false;
                     // Same rule as the pooled race: once a candidate has
                     // failed, the fallback is no longer speculative and should
                     // not wait for the rest of the initial hedge window.

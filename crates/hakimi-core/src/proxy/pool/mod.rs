@@ -1949,6 +1949,9 @@ impl RouteConnector {
                         // candidates after it.
                         first_start = None;
                         let _ = failure_tx.send(true);
+                        // A recorded failure can unlock a new plan, so ask the
+                        // cursor again instead of treating `None` as final.
+                        exhausted = false;
                     }
                 },
             }
