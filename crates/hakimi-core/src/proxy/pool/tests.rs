@@ -1839,34 +1839,35 @@ async fn concurrent_recovery_requests_share_one_race() {
 
 #[test]
 fn slow_host_markers_are_lock_free_and_bounded() {
-    let hosts = SlowHosts::new();
+    let hosts = HostMarkers::new();
     let ttl = Duration::from_secs(60);
-    assert!(!hosts.is_slow("slow.example"));
-    hosts.mark("slow.example", ttl);
-    assert!(hosts.is_slow("slow.example"));
-    assert!(!hosts.is_slow("healthy.example"));
+    let slow = HostMarkers::hash("slow.example");
+    assert!(!hosts.is_marked(slow));
+    hosts.mark_hash(slow, ttl);
+    assert!(hosts.is_marked(slow));
+    assert!(!hosts.is_marked(HostMarkers::hash("healthy.example")));
 
     // A different host in the same slot replaces the marker: the table is a
     // bounded hint, and a forgotten host is re-marked by its next slow reply.
     let first = "slot-a.example";
-    let first_hash = SlowHosts::hash(first);
+    let first_hash = HostMarkers::hash(first);
     let second = (0..10_000)
         .map(|index| format!("slot-b-{index}.example"))
         .find(|host| {
-            let hash = SlowHosts::hash(host);
+            let hash = HostMarkers::hash(host);
             hash != first_hash
-                && hash & (SLOW_HOST_SLOTS as u32 - 1) == first_hash & (SLOW_HOST_SLOTS as u32 - 1)
+                && hash & (HOST_MARKER_SLOTS as u32 - 1) == first_hash & (HOST_MARKER_SLOTS as u32 - 1)
         })
         .expect("a colliding slot");
-    hosts.mark(first, ttl);
-    hosts.mark(&second, ttl);
-    assert!(hosts.is_slow(&second));
-    assert!(!hosts.is_slow(first));
+    hosts.mark_hash(first_hash, ttl);
+    hosts.mark_hash(HostMarkers::hash(&second), ttl);
+    assert!(hosts.is_marked(HostMarkers::hash(&second)));
+    assert!(!hosts.is_marked(first_hash));
 }
 
 #[inline(never)]
-fn bench_slow_lookup(hosts: &SlowHosts, host: &str) -> bool {
-    hosts.is_slow(host)
+fn bench_slow_lookup(hosts: &HostMarkers, hash: u32) -> bool {
+    hosts.is_marked(hash)
 }
 
 #[test]
@@ -1877,10 +1878,11 @@ fn bench_slow_host_lookup() {
     use std::sync::RwLock;
 
     let ttl = Duration::from_secs(60);
-    let hosts = SlowHosts::new();
-    hosts.mark("slow.example", ttl);
+    let hosts = HostMarkers::new();
+    let slow = HostMarkers::hash("slow.example");
+    hosts.mark_hash(slow, ttl);
     crate::bench::measure("pool.slow_host.table", 5_000_000, || {
-        black_box(bench_slow_lookup(&hosts, "slow.example"));
+        black_box(bench_slow_lookup(&hosts, slow));
     });
 
     let mut map = HashMap::new();
@@ -1888,7 +1890,7 @@ fn bench_slow_host_lookup() {
         map.insert(format!("slow{index}.example"), Instant::now());
     }
     crate::bench::measure("pool.slow_host.table.miss", 5_000_000, || {
-        black_box(bench_slow_lookup(&hosts, "healthy.example"));
+        black_box(bench_slow_lookup(&hosts, HostMarkers::hash("healthy.example")));
     });
 
     let map = RwLock::new(map);
@@ -1910,16 +1912,20 @@ fn bench_slow_host_lookup() {
     // performs an atomic read-modify-write on the same word.
     let per_thread = 2_000_000;
     let host_storage: Vec<String> = (0..4096).map(|index| format!("h{index}.example")).collect();
+    let host_hashes: Vec<u32> = host_storage
+        .iter()
+        .map(|host| HostMarkers::hash(host))
+        .collect();
     let host_names: Vec<&str> = host_storage.iter().map(String::as_str).collect();
-    let lookup: fn(&SlowHosts, &str) -> bool = black_box(bench_slow_lookup);
+    let lookup: fn(&HostMarkers, u32) -> bool = black_box(bench_slow_lookup);
     let started = Instant::now();
     std::thread::scope(|scope| {
         for _ in 0..10 {
             scope.spawn(|| {
                 let mut acc = 0usize;
                 for _ in 0..per_thread {
-                    let host = host_names[acc & (host_names.len() - 1)];
-                    acc = acc.wrapping_add(hosts.is_slow(host) as usize + 1);
+                    let hash = host_hashes[acc & (host_hashes.len() - 1)];
+                    acc = acc.wrapping_add(lookup(&hosts, hash) as usize + 1);
                 }
                 black_box(acc);
             });

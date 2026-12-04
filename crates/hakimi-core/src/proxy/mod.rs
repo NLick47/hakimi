@@ -2,6 +2,7 @@ mod connect;
 mod download;
 mod gate;
 mod pool;
+pub(crate) mod race;
 pub(crate) mod relay;
 mod response;
 mod third_party;

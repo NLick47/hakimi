@@ -67,6 +67,7 @@ impl IpGate {
         }
     }
 
+    #[cfg(test)]
     pub fn is_idle(&self) -> bool {
         self.waiting.is_empty()
     }

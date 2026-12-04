@@ -14,11 +14,11 @@
 pub(crate) mod h2pool;
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::future::Future;
+use std::pin::Pin;
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -26,7 +26,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context as _, Result};
 use bytes::Bytes;
-use futures_util::stream::{FuturesUnordered, StreamExt};
 use http::uri::Uri;
 use http::{Method, Request, Response, Uri as HttpUri};
 use http_body_util::{Either, Full};
@@ -48,6 +47,7 @@ use crate::status::DomainDiagnostics;
 use crate::strategy::{FailureReason, TlsMode};
 
 use super::gate::IpGate;
+use super::race;
 
 /// Request body type understood by the pooled clients. Forwarded requests stream the
 /// browser body directly; warm-up requests use an empty `Full` body.
@@ -236,11 +236,6 @@ fn replayed(parts: http::request::Parts) -> Request<UpstreamBody> {
     Request::from_parts(parts, Either::Right(Full::new(Bytes::new())))
 }
 
-/// Candidates raced in parallel per batch while a cold connection hunts for a route.
-const RACE_SIZE: usize = 8;
-/// Delay between race batch member starts, so the first candidate usually wins on a
-/// healthy network and the race only costs extra handshakes when it is actually broken.
-const RACE_STAGGER: Duration = Duration::from_millis(150);
 /// How long a follower waits for the single-flight leader's verdict. A healthy
 /// discovery finishes in well under a second; a leader parked on a stalled DoH
 /// query used to hold every concurrent request for its full timeout, with no
@@ -305,18 +300,18 @@ impl UpstreamStats {
 /// process lifetime. A direct-mapped table reduces the read to one short hash
 /// and one atomic load. A slot collision only forgets an older marker; the
 /// next slow response for that host marks it again.
-struct SlowHosts {
+pub(super) struct HostMarkers {
     epoch: Instant,
     slots: Box<[AtomicU64]>,
 }
 
-const SLOW_HOST_SLOTS: usize = 256;
+const HOST_MARKER_SLOTS: usize = 256;
 
-impl SlowHosts {
+impl HostMarkers {
     fn new() -> Self {
         Self {
             epoch: Instant::now(),
-            slots: (0..SLOW_HOST_SLOTS)
+            slots: (0..HOST_MARKER_SLOTS)
                 .map(|_| AtomicU64::new(0))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
@@ -325,7 +320,7 @@ impl SlowHosts {
 
     /// FNV-1a: short authority names hash in a few nanoseconds, and the table
     /// only needs a well-spread 32-bit value, not collision resistance.
-    fn hash(host: &str) -> u32 {
+    pub(super) fn hash(host: &str) -> u32 {
         let mut hash = 0x811c_9dc5u32;
         for &byte in host.as_bytes() {
             hash ^= u32::from(byte);
@@ -335,11 +330,14 @@ impl SlowHosts {
     }
 
     fn slot(&self, hash: u32) -> &AtomicU64 {
-        &self.slots[(hash as usize) & (SLOW_HOST_SLOTS - 1)]
+        &self.slots[(hash as usize) & (HOST_MARKER_SLOTS - 1)]
     }
 
-    fn is_slow(&self, host: &str) -> bool {
-        let hash = Self::hash(host);
+    pub(super) fn authority(host: &str, port: u16) -> u32 {
+        Self::hash(host) ^ u32::from(port).wrapping_mul(0x9e37_79b9)
+    }
+
+    pub(super) fn is_marked(&self, hash: u32) -> bool {
         let packed = self.slot(hash).load(Ordering::Acquire);
         if (packed >> 32) as u32 != hash {
             return false;
@@ -348,8 +346,7 @@ impl SlowHosts {
         (packed as u32) > now
     }
 
-    fn mark(&self, host: &str, ttl: Duration) {
-        let hash = Self::hash(host);
+    pub(super) fn mark_hash(&self, hash: u32, ttl: Duration) {
         let now = self.epoch.elapsed().as_secs() as u32;
         let deadline = now.saturating_add(ttl.as_secs() as u32).max(1);
         self.slot(hash).store(
@@ -391,13 +388,13 @@ pub struct UpstreamPool {
     http1_idle: usize,
     engine: Arc<DecisionEngine>,
     /// Read on every request, written only after a slow/failed response.
-    slow_hosts: SlowHosts,
+    slow_hosts: HostMarkers,
     /// Fast path for the common case where no host has ever been marked slow.
     slow_hosts_seen: AtomicBool,
     /// Authorities whose selected route was rejected by the upstream. Kept
     /// separate from `slow_hosts` because the response was fast and healthy at
     /// the transport level; only the route/IP behind it is unusable.
-    rejected_hosts: SlowHosts,
+    rejected_hosts: HostMarkers,
     rejected_hosts_seen: AtomicBool,
     /// How long a host stays on the recovery pool. Kept at least as long as
     /// the client idle timeout: otherwise the normal pool could hand the same
@@ -661,9 +658,9 @@ impl UpstreamPool {
             max_idle,
             http1_idle: max_idle.max(http1_limit),
             engine,
-            slow_hosts: SlowHosts::new(),
+            slow_hosts: HostMarkers::new(),
             slow_hosts_seen: AtomicBool::new(false),
-            rejected_hosts: SlowHosts::new(),
+            rejected_hosts: HostMarkers::new(),
             rejected_hosts_seen: AtomicBool::new(false),
             // Keep the marker a little past the client's idle eviction, so a
             // request that arrives exactly at the idle boundary cannot pick
@@ -791,14 +788,13 @@ impl UpstreamPool {
         // A slow or rejected host must use the recovery/replacement clients:
         // those own an independent discovery, and joining the shared one here
         // would park the replay behind the very stall it is escaping.
-        let known_h1_only = host.is_some_and(|host| self.h2.is_h1_only(host, port));
         if retry_parts.is_some()
             && !upgrade
             && !is_http1_host
             && tls
             && !recovery
             && !rejected
-            && !known_h1_only
+            && host.is_none_or(|host| !self.h2.is_h1_only(host, port))
         {
             if let Some(parts) = retry_parts.clone() {
                 match self.h2.send(replayed(parts), uri).await {
@@ -1202,11 +1198,12 @@ impl UpstreamPool {
         if !self.slow_hosts_seen.load(Ordering::Acquire) {
             return false;
         }
-        self.slow_hosts.is_slow(host)
+        self.slow_hosts.is_marked(HostMarkers::hash(host))
     }
 
     fn mark_slow(&self, host: &str) {
-        self.slow_hosts.mark(host, self.slow_route_ttl);
+        self.slow_hosts
+            .mark_hash(HostMarkers::hash(host), self.slow_route_ttl);
         // Publish the fast-path flag after the marker: a reader that sees
         // `true` with acquire ordering observes this store's marker.
         self.slow_hosts_seen.store(true, Ordering::Release);
@@ -1219,7 +1216,7 @@ impl UpstreamPool {
         if !self.rejected_hosts_seen.load(Ordering::Acquire) {
             return false;
         }
-        self.rejected_hosts.is_slow(host)
+        self.rejected_hosts.is_marked(HostMarkers::hash(host))
     }
 
     /// Replacement pool for a host whose route was rejected.
@@ -1282,7 +1279,8 @@ impl UpstreamPool {
         // The marker must outlive the idle timeout of the pool that still
         // holds the rejected connection, so that socket is evicted before the
         // host returns to the normal pool.
-        self.rejected_hosts.mark(host, self.rejection_ttl);
+        self.rejected_hosts
+            .mark_hash(HostMarkers::hash(host), self.rejection_ttl);
         self.rejected_hosts_seen.store(true, Ordering::Release);
         // Retire the previous replacement pool: it may already hold a
         // connection to the route that just got rejected.
@@ -1806,154 +1804,49 @@ impl RouteConnector {
         force_http1: bool,
         timeout: Duration,
     ) -> std::result::Result<(Arc<ConnectPlan>, PooledIo), String> {
-        enum Event {
-            Plan(Option<ConnectPlan>),
-            Result(PlanAttempt),
-        }
-
+        let domain = cursor.domain().to_string();
         let started_at = Instant::now();
-        let mut dials = 0usize;
-        let mut gate = IpGate::new();
-        let mut pending: FuturesUnordered<PlanFuture> = FuturesUnordered::new();
-        // Reused across the turns of the race loop: most turns find no plan
-        // ready to start, and a fresh vector per turn was pure allocation.
-        let mut ready: Vec<ConnectPlan> = Vec::new();
-        let mut exhausted = false;
-        // Plans generated together form one initial hedge wave. Plans that arrive
-        // after a failed handshake start immediately instead of sleeping again.
-        let mut first_start: Option<Instant> = None;
-        // A watch channel lets already-sleeping hedge futures abandon the rest
-        // of their stagger as soon as any candidate fails. Without it, a
-        // refused first candidate still costs the full 150 ms before the
-        // healthy fallback is allowed to start.
-        let (failure_tx, failure_rx) = tokio::sync::watch::channel(false);
+        let mut gate = AddressGate::new();
+        let dialer = PooledDialer {
+            connector: self,
+            force_http1,
+        };
+        let mut host = race::CursorHost::new(&mut cursor);
+        let outcome = race::race(
+            &mut host,
+            &mut gate,
+            &dialer,
+            cached_plan,
+            race::RacePolicy::default(),
+            race::AttemptBudget::per_attempt(timeout),
+        )
+        .await;
+        let elapsed_ms = started_at.elapsed().as_millis() as u64;
+        let cursor = host.into_inner();
 
-        // The cached route is the first member of the race. It starts
-        // immediately; generated candidates join after the normal stagger (or
-        // as soon as the cached route fails), so a stale cached route can no
-        // longer hold the request for its full timeout before fallback.
-        if let Some(plan) = cached_plan {
-            if let Some(plan) = gate.admit((*plan).clone()) {
-                dials += 1;
-                launch(
-                    self,
-                    &mut pending,
-                    plan,
-                    None,
-                    failure_rx.clone(),
-                    force_http1,
-                    timeout,
-                );
-                first_start = Some(Instant::now());
-            }
-        }
-
-        loop {
-            // Release the variants of every address whose probe has answered.
-            // They start without a stagger: the address is already proven, and
-            // the point of the batch is to compare SNI candidates.
-            let window = RACE_SIZE.saturating_sub(pending.len());
-            gate.drain_ready(window, &mut ready);
-            for plan in ready.drain(..) {
-                dials += 1;
-                launch(
-                    self,
-                    &mut pending,
-                    plan,
-                    None,
-                    failure_rx.clone(),
-                    force_http1,
-                    timeout,
-                );
-            }
-            if exhausted && pending.is_empty() && gate.is_idle() {
+        match outcome.winner {
+            Some((plan, io, latency)) => {
                 tracing::debug!(
-                    domain = %cursor.domain(),
-                    dials,
-                    discarded = gate.discarded(),
-                    elapsed_ms = started_at.elapsed().as_millis() as u64,
+                    domain = %domain,
+                    dials = outcome.dials,
+                    discarded = outcome.discarded,
+                    elapsed_ms,
+                    ip = %plan.ip,
+                    mode = %plan.mode,
+                    latency,
+                    "route discovery succeeded"
+                );
+                Ok((plan, io))
+            }
+            None => {
+                tracing::debug!(
+                    domain = %domain,
+                    dials = outcome.dials,
+                    discarded = outcome.discarded,
+                    elapsed_ms,
                     "route discovery failed"
                 );
-                return Err(discovery_failure_detail(&mut cursor, gate.discarded()));
-            }
-
-            let event = if !exhausted && pending.len() < RACE_SIZE {
-                tokio::select! {
-                    plan = cursor.next_plan() => Event::Plan(plan),
-                    Some(result) = pending.next() => Event::Result(result),
-                }
-            } else if !pending.is_empty() {
-                Event::Result(pending.next().await.expect("pending is not empty"))
-            } else {
-                // Without a dial in flight nothing can release the queue; this
-                // only happens when the cursor produced plans and stopped
-                // before any of them started.
-                return Err(discovery_failure_detail(&mut cursor, gate.discarded()));
-            };
-
-            match event {
-                Event::Plan(Some(plan)) => {
-                    // The gate decides whether this plan may dial now, has to
-                    // wait for its address' probe, or is already moot.
-                    if let Some(plan) = gate.admit(plan) {
-                        dials += 1;
-                        let delay = match first_start {
-                            None => {
-                                first_start = Some(Instant::now());
-                                None
-                            }
-                            Some(start) => {
-                                let deadline = start + RACE_STAGGER;
-                                let now = Instant::now();
-                                (now < deadline).then(|| deadline - now)
-                            }
-                        };
-                        launch(
-                            self,
-                            &mut pending,
-                            plan,
-                            delay,
-                            failure_rx.clone(),
-                            force_http1,
-                            timeout,
-                        );
-                    }
-                }
-                Event::Plan(None) => exhausted = true,
-                Event::Result(result) => match result {
-                    Ok((plan, io, latency)) => {
-                        tracing::debug!(
-                            domain = %plan.domain,
-                            dials,
-                            discarded = gate.discarded(),
-                            elapsed_ms = started_at.elapsed().as_millis() as u64,
-                            ip = %plan.ip,
-                            mode = %plan.mode,
-                            "route discovery succeeded"
-                        );
-                        cursor.note_success(plan.clone(), latency);
-                        // Dropping `pending` cancels the losing handshakes mid-flight.
-                        return Ok((plan, io));
-                    }
-                    Err((plan, reason, detail, latency)) => {
-                        self.engine.forget_plan(&plan.domain, plan.port, plan.tls);
-                        cursor.note_failure(&plan, reason, detail, Some(latency));
-                        // An address-level failure retires every variant that
-                        // has not started yet, instead of dialling each one for
-                        // a full timeout against a silent address.
-                        gate.record_failure(plan.ip, reason);
-                        // A fast failure means the hedge window has done its
-                        // job: start the next candidate immediately instead of
-                        // making the user wait out the rest of the stagger.
-                        // The next plan opens a fresh 150 ms window for the
-                        // candidates after it.
-                        first_start = None;
-                        let _ = failure_tx.send(true);
-                        // A recorded failure can unlock a new plan, so ask the
-                        // cursor again instead of treating `None` as final.
-                        exhausted = false;
-                    }
-                },
+                Err(discovery_failure_detail(cursor, outcome.discarded))
             }
         }
     }
@@ -2076,91 +1969,40 @@ impl RouteConnector {
             &resolved_ips,
             std::net::IpAddr::is_ipv4,
         );
-        // Staggered race across resolved addresses (Happy-Eyeballs style): a black-holed
-        // IPv6 route no longer delays the IPv4 fallback by a full timeout.
-        //
-        // The window slides as soon as a candidate finishes. Draining a whole
-        // batch first let one black-holed address hold its batch until the
-        // deadline and starve every address behind it, even healthy ones that
-        // still had time to connect.
-        type BypassResult = Result<PooledIo, String>;
-        let mut pending =
-            FuturesUnordered::<Pin<Box<dyn Future<Output = BypassResult> + Send>>>::new();
-        let (failure_tx, failure_rx) = tokio::sync::watch::channel(false);
-        let mut next = 0usize;
-        let mut last_error: Option<String> = None;
+        let addresses: Vec<SocketAddr> = addresses
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect();
+        let dialer = BypassDialer {
+            connector: self,
+            host: host.to_string(),
+            force_http1,
+        };
+        let mut candidates = race::AddressHost::new(addresses);
+        let outcome = race::race(
+            &mut candidates,
+            &mut race::NoAdmission,
+            &dialer,
+            None,
+            race::RacePolicy {
+                mode: race::Stagger::Once,
+                ..Default::default()
+            },
+            race::AttemptBudget::within(deadline),
+        )
+        .await;
 
-        loop {
-            // Fill every free slot with the next untried address.
-            while next < addresses.len() && pending.len() < RACE_SIZE {
-                let this = self.clone();
-                let address = addresses[next];
-                let ordinal = next;
-                next += 1;
-                let host = host.to_string();
-                let force = force_http1;
-                let mut failure_rx = failure_rx.clone();
-                pending.push(Box::pin(async move {
-                    // One shared head-start for the preferred address (matching
-                    // the group race): a linear ramp would make the 8th address
-                    // of a blackholed host wait over a second before trying.
-                    // A fast failure releases the head-start immediately.
-                    if ordinal > 0 && !*failure_rx.borrow() {
-                        let head_start = deadline
-                            .saturating_duration_since(tokio::time::Instant::now())
-                            .min(RACE_STAGGER);
-                        if !head_start.is_zero() {
-                            tokio::select! {
-                                _ = tokio::time::sleep(head_start) => {}
-                                _ = failure_rx.changed() => {}
-                            }
-                        }
-                    }
-                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if remaining.is_zero() {
-                        return Err("TLS connection timed out".into());
-                    }
-                    let result = tokio::time::timeout(remaining, async {
-                        if force {
-                            this.tls
-                                .connect_http1(address, port, &host, TlsMode::Direct, None, None)
-                                .await
-                        } else {
-                            this.tls
-                                .connect(address, port, &host, TlsMode::Direct, None, None)
-                                .await
-                        }
-                    })
-                    .await;
-                    match result {
-                        Ok(Ok(stream)) => {
-                            let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
-                            Ok(PooledIo {
-                                io: Transport::Tls(Box::new(stream)),
-                                h2,
-                            })
-                        }
-                        Ok(Err(error)) => Err(error.detail()),
-                        Err(_) => Err("TLS connection timed out".into()),
-                    }
-                }));
-            }
-            let Some(result) = pending.next().await else {
-                // Every address was tried and none connected.
-                break;
-            };
-            match result {
-                Ok(io) => return Ok(io),
-                Err(detail) => {
-                    last_error = Some(detail);
-                    let _ = failure_tx.send(true);
-                }
-            }
+        match outcome.winner {
+            Some((_, io, _)) => Ok(io),
+            None => Err(anyhow!(
+                "{}",
+                outcome
+                    .attempts
+                    .last()
+                    .map(|attempt| attempt.detail.clone())
+                    .unwrap_or_else(|| format!("no address found for {host}"))
+            )),
         }
-        Err(anyhow!(
-            "{}",
-            last_error.unwrap_or_else(|| format!("no address found for {host}"))
-        ))
     }
 }
 
@@ -2181,39 +2023,121 @@ fn discovery_failure_detail(cursor: &mut RouteCursor, discarded: usize) -> Strin
     )
 }
 
-/// One plan attempt inside a cold-route race.
-type PlanAttempt =
-    Result<(Arc<ConnectPlan>, PooledIo, u64), (ConnectPlan, FailureReason, String, u64)>;
-type PlanFuture = Pin<Box<dyn Future<Output = PlanAttempt> + Send>>;
-
-/// Start one plan as a race member.
-#[allow(clippy::too_many_arguments)]
-fn launch(
-    connector: &RouteConnector,
-    pending: &mut FuturesUnordered<PlanFuture>,
-    plan: ConnectPlan,
-    delay: Option<Duration>,
-    mut failure_rx: tokio::sync::watch::Receiver<bool>,
+struct BypassDialer<'a> {
+    connector: &'a RouteConnector,
+    host: String,
     force_http1: bool,
-    timeout: Duration,
-) {
-    let this = connector.clone();
-    pending.push(Box::pin(async move {
-        if let Some(delay) = delay {
-            if !*failure_rx.borrow() {
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => {}
-                    _ = failure_rx.changed() => {}
-                }
+}
+
+#[async_trait::async_trait]
+impl race::Dialer for BypassDialer<'_> {
+    type Plan = SocketAddr;
+    type Io = PooledIo;
+    type Kind = race::AddressFailure;
+
+    async fn dial(
+        &self,
+        address: Self::Plan,
+        budget: race::AttemptBudget,
+    ) -> std::result::Result<PooledIo, (race::AddressFailure, String)> {
+        let Some(remaining) = budget.for_attempt() else {
+            return Err((
+                race::AddressFailure::Timeout,
+                "TLS connection timed out".to_string(),
+            ));
+        };
+        if remaining.is_zero() {
+            return Err((
+                race::AddressFailure::Timeout,
+                "TLS connection timed out".to_string(),
+            ));
+        }
+        let connector = self.connector;
+        let host = self.host.as_str();
+        let connect = async {
+            if self.force_http1 {
+                connector
+                    .tls
+                    .connect_http1(address.ip(), address.port(), host, TlsMode::Direct, None, None)
+                    .await
+            } else {
+                connector
+                    .tls
+                    .connect(address.ip(), address.port(), host, TlsMode::Direct, None, None)
+                    .await
             }
+        };
+        match tokio::time::timeout(remaining, connect).await {
+            Ok(Ok(stream)) => {
+                let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+                Ok(PooledIo {
+                    io: Transport::Tls(Box::new(stream)),
+                    h2,
+                })
+            }
+            Ok(Err(error)) => Err((race::AddressFailure::Refused, error.detail())),
+            Err(_) => Err((
+                race::AddressFailure::Timeout,
+                "TLS connection timed out".to_string(),
+            )),
         }
-        let started = Instant::now();
-        let elapsed = || started.elapsed().as_millis() as u64;
-        match this.connect_plan(&plan, force_http1, timeout).await {
-            Ok(io) => Ok((Arc::new(plan), io, elapsed())),
-            Err((reason, detail)) => Err((plan, reason, detail, elapsed())),
+    }
+}
+
+struct AddressGate {
+    gate: IpGate,
+    scratch: Vec<ConnectPlan>,
+}
+
+impl AddressGate {
+    fn new() -> Self {
+        Self {
+            gate: IpGate::new(),
+            scratch: Vec::new(),
         }
-    }));
+    }
+}
+
+impl race::Admission<Arc<ConnectPlan>, FailureReason> for AddressGate {
+    fn admit(&mut self, plan: Arc<ConnectPlan>) -> Option<Arc<ConnectPlan>> {
+        self.gate.admit((*plan).clone()).map(Arc::new)
+    }
+
+    fn release(&mut self, window: usize, out: &mut Vec<Arc<ConnectPlan>>) {
+        self.gate.drain_ready(window, &mut self.scratch);
+        out.extend(self.scratch.drain(..).map(Arc::new));
+    }
+
+    fn note_failure(&mut self, plan: &Arc<ConnectPlan>, kind: FailureReason) {
+        self.gate.record_failure(plan.ip, kind);
+    }
+
+    fn discarded(&self) -> usize {
+        self.gate.discarded()
+    }
+}
+
+struct PooledDialer<'a> {
+    connector: &'a RouteConnector,
+    force_http1: bool,
+}
+
+#[async_trait::async_trait]
+impl race::Dialer for PooledDialer<'_> {
+    type Plan = Arc<ConnectPlan>;
+    type Io = PooledIo;
+    type Kind = FailureReason;
+
+    async fn dial(
+        &self,
+        plan: Self::Plan,
+        budget: race::AttemptBudget,
+    ) -> std::result::Result<PooledIo, (FailureReason, String)> {
+        let Some(timeout) = budget.per_attempt else {
+            return Err((FailureReason::Internal, "no attempt budget".to_string()));
+        };
+        self.connector.connect_plan(&plan, self.force_http1, timeout).await
+    }
 }
 
 /// Describe a failure outcome that carries no detail.

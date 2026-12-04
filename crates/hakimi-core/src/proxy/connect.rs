@@ -1,14 +1,11 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::future::Future;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use futures_util::stream::{FuturesUnordered, StreamExt};
 use http::{Request, Response, StatusCode};
 use hyper::body::Incoming;
 use hyper::server::conn::{http1, http2};
@@ -20,6 +17,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::config::RoutingSnapshot;
 use crate::decision::{ConnectPlan, Route, RouteCursor};
+use crate::proxy::race;
 use crate::domain::{is_ip_literal, normalize_hostname_cow};
 use crate::strategy::{FailureReason, TlsMode};
 use crate::util::parse_authority;
@@ -28,9 +26,6 @@ use super::response::{empty_response, error_response};
 use super::{upstream, ProxyBody, ProxyContext, COPY_BUFFER_SIZE};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Addresses raced in parallel while a direct tunnel hunts for a reachable path.
-const RAW_RACE_SIZE: usize = 8;
-const RAW_RACE_STAGGER: Duration = Duration::from_millis(150);
 
 /// The browser starts its TLS handshake immediately after the CONNECT
 /// response, so an accept that outlives this bound is a stalled client.
@@ -371,8 +366,7 @@ async fn tunnel_direct_group(
     // hand that bound to the race so the whole attempt has one deadline.
     let doh_budget = crate::resolver::doh_lookup_budget(snapshot.catalogs.timeout_secs);
     match race_tcp_plans(&mut cursor, cached_plan, timeout, doh_budget).await {
-        Some((plan, stream, latency)) => {
-            let _ = cursor.note_success(plan, latency);
+        Some((_plan, stream, _latency)) => {
             tunnel_connect(req, stream, TunnelInfo::new(host, port, "raw-direct"))
         }
         None => {
@@ -389,154 +383,136 @@ async fn tunnel_direct_group(
     }
 }
 
-/// Connect a raw tunnel with Happy-Eyeballs-style hedging: direct candidates are
-/// raced in a rolling window instead of being tried one at a time. Non-direct
-/// plans are skipped (the caller's browser performs the real TLS handshake, so a
-/// direct candidate is the only usable one here).
-///
-/// `doh_budget` bounds one DoH expansion between candidate waves; the whole
-/// race gets a single wall-clock deadline built from it and `timeout`.
+struct DirectDialer;
+
+#[async_trait::async_trait]
+impl race::Dialer for DirectDialer {
+    type Plan = Arc<ConnectPlan>;
+    type Io = TcpStream;
+    type Kind = FailureReason;
+
+    fn eligible(&self, plan: &Self::Plan) -> bool {
+        plan.mode == TlsMode::Direct
+    }
+
+    async fn dial(
+        &self,
+        plan: Self::Plan,
+        budget: race::AttemptBudget,
+    ) -> Result<TcpStream, (FailureReason, String)> {
+        let address = SocketAddr::new(plan.ip, plan.port);
+        let Some(timeout) = budget.per_attempt else {
+            return Err((FailureReason::Internal, "no attempt budget".to_string()));
+        };
+        match tokio::time::timeout(timeout, TcpStream::connect(address)).await {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                crate::util::apply_tcp_keepalive(&stream);
+                Ok(stream)
+            }
+            Ok(Err(error)) => Err((
+                FailureReason::TcpRefused,
+                format!("connecting to {address} failed: {error}"),
+            )),
+            Err(_) => Err((
+                FailureReason::TcpTimeout,
+                format!("connecting to {address} timed out"),
+            )),
+        }
+    }
+}
+
 pub(super) async fn race_tcp_plans(
     cursor: &mut RouteCursor,
     cached_plan: Option<Arc<ConnectPlan>>,
     timeout: Duration,
     doh_budget: Duration,
 ) -> Option<(Arc<ConnectPlan>, TcpStream, u64)> {
-    // Two per-candidate windows — the initial candidates and the DoH wave
-    // after the expansion — plus two lookup budgets, because a single-flight
-    // queue behind another task's query doubles the expansion. Without one
-    // deadline the browser's CONNECT stacked every per-candidate timeout and
-    // a stalled DoH expansion on itself.
-    let deadline = tokio::time::Instant::now() + (timeout + doh_budget) * 2;
-    type RaceResult =
-        Result<(Arc<ConnectPlan>, TcpStream, u64), (Arc<ConnectPlan>, FailureReason, String, u64)>;
-    enum Event {
-        Plan(Option<Arc<ConnectPlan>>),
-        Result(RaceResult),
-    }
+    let mut host = race::CursorHost::new(cursor);
+    let outcome = race::race(
+        &mut host,
+        &mut race::NoAdmission,
+        &DirectDialer,
+        cached_plan,
+        race::RacePolicy::default(),
+        race::AttemptBudget::both(
+            timeout,
+            tokio::time::Instant::now() + (timeout + doh_budget) * 2,
+        ),
+    )
+    .await;
+    outcome.winner
+}
 
-    let mut pending: FuturesUnordered<Pin<Box<dyn Future<Output = RaceResult> + Send>>> =
-        FuturesUnordered::new();
-    let mut exhausted = false;
-    let mut first_start: Option<Instant> = None;
-    // As in the pooled race, a failed candidate releases the remaining
-    // hedge delay immediately instead of making the fallback wait it out.
-    let (failure_tx, failure_rx) = tokio::sync::watch::channel(false);
+struct AddressDialer;
 
-    // Seed the cached route as the first race member. Generated plans join
-    // after the normal stagger, or immediately if this route fails. The old
-    // code awaited the cached TCP connect alone and could spend the full
-    // per-candidate timeout before even starting the fallback.
-    if let Some(plan) = cached_plan {
-        let address = SocketAddr::new(plan.ip, plan.port);
-        let failed_plan = Arc::clone(&plan);
-        pending.push(Box::pin(async move {
-            let started = Instant::now();
-            match tokio::time::timeout(timeout, TcpStream::connect(address)).await {
-                Ok(Ok(stream)) => {
-                    let _ = stream.set_nodelay(true);
-                    crate::util::apply_tcp_keepalive(&stream);
-                    Ok((plan, stream, started.elapsed().as_millis() as u64))
-                }
-                Ok(Err(error)) => Err((
-                    failed_plan,
-                    FailureReason::TcpRefused,
-                    format!("connecting to {address} failed: {error}"),
-                    started.elapsed().as_millis() as u64,
-                )),
-                Err(_) => Err((
-                    failed_plan,
-                    FailureReason::TcpTimeout,
-                    format!("connecting to {address} timed out"),
-                    started.elapsed().as_millis() as u64,
-                )),
-            }
-        }));
-        first_start = Some(Instant::now());
-    }
+#[async_trait::async_trait]
+impl race::Dialer for AddressDialer {
+    type Plan = SocketAddr;
+    type Io = TcpStream;
+    type Kind = race::AddressFailure;
 
-    loop {
-        let event = if !exhausted && pending.len() < RAW_RACE_SIZE {
-            tokio::select! {
-                plan = cursor.next_plan() => Event::Plan(plan.map(Arc::new)),
-                Some(result) = pending.next(), if !pending.is_empty() => Event::Result(result),
-                _ = tokio::time::sleep_until(deadline) => return None,
-            }
-        } else if !pending.is_empty() {
-            match tokio::time::timeout_at(deadline, pending.next()).await {
-                Ok(Some(result)) => Event::Result(result),
-                Ok(None) | Err(_) => return None,
-            }
-        } else {
-            return None;
-        };
-
-        match event {
-            Event::Plan(Some(plan)) => {
-                if plan.mode != TlsMode::Direct {
-                    continue;
-                }
-                let delay = match first_start {
-                    None => {
-                        first_start = Some(Instant::now());
-                        None
-                    }
-                    Some(start) => {
-                        let deadline = start + RAW_RACE_STAGGER;
-                        let now = Instant::now();
-                        (now < deadline).then(|| deadline - now)
-                    }
-                };
-                let mut failure_rx = failure_rx.clone();
-                pending.push(Box::pin(async move {
-                    if let Some(delay) = delay {
-                        if !*failure_rx.borrow() {
-                            tokio::select! {
-                                _ = tokio::time::sleep(delay) => {}
-                                _ = failure_rx.changed() => {}
-                            }
-                        }
-                    }
-                    let address = SocketAddr::new(plan.ip, plan.port);
-                    let started = Instant::now();
-                    match tokio::time::timeout(timeout, TcpStream::connect(address)).await {
-                        Ok(Ok(stream)) => {
-                            let _ = stream.set_nodelay(true);
-                            crate::util::apply_tcp_keepalive(&stream);
-                            Ok((plan, stream, started.elapsed().as_millis() as u64))
-                        }
-                        Ok(Err(error)) => Err((
-                            plan,
-                            FailureReason::TcpRefused,
-                            format!("connecting to {address} failed: {error}"),
-                            started.elapsed().as_millis() as u64,
-                        )),
-                        Err(_) => Err((
-                            plan,
-                            FailureReason::TcpTimeout,
-                            format!("connecting to {address} timed out"),
-                            started.elapsed().as_millis() as u64,
-                        )),
-                    }
-                }));
-            }
-            Event::Plan(None) => exhausted = true,
-            Event::Result(result) => match result {
-                Ok((plan, stream, latency)) => return Some((plan, stream, latency)),
-                Err((plan, reason, detail, latency)) => {
-                    cursor.forget_plan(&plan);
-                    cursor.note_failure(&plan, reason, detail, Some(latency));
-                    // A recorded failure can unlock a new plan, so ask the
-                    // cursor again instead of treating `None` as final.
-                    exhausted = false;
-                    // Same rule as the pooled race: once a candidate has
-                    // failed, the fallback is no longer speculative and should
-                    // not wait for the rest of the initial hedge window.
-                    first_start = None;
-                    let _ = failure_tx.send(true);
-                }
-            },
+    async fn dial(
+        &self,
+        address: SocketAddr,
+        budget: race::AttemptBudget,
+    ) -> Result<TcpStream, (race::AddressFailure, String)> {
+        let remaining = budget.for_attempt().unwrap_or_default();
+        if remaining.is_zero() {
+            return Err((
+                race::AddressFailure::Timeout,
+                format!("connecting to {address} timed out"),
+            ));
         }
+        match tokio::time::timeout(remaining, TcpStream::connect(address)).await {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                crate::util::apply_tcp_keepalive(&stream);
+                Ok(stream)
+            }
+            Ok(Err(error)) => Err((
+                race::AddressFailure::Refused,
+                format!("connecting to {address} failed: {error}"),
+            )),
+            Err(_) => Err((
+                race::AddressFailure::Timeout,
+                format!("connecting to {address} timed out"),
+            )),
+        }
+    }
+}
+
+pub(super) async fn race_tcp_addresses(
+    addresses: Vec<SocketAddr>,
+    timeout: Duration,
+) -> Result<TcpStream, (bool, String)> {
+    let mut host = race::AddressHost::new(addresses);
+    let outcome = race::race(
+        &mut host,
+        &mut race::NoAdmission,
+        &AddressDialer,
+        None,
+        race::RacePolicy {
+            mode: race::Stagger::Once,
+            ..Default::default()
+        },
+        race::AttemptBudget::within(tokio::time::Instant::now() + timeout),
+    )
+    .await;
+
+    match outcome.winner {
+        Some((_, stream, _)) => Ok(stream),
+        None => Err((
+            outcome
+                .attempts
+                .iter()
+                .any(|attempt| attempt.kind == race::AddressFailure::Timeout),
+            outcome
+                .attempts
+                .last()
+                .map(|attempt| attempt.detail.clone())
+                .unwrap_or_else(|| "no address available".to_string()),
+        )),
     }
 }
 
@@ -648,131 +624,6 @@ pub(super) async fn connect_host_staggered(
         return Err((true, format!("resolving {host}:{port} timed out")));
     }
     race_tcp_addresses(addresses, remaining).await
-}
-
-/// Connect the first address that answers, racing a rolling window of
-/// staggered candidates.
-///
-/// The window slides the moment a candidate finishes instead of waiting for a
-/// whole batch to drain: with batch-at-a-time draining, one black-holed
-/// address pinned its batch until the deadline and every address after the
-/// first batch lost its chance to race while time was still left. Every
-/// attempt shares one overall deadline, so no candidate can extend the
-/// caller's timeout.
-pub(super) async fn race_tcp_addresses(
-    addresses: Vec<SocketAddr>,
-    timeout: Duration,
-) -> Result<TcpStream, (bool, String)> {
-    type ConnectResult = Result<TcpStream, (bool, String)>;
-
-    let deadline = tokio::time::Instant::now() + timeout;
-    let mut next = 0usize;
-    let mut timed_out = false;
-    let mut last_error = String::from("no address available");
-    let mut first_start: Option<tokio::time::Instant> = None;
-    let mut pending: FuturesUnordered<Pin<Box<dyn Future<Output = ConnectResult> + Send>>> =
-        FuturesUnordered::new();
-    // One channel for the whole race: a failure releases the stagger of every
-    // candidate that joins afterwards, so a refused first address never adds
-    // 150 ms to a healthy fallback.
-    let (failure_tx, failure_rx) = tokio::sync::watch::channel(false);
-
-    // Seed the window; later candidates join through the same push as slots
-    // free up.
-    while next < addresses.len() && pending.len() < RAW_RACE_SIZE {
-        push_race_candidate(
-            &mut pending,
-            addresses[next],
-            deadline,
-            &mut first_start,
-            &failure_rx,
-        );
-        next += 1;
-    }
-
-    while let Some(result) = pending.next().await {
-        match result {
-            Ok(stream) => return Ok(stream),
-            Err((hit_timeout, detail)) => {
-                timed_out |= hit_timeout;
-                last_error = detail;
-                let _ = failure_tx.send(true);
-            }
-        }
-        // Slide the window: the address behind a finished candidate joins the
-        // race at once rather than waiting for the rest of its batch.
-        if next < addresses.len() {
-            push_race_candidate(
-                &mut pending,
-                addresses[next],
-                deadline,
-                &mut first_start,
-                &failure_rx,
-            );
-            next += 1;
-        }
-    }
-    Err((timed_out, last_error))
-}
-
-#[allow(clippy::type_complexity)]
-fn push_race_candidate(
-    pending: &mut FuturesUnordered<
-        Pin<Box<dyn Future<Output = Result<TcpStream, (bool, String)>> + Send>>,
-    >,
-    address: SocketAddr,
-    deadline: tokio::time::Instant,
-    first_start: &mut Option<tokio::time::Instant>,
-    failure_rx: &tokio::sync::watch::Receiver<bool>,
-) {
-    // The first candidate starts immediately; the rest follow together after
-    // one stagger instead of a linear ramp. Candidates that join after the
-    // stagger instant (a slot freed by a slow failure) start right away.
-    let wake_at = match first_start {
-        None => {
-            *first_start = Some(tokio::time::Instant::now());
-            None
-        }
-        Some(start) => Some(*start + RAW_RACE_STAGGER),
-    };
-    pending.push(Box::pin(race_one_address(
-        address,
-        deadline,
-        wake_at,
-        failure_rx.clone(),
-    )));
-}
-
-async fn race_one_address(
-    address: SocketAddr,
-    deadline: tokio::time::Instant,
-    wake_at: Option<tokio::time::Instant>,
-    mut failure_rx: tokio::sync::watch::Receiver<bool>,
-) -> Result<TcpStream, (bool, String)> {
-    if let Some(wake_at) = wake_at {
-        if !*failure_rx.borrow() {
-            tokio::select! {
-                _ = tokio::time::sleep_until(wake_at) => {}
-                _ = failure_rx.changed() => {}
-            }
-        }
-    }
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if remaining.is_zero() {
-        return Err((true, format!("connecting to {address} timed out")));
-    }
-    match tokio::time::timeout(remaining, TcpStream::connect(address)).await {
-        Ok(Ok(stream)) => {
-            // Same socket tuning as every other upstream path: Nagle adds
-            // latency to interactive tunnels (SSH/WebSocket), and keepalive
-            // lets a dead peer release the tunnel instead of hanging it.
-            let _ = stream.set_nodelay(true);
-            crate::util::apply_tcp_keepalive(&stream);
-            Ok(stream)
-        }
-        Ok(Err(error)) => Err((false, format!("connecting to {address} failed: {error}"))),
-        Err(_) => Err((true, format!("connecting to {address} timed out"))),
-    }
 }
 
 async fn tunnel_to_host(

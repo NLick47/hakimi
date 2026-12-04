@@ -34,6 +34,7 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
 
 use super::{
+    HostMarkers,
     PooledIo, RouteConnector, UpstreamBody, UpstreamStats, H2_CONNECTION_WINDOW, H2_STREAM_WINDOW,
 };
 
@@ -97,8 +98,7 @@ impl H2Dialer for RouteDialer {
     }
 }
 
-const H1_ONLY_TTL_MS: u64 = 10 * 60 * 1000;
-const H1_ONLY_CAP: usize = 512;
+const H1_ONLY_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
@@ -209,12 +209,7 @@ pub(crate) struct H2Pool {
     /// Epoch milliseconds of the last opportunistic sweep.
     last_sweep_ms: AtomicU64,
     sweep_epoch: Instant,
-    /// Authorities proven to speak HTTP/1.1 only, and when that was observed.
-    /// Checked before every dial so a page load does not keep paying one wasted
-    /// h2 attempt per request. Host → (port, epoch ms).
-    h1_only: Mutex<HashMap<String, (u16, u64)>>,
-    /// Lock-free fast path for the common case where no host is known to be
-    /// HTTP/1.1-only.
+    h1_only: HostMarkers,
     h1_only_seen: AtomicBool,
 }
 
@@ -235,7 +230,7 @@ impl H2Pool {
             header_timeout,
             last_sweep_ms: AtomicU64::new(0),
             sweep_epoch: Instant::now(),
-            h1_only: Mutex::new(HashMap::new()),
+            h1_only: HostMarkers::new(),
             h1_only_seen: AtomicBool::new(false),
         }
     }
@@ -517,14 +512,6 @@ impl H2Pool {
         for conn in doomed {
             self.reap(conn);
         }
-        // The h1-only markers outlive a pool generation, so they age out here.
-        let mut markers = self.h1_only.lock();
-        if !markers.is_empty() {
-            markers.retain(|_, (_, at)| now_ms.saturating_sub(*at) < H1_ONLY_TTL_MS);
-            if markers.is_empty() {
-                self.h1_only_seen.store(false, Ordering::Release);
-            }
-        }
     }
 
     fn epoch_ms(&self) -> u64 {
@@ -570,21 +557,12 @@ impl H2Pool {
             return false;
         }
         self.h1_only
-            .lock()
-            .get(host)
-            .is_some_and(|(known_port, _)| *known_port == port)
+            .is_marked(HostMarkers::authority(host, port))
     }
 
     fn remember_h1_only(&self, key: &Key) {
-        let now = self.epoch_ms();
-        let mut markers = self.h1_only.lock();
-        if markers.len() >= H1_ONLY_CAP && !markers.contains_key(&key.host) {
-            markers.retain(|_, (_, at)| now.saturating_sub(*at) < H1_ONLY_TTL_MS);
-            if markers.len() >= H1_ONLY_CAP {
-                markers.clear();
-            }
-        }
-        markers.insert(key.host.clone(), (key.port, now));
+        self.h1_only
+            .mark_hash(HostMarkers::authority(&key.host, key.port), H1_ONLY_TTL);
         self.h1_only_seen.store(true, Ordering::Release);
     }
 
@@ -639,9 +617,6 @@ impl H2Pool {
                 self.reap(conn);
             }
         }
-        // The h1-only markers describe the origin, not these sockets, so they
-        // survive: otherwise every resume pays one wasted dial per h1-only host
-        // again. They age out in `maybe_sweep`.
     }
 
     fn new_entry() -> Entry {
@@ -717,12 +692,4 @@ mod tests {
         assert!(pool.is_h1_only("h1.test", 443));
     }
 
-    #[test]
-    fn h1_only_markers_stay_bounded() {
-        let pool = pool();
-        for index in 0..H1_ONLY_CAP + 8 {
-            pool.remember_h1_only(&key(&format!("h{index}.test"), 443));
-        }
-        assert!(pool.h1_only.lock().len() <= H1_ONLY_CAP);
-    }
 }

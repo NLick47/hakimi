@@ -19,7 +19,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use futures_util::stream::{FuturesUnordered, StreamExt};
 use parking_lot::RwLock;
 use tokio::io::copy_bidirectional_with_sizes;
 use tokio::net::{TcpListener, TcpStream};
@@ -33,11 +32,6 @@ use crate::util::{apply_tcp_keepalive, parse_authority};
 /// Per-candidate connect deadline. Bounded so one black-holed edge address
 /// cannot hold the client's own connect attempt for its full timeout.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
-/// Candidates raced at once. The first success wins and the rest are dropped.
-const RACE_SIZE: usize = 8;
-/// Delay between successive candidate starts, so the first address gets a
-/// head start instead of every socket being opened at the same instant.
-const RACE_STAGGER: Duration = Duration::from_millis(150);
 /// Copy buffer per direction. The tunnel is a single long-lived connection,
 /// so the extra memory buys throughput on high-RTT links.
 const COPY_BUFFER: usize = 64 * 1024;
@@ -276,7 +270,6 @@ async fn dial(
             "every relay candidate is cooling down; retrying the full list"
         );
     }
-    candidates.truncate(RACE_SIZE);
 
     match race(&candidates, port).await {
         Some((ip, stream)) => Ok((ip, stream)),
@@ -289,31 +282,62 @@ async fn dial(
     }
 }
 
-/// Connect to the first candidate that answers, staggering the starts so the
-/// preferred address gets a head start instead of opening every socket at once.
-async fn race(candidates: &[IpAddr], port: u16) -> Option<(IpAddr, TcpStream)> {
-    let mut pending = FuturesUnordered::new();
-    for (index, ip) in candidates.iter().copied().enumerate() {
-        let delay = RACE_STAGGER * index as u32;
-        pending.push(async move {
-            if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
-            }
-            (ip, connect_one(SocketAddr::new(ip, port)).await)
-        });
-    }
-    while let Some((ip, result)) = pending.next().await {
-        if let Ok(stream) = result {
-            return Some((ip, stream));
+struct CandidateDialer;
+
+#[async_trait::async_trait]
+impl crate::proxy::race::Dialer for CandidateDialer {
+    type Plan = SocketAddr;
+    type Io = TcpStream;
+    type Kind = crate::proxy::race::AddressFailure;
+
+    async fn dial(
+        &self,
+        address: Self::Plan,
+        budget: crate::proxy::race::AttemptBudget,
+    ) -> std::result::Result<TcpStream, (crate::proxy::race::AddressFailure, String)> {
+        use crate::proxy::race::AddressFailure;
+        let Some(timeout) = budget.for_attempt() else {
+            return Err((AddressFailure::Timeout, "connect timed out".to_string()));
+        };
+        match tokio::time::timeout(timeout, connect_addr(address)).await {
+            Ok(Ok(stream)) => Ok(stream),
+            Ok(Err(error)) => Err((AddressFailure::Refused, error.to_string())),
+            Err(_) => Err((AddressFailure::Timeout, "connect timed out".to_string())),
         }
     }
-    None
+}
+
+async fn race(candidates: &[IpAddr], port: u16) -> Option<(IpAddr, TcpStream)> {
+    let addresses: Vec<SocketAddr> = candidates
+        .iter()
+        .map(|ip| SocketAddr::new(*ip, port))
+        .collect();
+    let mut host = crate::proxy::race::AddressHost::new(addresses);
+    let outcome = crate::proxy::race::race(
+        &mut host,
+        &mut crate::proxy::race::NoAdmission,
+        &CandidateDialer,
+        None,
+        crate::proxy::race::RacePolicy {
+            mode: crate::proxy::race::Stagger::Once,
+            ..Default::default()
+        },
+        crate::proxy::race::AttemptBudget::both(CONNECT_TIMEOUT, tokio::time::Instant::now() + CONNECT_TIMEOUT),
+    )
+    .await;
+    outcome
+        .winner
+        .map(|(address, stream, _)| (address.ip(), stream))
 }
 
 async fn connect_one(addr: SocketAddr) -> std::io::Result<TcpStream> {
-    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
+    tokio::time::timeout(CONNECT_TIMEOUT, connect_addr(addr))
         .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out"))??;
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out"))?
+}
+
+async fn connect_addr(addr: SocketAddr) -> std::io::Result<TcpStream> {
+    let stream = TcpStream::connect(addr).await?;
     let _ = stream.set_nodelay(true);
     apply_tcp_keepalive(&stream);
     Ok(stream)

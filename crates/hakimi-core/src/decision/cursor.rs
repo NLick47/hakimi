@@ -680,12 +680,12 @@ impl RouteCursor {
             // Every attempt failed with a TCP timeout: the answer set is
             // exhausted, not the name. Ask once more without the cache.
             if !self.doh_escalated && self.only_tcp_timeouts() {
-                self.doh_escalated = true;
                 let limit = self.candidates.len().saturating_add(self.max);
                 let engine = self.engine.clone();
                 let expansion = engine
                     .expand_doh_after_timeouts(&self.domain, &mut self.candidates, limit)
                     .await;
+                self.doh_escalated = true;
                 merge_expansion(&mut self.doh, expansion);
                 if self.candidate_index < self.candidates.len() {
                     continue;
