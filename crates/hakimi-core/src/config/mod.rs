@@ -966,12 +966,13 @@ pub fn default_groups() -> Vec<GroupConfig> {
             "x-com",
             "X",
             vec![
-                plain("twitter.com"),
-                plain("x.com"),
-                plain("*.x.com"),
-                plain("t.co"),
+                ech("twitter.com"),
+                ech("x.com"),
+                ech("*.x.com"),
+                ech("t.co"),
                 // The web app's entry bundle, styles and fonts live on
                 // abs.twimg.com; without these the page never boots.
+                // Fastly/Meta-fronted with no ECH RR: keep the auto default.
                 plain("*.twimg.com"),
             ],
             RoutePolicy::auto(),
@@ -994,6 +995,7 @@ pub fn default_groups() -> Vec<GroupConfig> {
                     "accounts.google.com",
                     RoutePolicy::sni(vec!["accounts.google.com.".to_string()]),
                 ),
+                plain("accounts.google.com.hk"),
             ],
             RoutePolicy::sni(vec![
                 "www.google.com.".to_string(),
@@ -1004,7 +1006,7 @@ pub fn default_groups() -> Vec<GroupConfig> {
         ),
         group(
             "gmail",
-            "谷歌邮箱",
+            "Gmail",
             vec![
                 DomainRule::routed(
                     "mail.google.com",
@@ -1022,7 +1024,7 @@ pub fn default_groups() -> Vec<GroupConfig> {
         ),
         group(
             "chrome-web-store",
-            "谷歌应用商店",
+            "Chrome Web Store",
             vec![
                 plain("chromewebstore.google.com"),
                 plain("chrome.google.com"),
@@ -2080,6 +2082,20 @@ mod tests {
         let x = config.group("x-com").unwrap();
         assert!(x.enabled);
         assert!(x.domains.iter().any(|rule| rule.pattern == "*.twimg.com"));
+        // Cloudflare-fronted X hosts use the shared ECH config; Fastly/Meta
+        // twimg hosts have no ECH and stay on the auto default.
+        for host in ["twitter.com", "x.com", "api.x.com", "t.co"] {
+            assert_eq!(
+                x.route_for(host).attempts[0].mode(),
+                TlsMode::Ech,
+                "{host} must lead with ECH"
+            );
+        }
+        assert_eq!(
+            x.route_for("abs.twimg.com").attempts[0].mode(),
+            TlsMode::Direct,
+            "twimg has no ECH and keeps the auto ladder"
+        );
         let translate = config.group("translate").unwrap();
         assert!(translate.enabled);
         assert!(translate
