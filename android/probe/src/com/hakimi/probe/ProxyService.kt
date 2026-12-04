@@ -46,11 +46,15 @@ class ProxyService : Service() {
                     lastRunning = true
                     lastError = ""
                     notice("hakimi 加速中", "本地核心正在为浏览器提供加速")
+                    TileRefresh.request(this@ProxyService)
                 }
                 handler.postDelayed(this, 15_000L)
                 return
             }
-            lastRunning = false
+            if (lastRunning) {
+                lastRunning = false
+                TileRefresh.request(this@ProxyService)
+            }
             notice("hakimi 正在重试", lastError.ifEmpty { "核心未运行" })
             if (starting) {
                 handler.postDelayed(this, 2_000L)
@@ -89,6 +93,7 @@ class ProxyService : Service() {
         if (!Prefs.desired(this)) {
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
+            TileRefresh.request(this)
             return START_NOT_STICKY
         }
 
@@ -118,6 +123,7 @@ class ProxyService : Service() {
                 lastRunning = true
                 lastError = ""
                 notice("hakimi 加速中", "本地核心正在为浏览器提供加速")
+                TileRefresh.request(this@ProxyService)
                 scheduleHealth(15_000L)
             } else {
                 lastRunning = false
@@ -125,6 +131,7 @@ class ProxyService : Service() {
                 notice("hakimi 正在重试", lastError)
                 retryDelay = (retryDelay * 2).coerceAtMost(30_000L)
                 scheduleHealth(retryDelay)
+                TileRefresh.request(this@ProxyService)
             }
         }
     }
@@ -140,6 +147,7 @@ class ProxyService : Service() {
         handler.removeCallbacks(health)
         starting = false
         CoreController.stop(ownerToken) {
+            TileRefresh.request(this)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }

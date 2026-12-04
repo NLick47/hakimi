@@ -147,6 +147,7 @@ class HakimiVpnService : VpnService() {
         if (!Prefs.desired(this)) {
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
+            TileRefresh.request(this)
             return START_NOT_STICKY
         }
 
@@ -307,6 +308,7 @@ class HakimiVpnService : VpnService() {
         retryDelay = 3_000L
         Log.i(TAG, "VPN established apps=${if (scopeOnly) "only:${allowed.size}" else "all"} dns=${dnsServers.size} proxy=127.0.0.1:$port")
         notice("hakimi VPN 加速中", captureLabel())
+        TileRefresh.request(this)
         scheduleHealth(15_000L)
     }
 
@@ -370,6 +372,7 @@ class HakimiVpnService : VpnService() {
         runCatching { tun?.close() }
         tun = null
         CoreController.stop(ownerToken) {
+            TileRefresh.request(this)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
@@ -385,6 +388,7 @@ class HakimiVpnService : VpnService() {
         tun = null
         CoreController.stop(ownerToken)
         notice("hakimi VPN", lastError)
+        TileRefresh.request(this)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
         super.onRevoke()
