@@ -19,7 +19,7 @@
 //! with a non-replayable body never enter this pool: they keep using the
 //! existing `hyper_util` clients.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -96,6 +96,9 @@ impl H2Dialer for RouteDialer {
         Ok(io.into_inner())
     }
 }
+
+const H1_ONLY_TTL_MS: u64 = 10 * 60 * 1000;
+const H1_ONLY_CAP: usize = 512;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
@@ -206,9 +209,10 @@ pub(crate) struct H2Pool {
     /// Epoch milliseconds of the last opportunistic sweep.
     last_sweep_ms: AtomicU64,
     sweep_epoch: Instant,
-    /// Authorities proven to speak HTTP/1.1 only. Checked before every dial so
-    /// a page load does not keep paying one wasted h2 attempt per request.
-    h1_only: Mutex<HashSet<(String, u16)>>,
+    /// Authorities proven to speak HTTP/1.1 only, and when that was observed.
+    /// Checked before every dial so a page load does not keep paying one wasted
+    /// h2 attempt per request. Host → (port, epoch ms).
+    h1_only: Mutex<HashMap<String, (u16, u64)>>,
     /// Lock-free fast path for the common case where no host is known to be
     /// HTTP/1.1-only.
     h1_only_seen: AtomicBool,
@@ -231,7 +235,7 @@ impl H2Pool {
             header_timeout,
             last_sweep_ms: AtomicU64::new(0),
             sweep_epoch: Instant::now(),
-            h1_only: Mutex::new(HashSet::new()),
+            h1_only: Mutex::new(HashMap::new()),
             h1_only_seen: AtomicBool::new(false),
         }
     }
@@ -410,8 +414,7 @@ impl H2Pool {
                             *dial.result.lock() = Some(Err(error.clone()));
                             dial.notify.notify_waiters();
                             if matches!(error, DialError::NotH2) {
-                                self.h1_only.lock().insert((key.host.clone(), key.port));
-                                self.h1_only_seen.store(true, Ordering::Release);
+                                self.remember_h1_only(&key);
                             }
                             return Err(error);
                         }
@@ -514,6 +517,14 @@ impl H2Pool {
         for conn in doomed {
             self.reap(conn);
         }
+        // The h1-only markers outlive a pool generation, so they age out here.
+        let mut markers = self.h1_only.lock();
+        if !markers.is_empty() {
+            markers.retain(|_, (_, at)| now_ms.saturating_sub(*at) < H1_ONLY_TTL_MS);
+            if markers.is_empty() {
+                self.h1_only_seen.store(false, Ordering::Release);
+            }
+        }
     }
 
     fn epoch_ms(&self) -> u64 {
@@ -560,8 +571,21 @@ impl H2Pool {
         }
         self.h1_only
             .lock()
-            .iter()
-            .any(|(known, known_port)| known == host && *known_port == port)
+            .get(host)
+            .is_some_and(|(known_port, _)| *known_port == port)
+    }
+
+    fn remember_h1_only(&self, key: &Key) {
+        let now = self.epoch_ms();
+        let mut markers = self.h1_only.lock();
+        if markers.len() >= H1_ONLY_CAP && !markers.contains_key(&key.host) {
+            markers.retain(|_, (_, at)| now.saturating_sub(*at) < H1_ONLY_TTL_MS);
+            if markers.len() >= H1_ONLY_CAP {
+                markers.clear();
+            }
+        }
+        markers.insert(key.host.clone(), (key.port, now));
+        self.h1_only_seen.store(true, Ordering::Release);
     }
 
     /// Drop one authority's connection (route rejected, slow, or retired).
@@ -615,8 +639,9 @@ impl H2Pool {
                 self.reap(conn);
             }
         }
-        self.h1_only.lock().clear();
-        self.h1_only_seen.store(false, Ordering::Release);
+        // The h1-only markers describe the origin, not these sockets, so they
+        // survive: otherwise every resume pays one wasted dial per h1-only host
+        // again. They age out in `maybe_sweep`.
     }
 
     fn new_entry() -> Entry {
@@ -646,5 +671,58 @@ impl H2Pool {
             }
             driver.abort();
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct NoDial;
+
+    #[async_trait]
+    impl H2Dialer for NoDial {
+        async fn dial(&self, _uri: &Uri) -> Result<PooledIo, DialError> {
+            Err(DialError::NotH2)
+        }
+    }
+
+    fn pool() -> H2Pool {
+        H2Pool::new(
+            Arc::new(NoDial),
+            Arc::new(UpstreamStats::default()),
+            Duration::from_secs(60),
+            Duration::from_secs(5),
+            4,
+        )
+    }
+
+    fn key(host: &str, port: u16) -> Key {
+        Key {
+            tls: true,
+            host: host.to_string(),
+            port,
+        }
+    }
+
+    #[test]
+    fn h1_only_markers_are_per_port_and_survive_a_pool_reset() {
+        let pool = pool();
+        pool.remember_h1_only(&key("h1.test", 443));
+        assert!(pool.is_h1_only("h1.test", 443));
+        assert!(!pool.is_h1_only("h1.test", 8443));
+        assert!(!pool.is_h1_only("other.test", 443));
+
+        pool.clear();
+        assert!(pool.is_h1_only("h1.test", 443));
+    }
+
+    #[test]
+    fn h1_only_markers_stay_bounded() {
+        let pool = pool();
+        for index in 0..H1_ONLY_CAP + 8 {
+            pool.remember_h1_only(&key(&format!("h{index}.test"), 443));
+        }
+        assert!(pool.h1_only.lock().len() <= H1_ONLY_CAP);
     }
 }
