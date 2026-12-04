@@ -756,6 +756,7 @@ thread_local! {
     /// from the same source.
     static USER_IPS_SEARCH: RefCell<String> = const { RefCell::new(String::new()) };
     static USER_IP_NOTICE_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static TRANSFER_NOTICE_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
 struct RefreshCache {
@@ -1019,6 +1020,11 @@ fn set_user_ip_notice(s: &app_state::UiSignals, text: impl Into<String>, tone: i
     s.user_ip_notice.set(text.into());
     s.user_ip_notice_tone.set(tone);
     USER_IP_NOTICE_AT.with(|cell| cell.set(Some(Instant::now())));
+}
+
+fn set_transfer_notice(s: &app_state::UiSignals, text: impl Into<String>) {
+    s.cfg_transfer.set(text.into());
+    TRANSFER_NOTICE_AT.with(|cell| cell.set(Some(Instant::now())));
 }
 
 fn load_user_ip_draft(runtime: &HakimiRuntime, s: &app_state::UiSignals, host: &str) {
@@ -1323,14 +1329,6 @@ fn custom_site_ids(runtime: &HakimiRuntime) -> Vec<String> {
 }
 
 fn transfer_notice(summary: &hakimi_core::config::transfer::ImportSummary) -> String {
-    let total = summary.added + summary.updated;
-    if total == 0 {
-        return if summary.network {
-            "✓ 已替换网络设置".to_string()
-        } else {
-            "✓ 已导入".to_string()
-        };
-    }
     let mut details = Vec::new();
     if summary.added > 0 {
         details.push(format!("新增 {}", summary.added));
@@ -1338,19 +1336,13 @@ fn transfer_notice(summary: &hakimi_core::config::transfer::ImportSummary) -> St
     if summary.updated > 0 {
         details.push(format!("覆盖 {}", summary.updated));
     }
-    let detail = if details.is_empty() {
-        String::new()
-    } else {
-        format!("（{}）", details.join("、"))
-    };
-    format!(
-        "✓ 已导入 {total} 个站点{detail}{}",
-        if summary.network {
-            "，已替换网络设置"
-        } else {
-            ""
-        }
-    )
+    if summary.network {
+        details.push("已替换网络设置".to_string());
+    }
+    if details.is_empty() {
+        return "导入完成，没有变化".to_string();
+    }
+    format!("导入完成 · {}", details.join("、"))
 }
 
 /// The application: owns the signals and handles every Action on the UI thread.
@@ -1565,6 +1557,16 @@ impl Ui {
                 s.user_ip_notice.set(String::new());
                 s.user_ip_notice_tone.set(0);
                 USER_IP_NOTICE_AT.with(|cell| cell.set(None));
+            }
+        }
+        if !s.cfg_transfer.get().is_empty() {
+            let expired = TRANSFER_NOTICE_AT.with(|cell| {
+                cell.get()
+                    .map_or(true, |at| at.elapsed() >= Duration::from_secs(4))
+            });
+            if expired {
+                s.cfg_transfer.set(String::new());
+                TRANSFER_NOTICE_AT.with(|cell| cell.set(None));
             }
         }
         let include_user_ips = s.window_open.get()
@@ -2799,6 +2801,7 @@ impl Ui {
                 s.transfer_mode.set(1);
             }
             Action::OpenTransferImport => {
+                s.transfer_input.set(String::new());
                 s.transfer_error.set(String::new());
                 s.transfer_mode.set(2);
             }
@@ -2848,7 +2851,7 @@ impl Ui {
                             "site text imported"
                         );
                         s.transfer_mode.set(0);
-                        s.cfg_transfer.set(transfer_notice(&summary));
+                        set_transfer_notice(s, transfer_notice(&summary));
                         if summary.network {
                             // A new catalog source must be fetched now, not on
                             // the next launch.
@@ -2895,15 +2898,13 @@ impl Ui {
                 ctx.clipboard_set(&text);
                 self.signals.transfer_mode.set(0);
                 let notice = if ids.is_empty() {
-                    "✓ 已复制网络设置到剪贴板".to_string()
+                    "网络设置已复制".to_string()
+                } else if network {
+                    format!("已复制 {} 项 · 含网络设置", ids.len())
                 } else {
-                    format!(
-                        "✓ 已复制 {} 个站点到剪贴板{}",
-                        ids.len(),
-                        if network { "（含网络设置）" } else { "" }
-                    )
+                    format!("已复制 {} 项", ids.len())
                 };
-                self.signals.cfg_transfer.set(notice);
+                set_transfer_notice(&self.signals, notice);
             }
             Err(error) => self.signals.transfer_error.set(format!("{error:#}")),
         }
@@ -3364,8 +3365,6 @@ fn main() -> Result<()> {
             .settings_section
             .set(app_state::SECTION_MANUAL_IPS);
         ui.signals.user_ip_import_open.set(true);
-        let text = ui.ctx.runtime.export_user_ips_text();
-        ui.signals.user_ip_import_text.set(text);
     }
 
     // Install signal values that never come from the refresh path.
@@ -3406,7 +3405,8 @@ fn main() -> Result<()> {
     }
     let handler_ui = ui.clone();
     let tx = app.channel::<Action>(move |_ctx, action| {
-        // Clipboard access needs the dispatch context.
+        // Clipboard writes need the dispatch context; imports stay empty until
+        // the user pastes into the field themselves.
         match &action {
             Action::TransferCopy => {
                 handler_ui.copy_transfer(_ctx);
@@ -3416,12 +3416,6 @@ fn main() -> Result<()> {
             Action::UserIpCopyAll => {
                 handler_ui.copy_user_ips(_ctx);
                 return;
-            }
-            Action::OpenTransferImport => {
-                handler_ui
-                    .signals
-                    .transfer_input
-                    .set(_ctx.clipboard_get().unwrap_or_default());
             }
             _ => {}
         }

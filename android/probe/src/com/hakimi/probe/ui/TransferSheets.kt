@@ -1,6 +1,5 @@
 package com.hakimi.probe.ui
 
-import android.content.ClipboardManager
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.drawable.ColorDrawable
@@ -104,7 +103,6 @@ object TransferSheets {
     fun import(context: Context, host: Host) {
         val sheet = Sheet(context, "导入配置", "粘贴另一台设备复制的文本")
         val input = EditText(context).apply {
-            setText(clipboardText(context))
             hint = "在这里粘贴文本"
             gravity = Gravity.TOP or Gravity.START
             textSize = 12.5f
@@ -155,13 +153,6 @@ object TransferSheets {
         }, "取消", { sheet.dismiss() })
 
         sheet.show()
-    }
-
-    private fun clipboardText(context: Context): String {
-        val manager = context.getSystemService(ClipboardManager::class.java) ?: return ""
-        return runCatching {
-            manager.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-        }.getOrDefault("")
     }
 
     private fun textAction(context: Context, label: String, action: () -> Unit): TextView =
