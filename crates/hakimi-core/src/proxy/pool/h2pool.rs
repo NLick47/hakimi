@@ -39,7 +39,7 @@ use super::{
 
 /// Why a dial did not produce a reusable HTTP/2 connection.
 #[derive(Clone, Debug)]
-pub(super) enum DialError {
+pub(crate) enum DialError {
     /// The origin negotiated HTTP/1.1 (or plaintext), so it must keep using
     /// the HTTP/1.1 path. Remembered per authority to avoid retrying.
     NotH2,
@@ -64,7 +64,7 @@ impl std::fmt::Display for DialError {
 }
 
 #[async_trait]
-pub(super) trait H2Dialer: Send + Sync {
+pub(crate) trait H2Dialer: Send + Sync {
     async fn dial(&self, uri: &Uri) -> Result<PooledIo, DialError>;
 }
 
@@ -136,8 +136,10 @@ struct ConnMetrics {
     epoch: Instant,
 }
 
+type DialResult = Result<(SendRequest<UpstreamBody>, Arc<ConnMetrics>), DialError>;
+
 struct Dial {
-    result: Mutex<Option<Result<(SendRequest<UpstreamBody>, Arc<ConnMetrics>), DialError>>>,
+    result: Mutex<Option<DialResult>>,
     notify: Notify,
 }
 
@@ -362,13 +364,12 @@ impl H2Pool {
                     let notified = dial.notify.notified();
                     tokio::pin!(notified);
                     notified.as_mut().enable();
-                    if dial.result.lock().is_none() {
-                        if tokio::time::timeout(self.header_timeout, &mut notified)
+                    if dial.result.lock().is_none()
+                        && tokio::time::timeout(self.header_timeout, &mut notified)
                             .await
                             .is_err()
-                        {
-                            return Err(DialError::Failed("h2 dial wait timed out".into()));
-                        }
+                    {
+                        return Err(DialError::Failed("h2 dial wait timed out".into()));
                     }
                     match dial.result.lock().clone() {
                         Some(Ok((sender, metrics))) => {

@@ -1,5 +1,8 @@
 //! Per-domain IP quality scores.
 
+use std::collections::HashMap;
+use std::net::IpAddr;
+
 /// Rank of an address that has never been observed. Lower is better.
 ///
 /// It deliberately sits below the all-failure floor (90_000): an untested
@@ -119,3 +122,39 @@ pub(super) const IP_SCORE_CAP: usize = 1024;
 /// Evict down to this many entries so the next few hundred observations do not
 /// each pay for a full rank-and-sort pass.
 pub(super) const IP_SCORE_PRUNE_TO: usize = IP_SCORE_CAP * 3 / 4;
+
+/// The score table and its O(1) entry count under the same lock. Keeping the
+/// count beside the map makes cap checks constant-time without letting a
+/// concurrent prune underflow a detached atomic.
+#[derive(Default)]
+pub(super) struct IpScores {
+    entries: HashMap<String, HashMap<IpAddr, IpScore>>,
+    count: usize,
+}
+
+impl IpScores {
+    pub(super) fn count(&self) -> usize {
+        self.count
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.count = 0;
+    }
+
+    pub(super) fn entries(&self) -> &HashMap<String, HashMap<IpAddr, IpScore>> {
+        &self.entries
+    }
+
+    pub(super) fn entries_mut(&mut self) -> &mut HashMap<String, HashMap<IpAddr, IpScore>> {
+        &mut self.entries
+    }
+
+    pub(super) fn inserted(&mut self) {
+        self.count += 1;
+    }
+
+    pub(super) fn removed(&mut self, n: usize) {
+        self.count = self.count.saturating_sub(n);
+    }
+}

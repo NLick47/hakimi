@@ -44,6 +44,12 @@ pub trait IpResolver: Send + Sync {
     async fn doh_ips_uncached(&self, domain: &str) -> Result<DohResolution> {
         self.doh_ips(domain).await
     }
+    /// Ask every healthy DoH endpoint with caches bypassed. Used by the
+    /// post-timeout escalation, where a filtering resolver's subset must not
+    /// be mistaken for a complete answer.
+    async fn doh_ips_full_sweep(&self, domain: &str) -> Result<DohResolution> {
+        self.doh_ips_uncached(domain).await
+    }
     async fn doh_ech_config(&self, domain: &str, allow_shared: bool) -> Result<EchOutcome>;
 }
 
@@ -58,6 +64,12 @@ impl IpResolver for Resolver {
         self.resolve_uncached(domain, 2).await
     }
 
+    async fn doh_ips_full_sweep(&self, domain: &str) -> Result<DohResolution> {
+        // Clear negative answers and walk every ranked endpoint; the resolver
+        // stops only when all have answered (or the endpoint budget expires).
+        self.resolve_full_sweep(domain).await
+    }
+
     async fn doh_ech_config(&self, domain: &str, allow_shared: bool) -> Result<EchOutcome> {
         self.ech_config(domain, allow_shared).await
     }
@@ -69,7 +81,7 @@ impl IpResolver for Resolver {
 /// failure.
 pub(super) type EndpointCache = Option<(u64, u64, Arc<Vec<EffectiveEndpoint>>)>;
 use endpoints::CachedDohClient;
-use lookup::{FAMILY_GRACE, FAMILY_REFRESH_SLOTS, fresh_resolution_from, stale_resolution_from};
+use lookup::{fresh_resolution_from, stale_resolution_from, FAMILY_GRACE, FAMILY_REFRESH_SLOTS};
 use query::TypeQuery;
 
 #[derive(Clone)]
@@ -113,7 +125,6 @@ impl Resolver {
         })
     }
 
-
     /// Resolve A/AAAA candidates. IPv4 answers come first; both families are
     /// queried together so a dual-stack host gets IPv6 candidates even when
     /// IPv4 answers (the better default path) exist.
@@ -153,17 +164,31 @@ impl Resolver {
         // A negative entry would bail out without asking anyone.
         self.cache.clear_doh_negative(&domain, TYPE_A);
         self.cache.clear_doh_negative(&domain, TYPE_AAAA);
-        self.resolve_live_ips_with(&domain, sources_floor).await
+        self.resolve_live_ips_with(&domain, sources_floor, false)
+            .await
+    }
+
+    /// Negative-cache-free query that walks every healthy endpoint instead of
+    /// stopping at the first sufficient answer. The query engine's endpoint
+    /// budget still bounds the walk.
+    pub async fn resolve_full_sweep(&self, domain: &str) -> Result<DohResolution> {
+        let domain = normalize_hostname_cow(domain)?;
+        let _guard = self.query_lock(format!("ip|{domain}")).await;
+        self.cache.clear_doh_negative(&domain, TYPE_A);
+        self.cache.clear_doh_negative(&domain, TYPE_AAAA);
+        self.resolve_live_ips_with(&domain, 1, true).await
     }
 
     pub(super) async fn resolve_live_ips(&self, domain: &str) -> Result<DohResolution> {
-        self.resolve_live_ips_with(domain, 1).await
+        self.resolve_live_ips_with(domain, 1, false).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn resolve_live_ips_with(
         &self,
         domain: &str,
         sources_floor: usize,
+        full_sweep: bool,
     ) -> Result<DohResolution> {
         let mut attempts = Vec::new();
         let mut fallback_used = false;
@@ -177,9 +202,9 @@ impl Resolver {
         // path at one round trip, and it is the only way a dual-stack host gets an IPv6
         // candidate: the old "AAAA only when A came back empty" rule quietly made every
         // host with an A record IPv4-only, even when IPv4 was the filtered family.
-        let a = self.query_one_type_with(domain, TYPE_A, sources_floor);
+        let a = self.query_one_type_with(domain, TYPE_A, sources_floor, full_sweep);
         tokio::pin!(a);
-        let aaaa = self.query_one_type_with(domain, TYPE_AAAA, sources_floor);
+        let aaaa = self.query_one_type_with(domain, TYPE_AAAA, sources_floor, full_sweep);
         tokio::pin!(aaaa);
         let mut a_result: Option<Result<TypeQuery>> = None;
         let mut aaaa_result: Option<Result<TypeQuery>> = None;
@@ -219,8 +244,8 @@ impl Resolver {
         }
         // IPv4 answers stay first: they are still the better path on networks without
         // working IPv6, and the engine reorders candidates by history anyway.
-        for result in std::iter::once(a_result.expect("the A query always resolves"))
-            .chain(aaaa_result)
+        for result in
+            std::iter::once(a_result.expect("the A query always resolves")).chain(aaaa_result)
         {
             match result {
                 Ok(query) => {
@@ -292,10 +317,8 @@ impl Resolver {
             }
         )
     }
-
 }
 
 #[cfg(test)]
-
 #[cfg(test)]
 mod tests;

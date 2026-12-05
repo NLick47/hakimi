@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -24,6 +23,9 @@ use crate::domain::{is_ip_literal, normalize_hostname_cow};
 use crate::strategy::{FailureReason, TlsMode};
 use crate::util::parse_authority;
 
+#[cfg(test)]
+use super::dns::clear_dns_cache;
+use super::dns::lookup_host_cached;
 use super::response::{empty_response, error_response};
 use super::{upstream, ProxyBody, ProxyContext, COPY_BUFFER_SIZE};
 
@@ -37,109 +39,6 @@ const RAW_RACE_STAGGER: Duration = Duration::from_millis(150);
 /// Without the bound the task, the socket and a concurrency slot stay pinned
 /// for as long as the client stays alive.
 const MITM_ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Short-TTL cache for system resolver answers. Bypass hosts otherwise pay a
-/// blocking `getaddrinfo` on every new connection. Cleared on network changes
-const DNS_CACHE_TTL: Duration = Duration::from_secs(60);
-const DNS_CACHE_MAX: usize = 512;
-
-#[derive(Debug, Clone)]
-struct DnsCacheEntry {
-    /// Shared so a cache hit hands the addresses out without copying them.
-    addresses: Arc<[SocketAddr]>,
-    fetched_at: Instant,
-}
-
-/// Resolver answers, keyed by host and then by port.
-///
-/// Two levels so the lookup can borrow the host instead of allocating a
-/// lowercased copy of it on every call.
-fn dns_cache() -> &'static parking_lot::Mutex<HashMap<String, HashMap<u16, DnsCacheEntry>>> {
-    static CACHE: std::sync::OnceLock<
-        parking_lot::Mutex<HashMap<String, HashMap<u16, DnsCacheEntry>>>,
-    > = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| parking_lot::Mutex::new(HashMap::new()))
-}
-
-/// Forget every cached resolver answer; called when the network changes
-pub(crate) fn clear_dns_cache() {
-    dns_cache().lock().clear();
-}
-
-/// Cached wrapper over `tokio::net::lookup_host`. Only successful lookups are
-/// cached; failures stay uncached so a flapping resolver recovers immediately
-pub(super) async fn lookup_host_cached(
-    host: &str,
-    port: u16,
-) -> std::io::Result<Arc<[SocketAddr]>> {
-    if let Some(addresses) = cached_addresses(host, port) {
-        return Ok(addresses);
-    }
-    let resolved = tokio::net::lookup_host((host, port)).await?;
-    let mut addresses: Vec<SocketAddr> = Vec::new();
-    for address in resolved {
-        if !addresses.contains(&address) {
-            addresses.push(address);
-        }
-    }
-    if !addresses.is_empty() {
-        let shared: Arc<[SocketAddr]> = Arc::from(addresses.as_slice());
-        let mut cache = dns_cache().lock();
-        prune_dns_cache(&mut cache);
-        let ports = cache.entry(host.to_ascii_lowercase()).or_default();
-        ports.insert(
-            port,
-            DnsCacheEntry {
-                addresses: shared.clone(),
-                fetched_at: Instant::now(),
-            },
-        );
-        return Ok(shared);
-    }
-    Ok(Arc::from(addresses.as_slice()))
-}
-
-/// Keep the resolver cache within its cap.
-///
-/// The cap covers the entries of every host, not the ports of one host, so a
-/// proxy that bypasses many names cannot grow the cache without bound.
-fn prune_dns_cache(cache: &mut HashMap<String, HashMap<u16, DnsCacheEntry>>) {
-    let total: usize = cache.values().map(|ports| ports.len()).sum();
-    if total < DNS_CACHE_MAX {
-        return;
-    }
-    let now = Instant::now();
-    for ports in cache.values_mut() {
-        ports.retain(|_, entry| now.duration_since(entry.fetched_at) < DNS_CACHE_TTL);
-    }
-    cache.retain(|_, ports| !ports.is_empty());
-    let total: usize = cache.values().map(|ports| ports.len()).sum();
-    if total >= DNS_CACHE_MAX {
-        cache.clear();
-    }
-}
-
-/// The cached addresses for this host and port, if they are still fresh.
-///
-/// The stored key is lowercased, so a host that carries uppercase letters
-/// needs the same spelling before it can be found. The common caller passes an
-/// already normalized host, and that path allocates nothing.
-fn cached_addresses(host: &str, port: u16) -> Option<Arc<[SocketAddr]>> {
-    let cache = dns_cache().lock();
-    let entry = cache
-        .get(host)
-        .and_then(|ports| ports.get(&port))
-        .or_else(|| {
-            if host.bytes().any(|byte| byte.is_ascii_uppercase()) {
-                cache
-                    .get(&host.to_ascii_lowercase())
-                    .and_then(|ports| ports.get(&port))
-            } else {
-                None
-            }
-        })?;
-    (entry.fetched_at.elapsed() < DNS_CACHE_TTL).then(|| entry.addresses.clone())
-}
 
 /// Context attached to a raw CONNECT tunnel. Raw tunnels bypass the pooled HTTP
 /// client, so without this summary a stalled TLS handshake leaves no request-level
@@ -360,7 +259,9 @@ async fn tunnel_direct_group(
     // direct plans can be used. Without this, an auto group whose last-good strategy
     // was ECH generates (and awaits DoH for) an ECH plan before every direct
     // candidate, and a fast-failing first address starves the rest of the list.
-    cursor.restrict_to_direct();
+    if let Err(outcome) = cursor.restrict_to_direct() {
+        return upstream::diagnostics_error_page(&host, &outcome.diagnostics, ctx);
+    }
     if let Some(plan) = cached_plan.as_ref() {
         // The cached route is seeded into the race, not generated again.
         cursor.skip_plan(plan);
@@ -370,23 +271,32 @@ async fn tunnel_direct_group(
     // The DoH expansion between candidate waves is bounded by the resolver;
     // hand that bound to the race so the whole attempt has one deadline.
     let doh_budget = crate::resolver::doh_lookup_budget(snapshot.catalogs.timeout_secs);
-    match race_tcp_plans(&mut cursor, cached_plan, timeout, doh_budget).await {
-        Some((plan, stream, latency)) => {
-            let _ = cursor.note_success(plan, latency);
+    match race_tcp_plans(*cursor, cached_plan, timeout, doh_budget).await {
+        Ok((_, stream, _)) => {
             tunnel_connect(req, stream, TunnelInfo::new(host, port, "raw-direct"))
         }
-        None => {
-            let diagnostics = cursor.outcome().map(|outcome| outcome.diagnostics.clone());
-            match diagnostics {
-                Some(diagnostics) => upstream::diagnostics_error_page(&host, &diagnostics, ctx),
-                None => error_response(
-                    StatusCode::BAD_GATEWAY,
-                    "Upstream connection failed",
-                    &format!("no candidate route succeeded for {host}:{port}"),
-                ),
-            }
-        }
+        Err(diagnostics) => upstream::diagnostics_error_page(&host, &diagnostics, ctx),
     }
+}
+
+/// Account for the dials a deadline cancelled, then produce the cursor's
+/// outcome. A race deadline says nothing about the addresses: the DoH
+/// expansion or the race budget may be the slow part, so this reason must not
+/// write an address verdict.
+pub(super) fn finish_race(
+    mut cursor: RouteCursor,
+    in_flight: Vec<Arc<ConnectPlan>>,
+) -> Arc<crate::status::DomainDiagnostics> {
+    for plan in in_flight {
+        cursor.forget_plan(&plan);
+        cursor.note_failure(
+            &plan,
+            FailureReason::RaceDeadline,
+            "raw tunnel race deadline: TCP connect did not finish".into(),
+            None,
+        );
+    }
+    cursor.into_failure_outcome()
 }
 
 /// Connect a raw tunnel with Happy-Eyeballs-style hedging: direct candidates are
@@ -397,11 +307,11 @@ async fn tunnel_direct_group(
 /// `doh_budget` bounds one DoH expansion between candidate waves; the whole
 /// race gets a single wall-clock deadline built from it and `timeout`.
 pub(super) async fn race_tcp_plans(
-    cursor: &mut RouteCursor,
+    mut cursor: RouteCursor,
     cached_plan: Option<Arc<ConnectPlan>>,
     timeout: Duration,
     doh_budget: Duration,
-) -> Option<(Arc<ConnectPlan>, TcpStream, u64)> {
+) -> Result<(Arc<ConnectPlan>, TcpStream, u64), Arc<crate::status::DomainDiagnostics>> {
     // Two per-candidate windows — the initial candidates and the DoH wave
     // after the expansion — plus two lookup budgets, because a single-flight
     // queue behind another task's query doubles the expansion. Without one
@@ -417,6 +327,10 @@ pub(super) async fn race_tcp_plans(
 
     let mut pending: FuturesUnordered<Pin<Box<dyn Future<Output = RaceResult> + Send>>> =
         FuturesUnordered::new();
+    // Plans that have been handed to a dial but have not reported back yet.
+    // On the deadline path they are cancelled; recording them here keeps the
+    // cursor's failure trace complete instead of finalizing with a guess.
+    let mut in_flight: Vec<Arc<ConnectPlan>> = Vec::new();
     let mut exhausted = false;
     let mut first_start: Option<Instant> = None;
     // As in the pooled race, a failed candidate releases the remaining
@@ -430,6 +344,7 @@ pub(super) async fn race_tcp_plans(
     if let Some(plan) = cached_plan {
         let address = SocketAddr::new(plan.ip, plan.port);
         let failed_plan = Arc::clone(&plan);
+        in_flight.push(Arc::clone(&plan));
         pending.push(Box::pin(async move {
             let started = Instant::now();
             match tokio::time::timeout(timeout, TcpStream::connect(address)).await {
@@ -455,20 +370,26 @@ pub(super) async fn race_tcp_plans(
         first_start = Some(Instant::now());
     }
 
+    // Finalize a failure after the race has stopped. Every plan still in
+    // flight is cancelled, so account for it explicitly before asking the
+    // cursor for its outcome; that is the contract `outcome()` documents.
+
     loop {
         let event = if !exhausted && pending.len() < RAW_RACE_SIZE {
             tokio::select! {
                 plan = cursor.next_plan() => Event::Plan(plan.map(Arc::new)),
                 Some(result) = pending.next(), if !pending.is_empty() => Event::Result(result),
-                _ = tokio::time::sleep_until(deadline) => return None,
+                _ = tokio::time::sleep_until(deadline) => {
+                    return Err(finish_race(cursor, in_flight));
+                }
             }
         } else if !pending.is_empty() {
             match tokio::time::timeout_at(deadline, pending.next()).await {
                 Ok(Some(result)) => Event::Result(result),
-                Ok(None) | Err(_) => return None,
+                Ok(None) | Err(_) => return Err(finish_race(cursor, in_flight)),
             }
         } else {
-            return None;
+            return Err(finish_race(cursor, Vec::new()));
         };
 
         match event {
@@ -482,12 +403,13 @@ pub(super) async fn race_tcp_plans(
                         None
                     }
                     Some(start) => {
-                        let deadline = start + RAW_RACE_STAGGER;
+                        let stagger_deadline = start + RAW_RACE_STAGGER;
                         let now = Instant::now();
-                        (now < deadline).then(|| deadline - now)
+                        (now < stagger_deadline).then(|| stagger_deadline - now)
                     }
                 };
                 let mut failure_rx = failure_rx.clone();
+                in_flight.push(Arc::clone(&plan));
                 pending.push(Box::pin(async move {
                     if let Some(delay) = delay {
                         if !*failure_rx.borrow() {
@@ -522,8 +444,17 @@ pub(super) async fn race_tcp_plans(
             }
             Event::Plan(None) => exhausted = true,
             Event::Result(result) => match result {
-                Ok((plan, stream, latency)) => return Some((plan, stream, latency)),
+                Ok((plan, stream, latency)) => {
+                    // Only the TCP leg was dialled here: the browser handshakes
+                    // over the tunnel, so the winner proves the address, not the
+                    // route. Keeping the recording inside the race is what stops
+                    // a caller from reporting it as a validated connection.
+                    in_flight.retain(|p| !Arc::ptr_eq(p, &plan));
+                    cursor.note_tunnel_success(plan.clone(), latency);
+                    return Ok((plan, stream, latency));
+                }
                 Err((plan, reason, detail, latency)) => {
+                    in_flight.retain(|p| !Arc::ptr_eq(p, &plan));
                     cursor.forget_plan(&plan);
                     cursor.note_failure(&plan, reason, detail, Some(latency));
                     // A recorded failure can unlock a new plan, so ask the
@@ -1017,31 +948,6 @@ mod tests {
                 assert_eq!(out, previous(&items, |item| *item), "mask {mask:#b}");
             }
         }
-    }
-
-    /// The cache stays bounded: the cap covers the entries of every host, not
-    /// the ports of one host.
-    #[test]
-    fn the_dns_cache_stays_bounded() {
-        let mut cache: HashMap<String, HashMap<u16, DnsCacheEntry>> = HashMap::new();
-        for index in 0..(DNS_CACHE_MAX + 64) {
-            cache
-                .entry(format!("host{index}.invalid"))
-                .or_default()
-                .insert(
-                    443,
-                    DnsCacheEntry {
-                        addresses: Arc::from(Vec::<SocketAddr>::new()),
-                        fetched_at: Instant::now(),
-                    },
-                );
-        }
-        prune_dns_cache(&mut cache);
-        let total: usize = cache.values().map(|ports| ports.len()).sum();
-        assert!(
-            total <= DNS_CACHE_MAX,
-            "the cache held {total} entries, the cap is {DNS_CACHE_MAX}"
-        );
     }
 
     #[test]

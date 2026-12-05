@@ -296,6 +296,7 @@ object CoreParser {
             val rawDomains = rules.map { it.pattern }
             val exactDomains = rawDomains.filter { !it.startsWith("*.") }
             val defaultRoute = routeSpec(group.optJSONObject("defaultRoute"))
+            // Verification is one mode per site.
             val verify = group.str("verify").ifEmpty { "real" }
             val (_, routeDetail) = groupRouteSummary(defaultRoute, rules)
             val displayDomains = exactDomains.take(24).map { host ->

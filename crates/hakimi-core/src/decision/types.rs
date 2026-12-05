@@ -13,6 +13,10 @@ pub(super) struct DohExpansion {
     pub(super) source: Option<DohSource>,
     pub(super) error: Option<String>,
     pub(super) stale: bool,
+    /// How many new candidate addresses this lookup added. Callers use it to
+    /// tell "every endpoint answered with the same dead addresses" from "a
+    /// sweep found something new to try".
+    pub(super) added: usize,
 }
 
 /// Floor for the initial-candidate count at which DoH expansion is allowed.

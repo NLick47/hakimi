@@ -1,4 +1,5 @@
 mod connect;
+mod dns;
 mod download;
 mod gate;
 mod pool;
@@ -18,7 +19,8 @@ mod segment_tests;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use connect::{clear_dns_cache, upstream_failure};
+pub(crate) use connect::upstream_failure;
+pub(crate) use dns::clear_dns_cache;
 pub use pool::UpstreamPool;
 pub(crate) use response::{error_response, escape_html, full_body, json_response, text_response};
 
@@ -570,7 +572,7 @@ fn is_local_request(req: &Request<Incoming>, ctx: &ProxyContext) -> bool {
                 return false;
             };
             owned = parsed;
-            &owned
+            owned
         }
     };
     let host = host.trim_matches(['[', ']']);

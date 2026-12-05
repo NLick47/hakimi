@@ -110,8 +110,8 @@ pub(crate) fn format_route(route: &RoutePolicy) -> String {
             RouteAttempt::Ech {
                 ech: EchSource::Shared,
             } => "ech".to_string(),
-            RouteAttempt::Sni { sni } if sni.is_empty() => "sni".to_string(),
-            RouteAttempt::Sni { sni } => format!("sni:{}", sni.join(",")),
+            RouteAttempt::Sni { sni, .. } if sni.is_empty() => "sni".to_string(),
+            RouteAttempt::Sni { sni, .. } => format!("sni:{}", sni.join(",")),
         })
         .collect::<Vec<_>>()
         .join("+")
@@ -827,6 +827,9 @@ impl UserIpProbe {
             "tcp_unreachable" => "不可达".to_string(),
             "tls_reset" => "重置".to_string(),
             "cert_invalid" => "证书不符".to_string(),
+            "cert_unverifiable" => "证书无法判定".to_string(),
+            "cert_intercepted" => "证书被劫持".to_string(),
+            "ech_profile_mismatch" => "ECH 配置不适用".to_string(),
             "not_routed" => "未启用线路".to_string(),
             other => other.to_string(),
         }

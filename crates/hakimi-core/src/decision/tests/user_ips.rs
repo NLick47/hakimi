@@ -200,8 +200,8 @@ async fn rejected_addresses_are_filtered_from_every_candidate_source() {
         fallback_used: false,
     }));
     for ip in [rejected_cache, rejected_remote, rejected_doh] {
-        h.engine
-            .ip_rejections
+        h.engine.observations
+        .ip_rejections
             .write()
             .entry("example.com".into())
             .or_default()
@@ -563,7 +563,7 @@ async fn rejected_user_addresses_are_filtered_like_every_other_source() {
             Ok(())
         })
         .unwrap();
-    h.engine
+    h.engine.observations
         .ip_rejections
         .write()
         .entry("example.com".into())

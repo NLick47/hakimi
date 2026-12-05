@@ -605,8 +605,8 @@ struct SiteDraft {
 
 fn domain_sni_hosts(route: &RoutePolicy) -> Option<Vec<String>> {
     match route.attempts.as_slice() {
-        [RouteAttempt::Sni { sni }] => Some(sni.clone()),
-        [RouteAttempt::Sni { sni }, RouteAttempt::Direct] => Some(sni.clone()),
+        [RouteAttempt::Sni { sni, .. }] => Some(sni.clone()),
+        [RouteAttempt::Sni { sni, .. }, RouteAttempt::Direct] => Some(sni.clone()),
         _ => None,
     }
 }
@@ -968,7 +968,9 @@ fn spawn_user_ip_batch(ui: &Ui, tx: &Sender<Action>, targets: Vec<(String, Strin
 
     let running = ui.ctx.user_ip_bulk_pending.get() + total;
     ui.ctx.user_ip_bulk_pending.set(running);
-    ui.ctx.user_ip_bulk_total.set(ui.ctx.user_ip_bulk_total.get() + total);
+    ui.ctx
+        .user_ip_bulk_total
+        .set(ui.ctx.user_ip_bulk_total.get() + total);
     ui.refresh();
 
     let runtime = ui.ctx.runtime.clone();
@@ -1274,7 +1276,10 @@ fn refresh_snapshot(ctx: &AppContext, include_user_ips: bool) -> app_state::UiSn
             String::new()
         } else {
             let results = ctx.user_ip_results.borrow();
-            let working = results.values().filter(|probe| !probe.pending && probe.ok).count();
+            let working = results
+                .values()
+                .filter(|probe| !probe.pending && probe.ok)
+                .count();
             let failed = results
                 .values()
                 .filter(|probe| !probe.pending && !probe.ok)
@@ -2571,8 +2576,7 @@ impl Ui {
                     .user_ips
                     .iter()
                     .flat_map(|(host, ips)| {
-                        ips.iter()
-                            .map(move |ip| (host.clone(), ip.to_string()))
+                        ips.iter().map(move |ip| (host.clone(), ip.to_string()))
                     })
                     .collect();
                 spawn_user_ip_batch(self, &tx, targets);
@@ -2580,7 +2584,12 @@ impl Ui {
             Action::UserIpProbeGroup { targets, .. } => {
                 spawn_user_ip_batch(self, &tx, targets);
             }
-            Action::UserIpProbeResult { host, ip, probe, bulk } => {
+            Action::UserIpProbeResult {
+                host,
+                ip,
+                probe,
+                bulk,
+            } => {
                 if bulk {
                     let pending = self.ctx.user_ip_bulk_pending.get();
                     if pending > 0 {

@@ -830,7 +830,7 @@ async fn retiring_the_pools_reopens_the_connection() {
     );
 }
 
-/// The recheck retires one host, not the whole pool. The next request for that
+/// Retiring one host must not touch the whole pool. The next request for that
 /// host has to open a fresh connection so the route is re-raced, while every
 /// other host keeps its sockets.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -885,7 +885,7 @@ async fn retiring_one_host_reopens_only_its_connection() {
     assert_eq!(&body[..], b"ok");
     assert_eq!(accepts.load(Ordering::SeqCst), 1);
 
-    pool.retire_host("upstream.test");
+    pool.mark_rejected("upstream.test");
 
     let second = pool.send(request("/two"), false).await.unwrap();
     assert_eq!(second.status(), http::StatusCode::OK);
@@ -1412,7 +1412,7 @@ async fn a_stalled_discovery_releases_its_followers() {
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     let started = std::time::Instant::now();
-    let follower = match pool.send(request(&uri), true).await {
+    let _follower = match pool.send(request(&uri), true).await {
         Ok(_) => panic!("the leader is parked on a stalled discovery"),
         Err(error) => error,
     };
@@ -1664,6 +1664,7 @@ async fn concurrent_cold_connections_share_one_discovery() {
         sni: None,
         verify: Default::default(),
         ech_config: None,
+        ech_source: None,
         tls: true,
         source: IpSource::Cache,
         rule_index: None,
@@ -1689,7 +1690,6 @@ async fn concurrent_cold_connections_share_one_discovery() {
             pool.send(request, false)
                 .await
                 .map(|response| response.status())
-                .map_err(|error| error)
         }));
     }
     for (index, task) in tasks.into_iter().enumerate() {
@@ -1797,6 +1797,7 @@ async fn concurrent_recovery_requests_share_one_race() {
         sni: None,
         verify: Default::default(),
         ech_config: None,
+        ech_source: None,
         tls: true,
         source: IpSource::Cache,
         rule_index: None,
@@ -1822,7 +1823,6 @@ async fn concurrent_recovery_requests_share_one_race() {
             pool.send(request, false)
                 .await
                 .map(|response| response.status())
-                .map_err(|error| error)
         }));
     }
     for (index, task) in tasks.into_iter().enumerate() {
@@ -1911,7 +1911,7 @@ fn bench_slow_host_lookup() {
     let per_thread = 2_000_000;
     let host_storage: Vec<String> = (0..4096).map(|index| format!("h{index}.example")).collect();
     let host_names: Vec<&str> = host_storage.iter().map(String::as_str).collect();
-    let lookup: fn(&SlowHosts, &str) -> bool = black_box(bench_slow_lookup);
+    let _lookup: fn(&SlowHosts, &str) -> bool = black_box(bench_slow_lookup);
     let started = Instant::now();
     std::thread::scope(|scope| {
         for _ in 0..10 {

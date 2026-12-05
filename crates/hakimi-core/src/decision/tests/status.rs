@@ -69,6 +69,7 @@ async fn blocked_warmup_penalizes_only_the_cached_ip() {
     assert!(h.engine.cached_plan("github.com", 443, true).is_none());
     let scores = h.engine.ip_scores.read();
     let entry = scores
+        .entries()
         .get("github.com")
         .and_then(|by_ip| by_ip.get(&bad))
         .expect("the blocked IP should have a failure score");
@@ -125,7 +126,7 @@ async fn traffic_path_block_pages_retire_without_penalizing_the_ip() {
     );
     let scores = h.engine.ip_scores.read();
     assert!(
-        scores.get("github.com").is_none(),
+        scores.entries().get("github.com").is_none(),
         "an unattributable response must not write a failure record"
     );
     drop(scores);
@@ -318,9 +319,40 @@ async fn route_level_403_keeps_the_ip_unpunished() {
     let scores = h.engine.ip_scores.read();
     assert!(
         scores
+            .entries()
             .get("api.github.com")
             .and_then(|by_ip| by_ip.get(&ip))
             .is_none(),
         "a route-level rejection must not write a failure record for the address"
+    );
+}
+
+/// A suppressed variant never reaches the race, so the failure detail has to name it.
+#[tokio::test]
+async fn a_suppressed_route_is_named_in_the_failure_detail() {
+    let h = harness(&["example.com"], RoutePolicy::auto());
+    *h.remote.catalog.lock() = true;
+    *h.remote.ips.lock() = Some(vec!["1.1.1.1".parse().unwrap()]);
+    h.engine.observations
+        .route_rejections
+        .write()
+        .insert("example.com|direct".into(), std::time::Instant::now());
+
+    let mut cursor = match h.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    while cursor.next_plan().await.is_some() {}
+    let outcome = cursor.outcome().expect("an exhausted cursor reports");
+    let detail = outcome
+        .diagnostics
+        .detail
+        .as_deref()
+        .unwrap_or_default()
+        .to_string();
+
+    assert!(
+        detail.contains("direct not dialled"),
+        "the suppressed route must be named, got: {detail}"
     );
 }

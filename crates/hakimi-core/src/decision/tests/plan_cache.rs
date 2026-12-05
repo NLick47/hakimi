@@ -76,10 +76,12 @@ fn network_change_clears_network_scoped_state() {
     assert!(h.engine.cached_plan("example.com", 443, true).is_some());
 
     h.engine
+        .observations
         .route_rejections
         .write()
         .insert("example.com|direct".into(), Instant::now());
     h.engine
+        .observations
         .ip_rejections
         .write()
         .entry("example.com".into())
@@ -106,7 +108,7 @@ fn network_change_clears_network_scoped_state() {
         "candidate rejections must not leak across networks"
     );
     assert!(
-        h.engine.ip_scores.read().is_empty(),
+        h.engine.ip_scores.read().entries().is_empty(),
         "quality scores describe the old network"
     );
 }
@@ -231,7 +233,7 @@ async fn plan_cache_overwrite_does_not_penalize_either_ip() {
 
     let scores = h.engine.ip_scores.read();
     assert!(
-        scores.get("api.github.com").is_none(),
+        scores.entries().get("api.github.com").is_none(),
         "no ip may gain a failure record from a route-level rejection"
     );
 }

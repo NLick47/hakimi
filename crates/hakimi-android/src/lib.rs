@@ -168,7 +168,8 @@ fn default_image_relay() -> String {
 
 fn apply_config(raw: &str) -> Result<()> {
     let host = host()?;
-    let config: AppConfig = serde_json::from_str(raw).context("parsing config JSON")?;
+    let value: serde_json::Value = serde_json::from_str(raw).context("parsing config JSON")?;
+    let config: AppConfig = serde_json::from_value(value).context("parsing config JSON")?;
     host.runtime.update_config(config)
 }
 
@@ -179,7 +180,8 @@ fn set_group_enabled(id: &str, enabled: bool) -> Result<()> {
 
 fn upsert_group(raw: &str) -> Result<()> {
     let host = host()?;
-    let mut group: GroupConfig = serde_json::from_str(raw).context("parsing group JSON")?;
+    let value: serde_json::Value = serde_json::from_str(raw).context("parsing group JSON")?;
+    let mut group: GroupConfig = serde_json::from_value(value).context("parsing group JSON")?;
     // The editor omits `hidden`; keep it unless the site is enabled.
     if group.enabled {
         group.hidden = false;
