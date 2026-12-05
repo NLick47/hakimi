@@ -30,6 +30,7 @@ use hyper::body::Incoming;
 use hyper::client::conn::http2::SendRequest;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use parking_lot::Mutex;
+use tokio::runtime::Handle;
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
 
@@ -124,6 +125,7 @@ struct Conn {
     sender: SendRequest<UpstreamBody>,
     driver: JoinHandle<()>,
     metrics: Arc<ConnMetrics>,
+    handle: Handle,
 }
 
 /// Shared with every lease so the pool can tell "no stream uses this
@@ -391,6 +393,7 @@ impl H2Pool {
                     let outcome = self.dial(&uri).await;
                     match outcome {
                         Ok((sender, metrics, driver)) => {
+                            let handle = Handle::current();
                             {
                                 let mut state = entry.state.lock();
                                 state.dialing = None;
@@ -399,10 +402,11 @@ impl H2Pool {
                                         sender: sender.clone(),
                                         driver,
                                         metrics: metrics.clone(),
+                                        handle,
                                     });
                                 } else {
                                     drop(state);
-                                    Self::reap_parts(metrics.clone(), driver);
+                                    Self::reap_parts(handle, metrics.clone(), driver);
                                 }
                             }
                             *dial.result.lock() = Some(Ok((sender, metrics)));
@@ -653,17 +657,17 @@ impl H2Pool {
     }
 
     fn reap(&self, conn: Conn) {
-        Self::reap_parts(conn.metrics, conn.driver);
+        Self::reap_parts(conn.handle, conn.metrics, conn.driver);
     }
 
     /// Abort the driving task once no stream is using the connection. Aborting
     /// earlier would break in-flight responses.
-    fn reap_parts(metrics: Arc<ConnMetrics>, driver: JoinHandle<()>) {
+    fn reap_parts(handle: Handle, metrics: Arc<ConnMetrics>, driver: JoinHandle<()>) {
         if metrics.in_flight.load(Ordering::Acquire) == 0 {
             driver.abort();
             return;
         }
-        tokio::spawn(async move {
+        handle.spawn(async move {
             // Bound the wait: a stream that never finishes must not keep the
             // reaper task (and the socket) alive forever.
             let deadline = Instant::now() + Duration::from_secs(600);
