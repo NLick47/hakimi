@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context as _, Result};
 use bytes::Bytes;
-use futures_util::stream::{FuturesUnordered, StreamExt};
+use futures_util::stream::StreamExt;
 use http::uri::Uri;
 use http::{Method, Request, Response, Uri as HttpUri};
 use http_body_util::{Either, Full};
@@ -44,6 +44,7 @@ use crate::config::AppConfig;
 use crate::decision::{ConnectPlan, DecisionEngine, Route, RouteCursor};
 use crate::domain::DomainMatcher;
 use crate::ip_tester::{Dial, TlsContext, ALPN_H2, ALPN_HTTP11};
+use crate::race;
 use crate::status::DomainDiagnostics;
 use crate::strategy::{FailureReason, TlsMode};
 
@@ -236,11 +237,6 @@ fn replayed(parts: http::request::Parts) -> Request<UpstreamBody> {
     Request::from_parts(parts, Either::Right(Full::new(Bytes::new())))
 }
 
-/// Candidates raced in parallel per batch while a cold connection hunts for a route.
-const RACE_SIZE: usize = 8;
-/// Delay between race batch member starts, so the first candidate usually wins on a
-/// healthy network and the race only costs extra handshakes when it is actually broken.
-const RACE_STAGGER: Duration = Duration::from_millis(150);
 /// How long a follower waits for the single-flight leader's verdict. A healthy
 /// discovery finishes in well under a second; a leader parked on a stalled DoH
 /// query used to hold every concurrent request for its full timeout, with no
@@ -1818,19 +1814,13 @@ impl RouteConnector {
         let started_at = Instant::now();
         let mut dials = 0usize;
         let mut gate = IpGate::new();
-        let mut pending: FuturesUnordered<PlanFuture> = FuturesUnordered::new();
+        let mut pending: race::RaceSet<PlanAttempt> = race::RaceSet::new();
         // Reused across the turns of the race loop: most turns find no plan
         // ready to start, and a fresh vector per turn was pure allocation.
         let mut ready: Vec<ConnectPlan> = Vec::new();
         let mut exhausted = false;
-        // Plans generated together form one initial hedge wave. Plans that arrive
-        // after a failed handshake start immediately instead of sleeping again.
-        let mut first_start: Option<Instant> = None;
-        // A watch channel lets already-sleeping hedge futures abandon the rest
-        // of their stagger as soon as any candidate fails. Without it, a
-        // refused first candidate still costs the full 150 ms before the
-        // healthy fallback is allowed to start.
-        let (failure_tx, failure_rx) = tokio::sync::watch::channel(false);
+        let mut stagger = race::Stagger::new();
+        let (failure_gate, failure_rx) = race::FailureGate::new();
 
         // The cached route is the first member of the race. It starts
         // immediately; generated candidates join after the normal stagger (or
@@ -1848,7 +1838,7 @@ impl RouteConnector {
                     force_http1,
                     timeout,
                 );
-                first_start = Some(Instant::now());
+                stagger.next_deadline();
             }
         }
 
@@ -1856,7 +1846,7 @@ impl RouteConnector {
             // Release the variants of every address whose probe has answered.
             // They start without a stagger: the address is already proven, and
             // the point of the batch is to compare SNI candidates.
-            let window = RACE_SIZE.saturating_sub(pending.len());
+            let window = race::WINDOW.saturating_sub(pending.len());
             gate.drain_ready(window, &mut ready);
             for plan in ready.drain(..) {
                 dials += 1;
@@ -1881,7 +1871,7 @@ impl RouteConnector {
                 return Err(discovery_failure_detail(&mut cursor, gate.discarded()));
             }
 
-            let event = if !exhausted && pending.len() < RACE_SIZE {
+            let event = if !exhausted && pending.len() < race::WINDOW {
                 tokio::select! {
                     plan = cursor.next_plan() => Event::Plan(plan),
                     Some(result) = pending.next() => Event::Result(result),
@@ -1901,22 +1891,12 @@ impl RouteConnector {
                     // wait for its address' probe, or is already moot.
                     if let Some(plan) = gate.admit(plan) {
                         dials += 1;
-                        let delay = match first_start {
-                            None => {
-                                first_start = Some(Instant::now());
-                                None
-                            }
-                            Some(start) => {
-                                let deadline = start + RACE_STAGGER;
-                                let now = Instant::now();
-                                (now < deadline).then(|| deadline - now)
-                            }
-                        };
+                        let wake_at = stagger.next_deadline();
                         launch(
                             self,
                             &mut pending,
                             plan,
-                            delay,
+                            wake_at,
                             failure_rx.clone(),
                             force_http1,
                             timeout,
@@ -1946,13 +1926,8 @@ impl RouteConnector {
                         // has not started yet, instead of dialling each one for
                         // a full timeout against a silent address.
                         gate.record_failure(plan.ip, reason);
-                        // A fast failure means the hedge window has done its
-                        // job: start the next candidate immediately instead of
-                        // making the user wait out the rest of the stagger.
-                        // The next plan opens a fresh 150 ms window for the
-                        // candidates after it.
-                        first_start = None;
-                        let _ = failure_tx.send(true);
+                        stagger.reset();
+                        failure_gate.release();
                         // A recorded failure can unlock a new plan, so ask the
                         // cursor again instead of treating `None` as final.
                         exhausted = false;
@@ -2051,37 +2026,32 @@ impl RouteConnector {
         // deadline and starve every address behind it, even healthy ones that
         // still had time to connect.
         type BypassResult = Result<PooledIo, String>;
-        let mut pending =
-            FuturesUnordered::<Pin<Box<dyn Future<Output = BypassResult> + Send>>>::new();
-        let (failure_tx, failure_rx) = tokio::sync::watch::channel(false);
+        let mut pending: race::RaceSet<BypassResult> = race::RaceSet::new();
+        let (failure_gate, failure_rx) = race::FailureGate::new();
         let mut next = 0usize;
         let mut last_error: Option<String> = None;
 
         loop {
             // Fill every free slot with the next untried address.
-            while next < addresses.len() && pending.len() < RACE_SIZE {
+            while next < addresses.len() && pending.len() < race::WINDOW {
                 let this = self.clone();
                 let address = addresses[next];
                 let ordinal = next;
                 next += 1;
                 let host = host.to_string();
                 let force = force_http1;
-                let mut failure_rx = failure_rx.clone();
+                let failure_rx = failure_rx.clone();
                 pending.push(Box::pin(async move {
                     // One shared head-start for the preferred address (matching
                     // the group race): a linear ramp would make the 8th address
                     // of a blackholed host wait over a second before trying.
                     // A fast failure releases the head-start immediately.
-                    if ordinal > 0 && !*failure_rx.borrow() {
-                        let head_start = deadline
-                            .saturating_duration_since(tokio::time::Instant::now())
-                            .min(RACE_STAGGER);
-                        if !head_start.is_zero() {
-                            tokio::select! {
-                                _ = tokio::time::sleep(head_start) => {}
-                                _ = failure_rx.changed() => {}
-                            }
-                        }
+                    if ordinal > 0 {
+                        let wake_at = tokio::time::Instant::now()
+                            + deadline
+                                .saturating_duration_since(tokio::time::Instant::now())
+                                .min(race::STAGGER);
+                        race::FailureGate::wait_until(failure_rx, wake_at).await;
                     }
                     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                     if remaining.is_zero() {
@@ -2120,7 +2090,7 @@ impl RouteConnector {
                 Ok(io) => return Ok(io),
                 Err(detail) => {
                     last_error = Some(detail);
-                    let _ = failure_tx.send(true);
+                    failure_gate.release();
                 }
             }
         }
@@ -2151,28 +2121,22 @@ fn discovery_failure_detail(cursor: &mut RouteCursor, discarded: usize) -> Strin
 /// One plan attempt inside a cold-route race.
 type PlanAttempt =
     Result<(Arc<ConnectPlan>, PooledIo, u64), (ConnectPlan, FailureReason, String, u64)>;
-type PlanFuture = Pin<Box<dyn Future<Output = PlanAttempt> + Send>>;
 
 /// Start one plan as a race member.
 #[allow(clippy::too_many_arguments)]
 fn launch(
     connector: &RouteConnector,
-    pending: &mut FuturesUnordered<PlanFuture>,
+    pending: &mut race::RaceSet<PlanAttempt>,
     plan: ConnectPlan,
-    delay: Option<Duration>,
-    mut failure_rx: tokio::sync::watch::Receiver<bool>,
+    wake_at: Option<tokio::time::Instant>,
+    failure_rx: race::FailureRx,
     force_http1: bool,
     timeout: Duration,
 ) {
     let this = connector.clone();
     pending.push(Box::pin(async move {
-        if let Some(delay) = delay {
-            if !*failure_rx.borrow() {
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => {}
-                    _ = failure_rx.changed() => {}
-                }
-            }
+        if let Some(wake_at) = wake_at {
+            race::FailureGate::wait_until(failure_rx, wake_at).await;
         }
         let started = Instant::now();
         let elapsed = || started.elapsed().as_millis() as u64;

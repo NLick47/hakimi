@@ -1,13 +1,11 @@
 use std::borrow::Cow;
 use std::convert::Infallible;
-use std::future::Future;
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use futures_util::stream::{FuturesUnordered, StreamExt};
+use futures_util::stream::StreamExt;
 use http::{Request, Response, StatusCode};
 use hyper::body::Incoming;
 use hyper::server::conn::{http1, http2};
@@ -20,6 +18,7 @@ use tokio_rustls::TlsAcceptor;
 use crate::config::RoutingSnapshot;
 use crate::decision::{ConnectPlan, Route, RouteCursor};
 use crate::domain::{is_ip_literal, normalize_hostname_cow};
+use crate::race;
 use crate::strategy::{FailureReason, TlsMode};
 use crate::util::parse_authority;
 
@@ -30,9 +29,6 @@ use super::response::{empty_response, error_response};
 use super::{upstream, ProxyBody, ProxyContext, COPY_BUFFER_SIZE};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// Addresses raced in parallel while a direct tunnel hunts for a reachable path.
-const RAW_RACE_SIZE: usize = 8;
-const RAW_RACE_STAGGER: Duration = Duration::from_millis(150);
 
 /// The browser starts its TLS handshake immediately after the CONNECT
 /// response, so an accept that outlives this bound is a stalled client.
@@ -325,17 +321,14 @@ pub(super) async fn race_tcp_plans(
         Result(RaceResult),
     }
 
-    let mut pending: FuturesUnordered<Pin<Box<dyn Future<Output = RaceResult> + Send>>> =
-        FuturesUnordered::new();
+    let mut pending: race::RaceSet<RaceResult> = race::RaceSet::new();
     // Plans that have been handed to a dial but have not reported back yet.
     // On the deadline path they are cancelled; recording them here keeps the
     // cursor's failure trace complete instead of finalizing with a guess.
     let mut in_flight: Vec<Arc<ConnectPlan>> = Vec::new();
     let mut exhausted = false;
-    let mut first_start: Option<Instant> = None;
-    // As in the pooled race, a failed candidate releases the remaining
-    // hedge delay immediately instead of making the fallback wait it out.
-    let (failure_tx, failure_rx) = tokio::sync::watch::channel(false);
+    let mut stagger = race::Stagger::new();
+    let (failure_gate, failure_rx) = race::FailureGate::new();
 
     // Seed the cached route as the first race member. Generated plans join
     // after the normal stagger, or immediately if this route fails. The old
@@ -367,7 +360,7 @@ pub(super) async fn race_tcp_plans(
                 )),
             }
         }));
-        first_start = Some(Instant::now());
+        stagger.next_deadline();
     }
 
     // Finalize a failure after the race has stopped. Every plan still in
@@ -375,7 +368,7 @@ pub(super) async fn race_tcp_plans(
     // cursor for its outcome; that is the contract `outcome()` documents.
 
     loop {
-        let event = if !exhausted && pending.len() < RAW_RACE_SIZE {
+        let event = if !exhausted && pending.len() < race::WINDOW {
             tokio::select! {
                 plan = cursor.next_plan() => Event::Plan(plan.map(Arc::new)),
                 Some(result) = pending.next(), if !pending.is_empty() => Event::Result(result),
@@ -397,27 +390,12 @@ pub(super) async fn race_tcp_plans(
                 if plan.mode != TlsMode::Direct {
                     continue;
                 }
-                let delay = match first_start {
-                    None => {
-                        first_start = Some(Instant::now());
-                        None
-                    }
-                    Some(start) => {
-                        let stagger_deadline = start + RAW_RACE_STAGGER;
-                        let now = Instant::now();
-                        (now < stagger_deadline).then(|| stagger_deadline - now)
-                    }
-                };
-                let mut failure_rx = failure_rx.clone();
+                let wake_at = stagger.next_deadline();
+                let failure_rx = failure_rx.clone();
                 in_flight.push(Arc::clone(&plan));
                 pending.push(Box::pin(async move {
-                    if let Some(delay) = delay {
-                        if !*failure_rx.borrow() {
-                            tokio::select! {
-                                _ = tokio::time::sleep(delay) => {}
-                                _ = failure_rx.changed() => {}
-                            }
-                        }
+                    if let Some(wake_at) = wake_at {
+                        race::FailureGate::wait_until(failure_rx, wake_at).await;
                     }
                     let address = SocketAddr::new(plan.ip, plan.port);
                     let started = Instant::now();
@@ -460,11 +438,8 @@ pub(super) async fn race_tcp_plans(
                     // A recorded failure can unlock a new plan, so ask the
                     // cursor again instead of treating `None` as final.
                     exhausted = false;
-                    // Same rule as the pooled race: once a candidate has
-                    // failed, the fallback is no longer speculative and should
-                    // not wait for the rest of the initial hedge window.
-                    first_start = None;
-                    let _ = failure_tx.send(true);
+                    stagger.reset();
+                    failure_gate.release();
                 }
             },
         }
@@ -600,22 +575,18 @@ pub(super) async fn race_tcp_addresses(
     let mut next = 0usize;
     let mut timed_out = false;
     let mut last_error = String::from("no address available");
-    let mut first_start: Option<tokio::time::Instant> = None;
-    let mut pending: FuturesUnordered<Pin<Box<dyn Future<Output = ConnectResult> + Send>>> =
-        FuturesUnordered::new();
-    // One channel for the whole race: a failure releases the stagger of every
-    // candidate that joins afterwards, so a refused first address never adds
-    // 150 ms to a healthy fallback.
-    let (failure_tx, failure_rx) = tokio::sync::watch::channel(false);
+    let mut stagger = race::Stagger::new();
+    let mut pending: race::RaceSet<ConnectResult> = race::RaceSet::new();
+    let (failure_gate, failure_rx) = race::FailureGate::new();
 
     // Seed the window; later candidates join through the same push as slots
     // free up.
-    while next < addresses.len() && pending.len() < RAW_RACE_SIZE {
+    while next < addresses.len() && pending.len() < race::WINDOW {
         push_race_candidate(
             &mut pending,
             addresses[next],
             deadline,
-            &mut first_start,
+            &mut stagger,
             &failure_rx,
         );
         next += 1;
@@ -627,7 +598,7 @@ pub(super) async fn race_tcp_addresses(
             Err((hit_timeout, detail)) => {
                 timed_out |= hit_timeout;
                 last_error = detail;
-                let _ = failure_tx.send(true);
+                failure_gate.release();
             }
         }
         // Slide the window: the address behind a finished candidate joins the
@@ -637,7 +608,7 @@ pub(super) async fn race_tcp_addresses(
                 &mut pending,
                 addresses[next],
                 deadline,
-                &mut first_start,
+                &mut stagger,
                 &failure_rx,
             );
             next += 1;
@@ -648,24 +619,13 @@ pub(super) async fn race_tcp_addresses(
 
 #[allow(clippy::type_complexity)]
 fn push_race_candidate(
-    pending: &mut FuturesUnordered<
-        Pin<Box<dyn Future<Output = Result<TcpStream, (bool, String)>> + Send>>,
-    >,
+    pending: &mut race::RaceSet<Result<TcpStream, (bool, String)>>,
     address: SocketAddr,
     deadline: tokio::time::Instant,
-    first_start: &mut Option<tokio::time::Instant>,
-    failure_rx: &tokio::sync::watch::Receiver<bool>,
+    stagger: &mut race::Stagger,
+    failure_rx: &race::FailureRx,
 ) {
-    // The first candidate starts immediately; the rest follow together after
-    // one stagger instead of a linear ramp. Candidates that join after the
-    // stagger instant (a slot freed by a slow failure) start right away.
-    let wake_at = match first_start {
-        None => {
-            *first_start = Some(tokio::time::Instant::now());
-            None
-        }
-        Some(start) => Some(*start + RAW_RACE_STAGGER),
-    };
+    let wake_at = stagger.next_deadline();
     pending.push(Box::pin(race_one_address(
         address,
         deadline,
@@ -678,15 +638,10 @@ async fn race_one_address(
     address: SocketAddr,
     deadline: tokio::time::Instant,
     wake_at: Option<tokio::time::Instant>,
-    mut failure_rx: tokio::sync::watch::Receiver<bool>,
+    failure_rx: race::FailureRx,
 ) -> Result<TcpStream, (bool, String)> {
     if let Some(wake_at) = wake_at {
-        if !*failure_rx.borrow() {
-            tokio::select! {
-                _ = tokio::time::sleep_until(wake_at) => {}
-                _ = failure_rx.changed() => {}
-            }
-        }
+        race::FailureGate::wait_until(failure_rx, wake_at).await;
     }
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     if remaining.is_zero() {
