@@ -1,7 +1,7 @@
 //! The thread-safe configuration holder and its snapshot surface.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
@@ -27,6 +27,7 @@ pub struct ConfigManager {
     /// readers: every new connection takes `inner.read()`, and holding the
     /// write lock across a `sync_all` stalled all of them for the whole flush.
     write_gate: Mutex<()>,
+    in_write: AtomicBool,
     revision: AtomicU64,
     /// Publishes every new revision, so watchers (the PAC script rebuilder)
     /// react to a mutation at once instead of polling.
@@ -39,6 +40,25 @@ struct Inner {
     config: Arc<AppConfig>,
     matcher: Arc<DomainMatcher>,
     user_table: Arc<UserIpTable>,
+}
+
+struct WriteGuard<'a> {
+    flag: &'a AtomicBool,
+}
+
+impl<'a> WriteGuard<'a> {
+    fn enter(flag: &'a AtomicBool) -> Result<Self> {
+        if flag.swap(true, Ordering::AcqRel) {
+            bail!("config write is already in progress");
+        }
+        Ok(Self { flag })
+    }
+}
+
+impl Drop for WriteGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
 }
 
 pub struct RoutingSnapshot {
@@ -224,6 +244,7 @@ impl ConfigManager {
                 user_table,
             }),
             write_gate: Mutex::new(()),
+            in_write: AtomicBool::new(false),
             revision: AtomicU64::new(1),
             revision_watch: tokio::sync::watch::channel(1).0,
         })
@@ -286,6 +307,7 @@ impl ConfigManager {
         // One writer at a time, so disk order and memory order agree. Readers
         // are not gated: they keep using the previous snapshot until the swap.
         let _gate = self.write_gate.lock();
+        let _in_write = WriteGuard::enter(&self.in_write)?;
         // Disk first: a failed write leaves memory untouched, exactly as before.
         atomic_write_json(&self.path, &sanitized_persisted_value(&config))?;
         let mut guard = self.inner.write();
@@ -312,6 +334,7 @@ impl ConfigManager {
         // without blocking readers. The closure must not call back into
         // ConfigManager (the gate is not reentrant).
         let _gate = self.write_gate.lock();
+        let _in_write = WriteGuard::enter(&self.in_write)?;
         let mut config = (*self.inner.read().config).clone();
         f(&mut config)?;
         config.canonicalize();

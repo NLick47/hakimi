@@ -159,13 +159,13 @@ impl StatusCounts {
     }
 }
 
+struct StatusData {
+    domains: HashMap<String, Arc<DomainDiagnostics>>,
+    counts: StatusCounts,
+}
+
 pub struct StatusStore {
-    /// Values are shared so snapshots clone only an `Arc`, not every
-    /// diagnostics record (including attempts/suggestions vectors).
-    domains: RwLock<HashMap<String, Arc<DomainDiagnostics>>>,
-    /// Maintained together with `domains` under its write lock. Keeping the
-    /// counters separate lets pollers read them without scanning all domains.
-    counts: RwLock<StatusCounts>,
+    data: RwLock<StatusData>,
     paused: AtomicBool,
     /// Publishes every real pause/resume flip, so the PAC script rebuilder
     /// reacts at once instead of polling.
@@ -185,8 +185,10 @@ impl Default for StatusStore {
 impl StatusStore {
     pub fn new() -> Self {
         Self {
-            domains: RwLock::new(HashMap::new()),
-            counts: RwLock::new(StatusCounts::default()),
+            data: RwLock::new(StatusData {
+                domains: HashMap::new(),
+                counts: StatusCounts::default(),
+            }),
             paused: AtomicBool::new(false),
             paused_watch: watch::channel(false).0,
             revision: AtomicU64::new(0),
@@ -221,7 +223,7 @@ impl StatusStore {
     }
 
     pub fn get(&self, domain: &str) -> Option<Arc<DomainDiagnostics>> {
-        self.domains.read().get(domain).cloned()
+        self.data.read().domains.get(domain).cloned()
     }
 
     pub fn record(&self, diagnostics: DomainDiagnostics) {
@@ -232,13 +234,13 @@ impl StatusStore {
     /// the same allocation in its outcome, so storing it here does not require
     /// a deep clone of attempts/suggestions.
     pub(crate) fn record_arc(&self, diagnostics: Arc<DomainDiagnostics>) {
-        let mut map = self.domains.write();
+        let mut data = self.data.write();
         let mut unchanged = false;
         let mut state_change: Option<(State, State)> = None;
         // Keep the log payload out of the map write guard. `tracing` may block
         // on the log writer, and status readers must not wait for it.
         let mut transition_log: Option<(State, State, Arc<DomainDiagnostics>)> = None;
-        if let Some(existing) = map.get_mut(&diagnostics.domain) {
+        if let Some(existing) = data.domains.get_mut(&diagnostics.domain) {
             // Never let a slower, older probe overwrite a newer result: a
             // terminal state is final for its generation, and two Checking
             // records must not walk last_check backwards either. A fresh
@@ -260,8 +262,7 @@ impl StatusStore {
             if existing.state != diagnostics.state {
                 state_change = Some((existing.state, diagnostics.state));
                 if existing.state != State::Checking && diagnostics.state != State::Checking {
-                    transition_log =
-                        Some((existing.state, diagnostics.state, diagnostics.clone()));
+                    transition_log = Some((existing.state, diagnostics.state, diagnostics.clone()));
                 }
             }
             // Reuse the existing key: the common path is an update of a known
@@ -269,22 +270,18 @@ impl StatusStore {
             *existing = diagnostics;
         } else {
             let state = diagnostics.state;
-            map.insert(diagnostics.domain.clone(), diagnostics);
-            if map.len() > MAX_STATUS_DOMAINS {
-                prune_status_domains(&mut map);
-                // The prune removes a bulk of domains at once; recomputing is
-                // cheaper than trying to maintain every removal individually.
-                *self.counts.write() = counts_for(&map);
+            data.domains.insert(diagnostics.domain.clone(), diagnostics);
+            if data.domains.len() > MAX_STATUS_DOMAINS {
+                prune_status_domains(&mut data.domains);
+                data.counts = counts_for(&data.domains);
             } else {
-                let mut counts = self.counts.write();
-                counts.total += 1;
-                counts.add(state);
+                data.counts.total += 1;
+                data.counts.add(state);
             }
         }
         if let Some((old, new)) = state_change {
-            let mut counts = self.counts.write();
-            counts.remove(old);
-            counts.add(new);
+            data.counts.remove(old);
+            data.counts.add(new);
         }
         // The record is in the map now: publish the change to pollers. Doing
         // it after the write (and after the early return above) means a
@@ -293,7 +290,7 @@ impl StatusStore {
         if !unchanged {
             self.revision.fetch_add(1, Ordering::SeqCst);
         }
-        drop(map);
+        drop(data);
         if let Some((from, to, diagnostics)) = transition_log {
             tracing::info!(
                 domain = %diagnostics.domain,
@@ -311,12 +308,11 @@ impl StatusStore {
     /// any probe still sitting in Checking with a recorded failure into a real
     /// Failed state exactly once.
     pub fn settle_provisional(&self, domains: &[String]) {
-        let mut map = self.domains.write();
-        let mut counts = self.counts.write();
+        let mut data = self.data.write();
         let mut changed = false;
         let mut transitions: Vec<(String, Option<FailureReason>)> = Vec::new();
         for domain in domains {
-            let Some(entry) = map.get_mut(domain) else {
+            let Some(entry) = data.domains.get_mut(domain) else {
                 continue;
             };
             if entry.state != State::Checking || entry.error.is_none() {
@@ -325,16 +321,15 @@ impl StatusStore {
             let mut updated = (**entry).clone();
             updated.state = State::Failed;
             transitions.push((domain.clone(), updated.error));
-            counts.remove(State::Checking);
-            counts.add(State::Failed);
             *entry = Arc::new(updated);
+            data.counts.remove(State::Checking);
+            data.counts.add(State::Failed);
             changed = true;
         }
         if changed {
             self.revision.fetch_add(1, Ordering::SeqCst);
         }
-        drop(counts);
-        drop(map);
+        drop(data);
         for (domain, error) in transitions {
             tracing::info!(
                 domain = %domain,
@@ -379,8 +374,8 @@ impl StatusStore {
         // Keep a fresh real result visible instead of a transient marker.
         {
             let now = now();
-            let domains = self.domains.read();
-            if let Some(existing) = domains.get(domain) {
+            let data = self.data.read();
+            if let Some(existing) = data.domains.get(domain) {
                 let age = now.signed_duration_since(existing.last_check);
                 if age < chrono::Duration::seconds(1)
                     && matches!(
@@ -402,7 +397,7 @@ impl StatusStore {
 
     pub fn domains_snapshot(&self) -> Vec<Arc<DomainDiagnostics>> {
         let mut values: Vec<Arc<DomainDiagnostics>> =
-            self.domains.read().values().cloned().collect();
+            self.data.read().domains.values().cloned().collect();
         values.sort_by(|a, b| a.domain.cmp(&b.domain));
         values
     }
@@ -411,11 +406,9 @@ impl StatusStore {
     /// The counts are maintained incrementally, so this only clones the
     /// shared records and sorts them; it does not rescan the whole map.
     pub fn domains_snapshot_with_counts(&self) -> (Vec<Arc<DomainDiagnostics>>, StatusCounts) {
-        let map = self.domains.read();
-        let counts = *self.counts.read();
-        let mut values: Vec<Arc<DomainDiagnostics>> = map.values().cloned().collect();
-        values.sort_by(|a, b| a.domain.cmp(&b.domain));
-        (values, counts)
+        let data = self.data.read();
+        let values: Vec<Arc<DomainDiagnostics>> = data.domains.values().cloned().collect();
+        (values, data.counts)
     }
 
     /// The records of `wanted`, which must already be sorted by domain name.
@@ -424,35 +417,33 @@ impl StatusStore {
     /// Looking them up directly avoids copying and sorting every known
     /// domain, which dominated the poll once a session had seen thousands.
     pub fn domains_for(&self, wanted: &[String]) -> Vec<Arc<DomainDiagnostics>> {
-        let map = self.domains.read();
+        let data = self.data.read();
         wanted
             .iter()
-            .filter_map(|domain| map.get(domain).cloned())
+            .filter_map(|domain| data.domains.get(domain).cloned())
             .collect()
     }
 
     /// The same lookup as [`Self::domains_for`], plus the cached counts.
-    /// Both locks are taken in the same order as the writer (domains, then
-    /// counts), so a reader never observes a record/count mismatch.
     pub fn domains_for_with_counts(
         &self,
         wanted: &[String],
     ) -> (Vec<Arc<DomainDiagnostics>>, StatusCounts) {
-        let map = self.domains.read();
+        let data = self.data.read();
         let values: Vec<Arc<DomainDiagnostics>> = wanted
             .iter()
-            .filter_map(|domain| map.get(domain).cloned())
+            .filter_map(|domain| data.domains.get(domain).cloned())
             .collect();
-        let counts = *self.counts.read();
-        (values, counts)
+        (values, data.counts)
     }
 
     pub fn counts(&self) -> StatusCounts {
-        *self.counts.read()
+        self.data.read().counts
     }
 
     pub fn groups_snapshot(&self, config: &AppConfig) -> Vec<GroupStatus> {
-        let domains = self.domains.read();
+        let data = self.data.read();
+        let domains = &data.domains;
         let paused = self.paused();
         config
             .groups
@@ -516,9 +507,9 @@ impl StatusStore {
     }
 
     pub fn clear(&self) {
-        let mut map = self.domains.write();
-        map.clear();
-        *self.counts.write() = StatusCounts::default();
+        let mut data = self.data.write();
+        data.domains.clear();
+        data.counts = StatusCounts::default();
     }
 }
 
@@ -896,12 +887,8 @@ mod tests {
     #[test]
     fn settling_provisional_failures_publishes_one_failure() {
         let store = StatusStore::new();
-        let mut diagnostic = DomainDiagnostics::checking(
-            Some("test".into()),
-            "a.example",
-            Vec::new(),
-            0,
-        );
+        let mut diagnostic =
+            DomainDiagnostics::checking(Some("test".into()), "a.example", Vec::new(), 0);
         diagnostic.error = Some(FailureReason::TcpTimeout);
         store.record(diagnostic);
         assert_eq!(store.get("a.example").unwrap().state, State::Checking);
