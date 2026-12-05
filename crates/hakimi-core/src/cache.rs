@@ -98,6 +98,18 @@ pub struct CachedEch {
 }
 
 impl CachedEch {
+    /// The one place an ECH config's lifetime is decided: the record's own TTL,
+    /// with an RFC 8767 floor. A domain's own record and the borrowed shared
+    /// config share this rule, so no cache entry may outlive its record.
+    pub fn from_record(domain: String, ech_config: Vec<u8>, ttl_secs: u32) -> Self {
+        Self {
+            domain,
+            ech_config,
+            ttl_secs: ttl_secs.max(MIN_ECH_TTL_SECS),
+            fetched_at: now(),
+        }
+    }
+
     pub fn is_fresh(&self, now: DateTime<Utc>) -> bool {
         if self.ttl_secs == 0 {
             return false;
@@ -130,6 +142,8 @@ const DOH_NEGATIVE_PRUNE_TO: usize = MAX_DOH_NEGATIVE * 3 / 4;
 /// ECH configurations. One per domain, and only for the groups that use ECH.
 const MAX_ECH_CONFIGS: usize = 256;
 const ECH_PRUNE_TO: usize = MAX_ECH_CONFIGS * 3 / 4;
+/// RFC 8767: a zero-TTL HTTPS RR must not turn every handshake into a live race.
+const MIN_ECH_TTL_SECS: u32 = 5;
 /// Remembered fake SNI names, one per group, domain and network.
 const MAX_FAKE_SNI: usize = 256;
 const SNI_PRUNE_TO: usize = MAX_FAKE_SNI * 3 / 4;
@@ -920,6 +934,11 @@ impl CacheManager {
         Self::prune_by_age(&mut data.ech, MAX_ECH_CONFIGS, ECH_PRUNE_TO, |entry| {
             entry.fetched_at
         });
+    }
+
+    /// Drop one cached ECH config after evidence that it no longer works.
+    pub fn remove_ech(&self, domain: &str) {
+        self.data.write().ech.remove(domain);
     }
 
     // ---- fake SNI --------------------------------------------------------

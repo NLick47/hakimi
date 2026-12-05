@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::RwLock;
@@ -21,8 +22,10 @@ const ROUTE_REJECTION_TTL: Duration = Duration::from_secs(10);
 const IP_REJECTION_TTL: Duration = Duration::from_secs(300);
 /// How long a fake-SNI name stays out after the origin answered for another name.
 pub(crate) const SNI_REJECTION_TTL: Duration = Duration::from_secs(30);
-/// How long a shared ECH profile stays out after its public name proved unusable.
-const ECH_PROFILE_TTL: Duration = Duration::from_secs(60 * 60);
+/// How long an ECH profile stays out after its public name proved unusable.
+/// Seconds, not hours: the window only has to deduplicate one page load's
+/// burst of connections, and a wrong verdict must not hide a working route.
+const ECH_PROFILE_TTL: Duration = Duration::from_secs(5);
 /// How long a host without a working IPv6 path keeps its v6 candidates out.
 const V6_DEAD_TTL: Duration = Duration::from_secs(600);
 /// Entry cap for every table here, matching the other observation tables.
@@ -49,6 +52,9 @@ pub(crate) struct Observations {
     pub(super) route_rejections: RwLock<HashMap<String, Instant>>,
     pub(super) ip_rejections: RwLock<HashMap<String, HashMap<IpAddr, Instant>>>,
     pub(super) sni_rejections: RwLock<HashMap<String, HashMap<Option<String>, Instant>>>,
+    /// Bumped by every write to `sni_rejections`, so a cached candidate list
+    /// knows when its filtering is out of date without re-reading the table.
+    sni_generation: AtomicU64,
     pub(super) ech_profile_off: RwLock<HashMap<String, HashMap<EchSource, Instant>>>,
     escalate_after: RwLock<HashMap<String, Instant>>,
     /// The local IPv6 path verdict. Count and deadline live under one lock so
@@ -74,9 +80,6 @@ fn make_room<K: Eq + std::hash::Hash + Clone>(
     cap: usize,
     now: Instant,
 ) {
-    if by_key.len() < cap {
-        return;
-    }
     retain_recent(by_key, ttl, now);
     while by_key.len() >= cap {
         let oldest = by_key
@@ -182,6 +185,11 @@ impl Observations {
         let by_name = rejected.entry(domain.to_string()).or_default();
         make_room(by_name, SNI_REJECTION_TTL, INNER_CAP, now);
         by_name.insert(name.map(ToOwned::to_owned), now);
+        self.sni_generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn sni_generation(&self) -> u64 {
+        self.sni_generation.load(Ordering::Relaxed)
     }
 
     pub(super) fn clear_sni_rejection(&self, domain: &str, name: Option<&str>) {
@@ -195,6 +203,7 @@ impl Observations {
                 rejected.remove(domain);
             }
         }
+        self.sni_generation.fetch_add(1, Ordering::Relaxed);
     }
 
     // ---- ECH profiles ----------------------------------------------------
@@ -280,6 +289,7 @@ impl Observations {
     pub(super) fn clear(&self, cause: ClearCause) {
         self.clear_route_rejections();
         self.sni_rejections.write().clear();
+        self.sni_generation.fetch_add(1, Ordering::Relaxed);
         self.ech_profile_off.write().clear();
         match cause {
             ClearCause::Route => {}
@@ -385,6 +395,7 @@ mod tests {
             route_rejections: _,
             ip_rejections: _,
             sni_rejections: _,
+            sni_generation: _,
             ech_profile_off: _,
             escalate_after: _,
             v6: _,

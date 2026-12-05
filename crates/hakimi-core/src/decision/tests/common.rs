@@ -42,6 +42,9 @@ pub(super) struct FakeResolver {
     pub(super) uncached_calls: AtomicUsize,
     pub(super) ech_calls: AtomicUsize,
     pub(super) ech_config: Mutex<Option<Vec<u8>>>,
+    /// What `borrowed_ech` answers; `None` means the borrow is unavailable.
+    pub(super) borrowed_config: Mutex<Option<Vec<u8>>>,
+    pub(super) borrowed_calls: AtomicUsize,
     /// Overrides the record the fake resolver claims; `None` means the own one.
     pub(super) ech_kind: Mutex<Option<crate::config::EchSource>>,
 }
@@ -79,6 +82,20 @@ impl IpResolver for FakeResolver {
                 stale: false,
             }),
             None => Err(anyhow::anyhow!("no ECH")),
+        }
+    }
+
+    async fn borrowed_ech(&self) -> Result<EchOutcome> {
+        self.borrowed_calls.fetch_add(1, Ordering::SeqCst);
+        match self.borrowed_config.lock().clone() {
+            Some(config) => Ok(EchOutcome {
+                config,
+                kind: crate::config::EchSource::Shared,
+                source: crate::strategy::DohSource::Cache,
+                endpoint: None,
+                stale: false,
+            }),
+            None => Err(anyhow::anyhow!("no borrowed ECH profile")),
         }
     }
 }

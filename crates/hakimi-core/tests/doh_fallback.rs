@@ -20,7 +20,7 @@ use tokio::net::TcpListener;
 use hakimi_core::ca::CertificateAuthority;
 use hakimi_core::cache::{CacheManager, CachedAnswer, CachedEch};
 use hakimi_core::catalog::CatalogManager;
-use hakimi_core::config::{ConfigManager, DohEndpoint};
+use hakimi_core::config::{ConfigManager, DohEndpoint, EchSource};
 use hakimi_core::paths::Paths;
 use hakimi_core::resolver::Resolver;
 use hakimi_core::strategy::DohSource;
@@ -157,6 +157,10 @@ enum DohMode {
     SlowWide(u64),
     /// A valid HTTP/DNS response with NOERROR and one HTTPS/ECH answer.
     HttpsEch(Vec<u8>),
+    /// The same, with the record TTL the answer carries.
+    HttpsEchTtl(u32, Vec<u8>),
+    /// Answers only the named host; every other query gets an empty NOERROR.
+    HttpsEchFor(String, u32, Vec<u8>),
     /// A valid HTTP/DNS response with NOERROR and no answer records.
     Empty,
     Fail,
@@ -260,7 +264,12 @@ impl DohServer {
                             response.extend_from_slice(&0x8180u16.to_be_bytes());
                             response.extend_from_slice(&1u16.to_be_bytes());
                             let answers: u16 = match &mode {
-                                DohMode::Answer(_) | DohMode::HttpsEch(_) => 1,
+                                DohMode::Answer(_)
+                                | DohMode::HttpsEch(_)
+                                | DohMode::HttpsEchTtl(_, _) => 1,
+                                DohMode::HttpsEchFor(wanted, _, _) => {
+                                    u16::from(name_from_query(&query) == *wanted)
+                                }
                                 DohMode::Wide | DohMode::SlowWide(_)
                                     if matches!(qtype, TYPE_A | TYPE_AAAA) => 2,
                                 DohMode::V4Only | DohMode::StallAAAA if qtype == TYPE_A => 2,
@@ -303,6 +312,16 @@ impl DohServer {
                                 DohMode::HttpsEch(ech) => {
                                     let name = name_from_query(&query);
                                     response.extend_from_slice(&answer_https(&name, 300, ech));
+                                }
+                                DohMode::HttpsEchTtl(ttl, ech) => {
+                                    let name = name_from_query(&query);
+                                    response.extend_from_slice(&answer_https(&name, *ttl, ech));
+                                }
+                                DohMode::HttpsEchFor(wanted, ttl, ech) => {
+                                    let name = name_from_query(&query);
+                                    if name == *wanted {
+                                        response.extend_from_slice(&answer_https(&name, *ttl, ech));
+                                    }
                                 }
                                 DohMode::Empty | DohMode::Fail | DohMode::Stall => {}
                             }
@@ -415,6 +434,77 @@ async fn an_https_answer_behind_a_failed_peer_is_still_found() {
     assert!(
         servers[2].requests.load(Ordering::Relaxed) >= 1,
         "a failed peer does not confirm NODATA"
+    );
+}
+
+/// The own record keeps the record's own TTL. The borrowed shared config used
+/// to be floored at 30 minutes, which kept a rotated Cloudflare config alive
+/// long after it stopped working.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_own_record_keeps_its_own_ttl() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let ech = vec![0xfe, 0x0d, 0, 1, 0xAA];
+    let (resolver, cache, _servers) = resolver_with_cache(
+        &[
+            DohMode::HttpsEchTtl(37, ech.clone()),
+            DohMode::HttpsEchTtl(37, ech.clone()),
+        ],
+        1,
+    )
+    .await;
+
+    assert_eq!(
+        resolver
+            .ech_config("example.com", false)
+            .await
+            .unwrap()
+            .config,
+        ech
+    );
+    assert_eq!(cache.ech("example.com", true).unwrap().ttl_secs, 37);
+}
+
+/// A zero-TTL record still gets a floor, or every handshake turns into a live
+/// DoH race (RFC 8767).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_zero_ttl_record_gets_the_floor() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let ech = vec![0xfe, 0x0d, 0, 1, 0xCC];
+    let (resolver, cache, _servers) = resolver_with_cache(
+        &[
+            DohMode::HttpsEchTtl(0, ech.clone()),
+            DohMode::HttpsEchTtl(0, ech),
+        ],
+        1,
+    )
+    .await;
+
+    resolver.ech_config("example.com", false).await.unwrap();
+    assert_eq!(cache.ech("example.com", true).unwrap().ttl_secs, 5);
+}
+
+/// The borrowed config follows the same rule: the TTL of the record that
+/// published it, not a 30-minute floor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_borrowed_config_keeps_the_record_ttl() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let ech = vec![0xfe, 0x0d, 0, 1, 0xBB];
+    let (resolver, cache, _servers) = resolver_with_cache(
+        &[
+            DohMode::HttpsEchFor("cloudflare-ech.com".into(), 91, ech.clone()),
+            DohMode::HttpsEchFor("cloudflare-ech.com".into(), 91, ech.clone()),
+        ],
+        1,
+    )
+    .await;
+
+    let outcome = resolver.ech_config("pixiv.test", true).await.unwrap();
+    assert_eq!(outcome.config, ech);
+    assert_eq!(outcome.kind, EchSource::Shared);
+    assert_eq!(
+        cache.ech("cloudflare-ech.com", false).unwrap().ttl_secs,
+        91,
+        "the borrowed config must not outlive the record that published it"
     );
 }
 
@@ -823,13 +913,22 @@ async fn stale_answers_do_not_spawn_one_refresh_per_connection() {
 /// modes, with a one-second DoH timeout so budget tests stay fast. The caller
 /// must hold `ENV_LOCK` for the whole test: the trust hook is process wide.
 async fn resolver_with(modes: &[DohMode]) -> (Arc<Resolver>, Vec<DohServer>) {
-    resolver_with_timeout(modes, 1).await
+    let (resolver, _cache, servers) = resolver_with_cache(modes, 1).await;
+    (resolver, servers)
 }
 
 async fn resolver_with_timeout(
     modes: &[DohMode],
     timeout_secs: u64,
 ) -> (Arc<Resolver>, Vec<DohServer>) {
+    let (resolver, _cache, servers) = resolver_with_cache(modes, timeout_secs).await;
+    (resolver, servers)
+}
+
+async fn resolver_with_cache(
+    modes: &[DohMode],
+    timeout_secs: u64,
+) -> (Arc<Resolver>, Arc<CacheManager>, Vec<DohServer>) {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::new(dir.path());
     paths.ensure().unwrap();
@@ -864,9 +963,9 @@ async fn resolver_with_timeout(
         .unwrap();
     let cache = Arc::new(CacheManager::load(paths.state_file()).unwrap());
     let catalogs = CatalogManager::load(&paths, config.clone(), cache.clone()).unwrap();
-    let resolver = Resolver::new(cache, config, catalogs);
+    let resolver = Resolver::new(cache.clone(), config, catalogs);
     std::mem::forget(dir);
-    (resolver, servers)
+    (resolver, cache, servers)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

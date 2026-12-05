@@ -59,7 +59,7 @@ impl DecisionEngine {
             // allocating a fresh key until the entry is actually missing.
             let by_ip = match scores.entries_mut().get_mut(domain) {
                 Some(by_ip) => by_ip,
-                None => scores.entries_mut().entry(domain.to_string()).or_default(),
+                None => scores.entries_mut().entry(Arc::from(domain)).or_default(),
             };
             let is_new = !by_ip.contains_key(&ip);
             let entry = by_ip.entry(ip).or_default();
@@ -111,49 +111,47 @@ impl DecisionEngine {
         // Bounded map: when full, drop the least valuable entries — the ones
         // with the worst measured quality — instead of wiping everything. A
         // flood of dead IPs must never erase knowledge of a proven route.
-        //
-        // Count entries under the same write lock as the update. The O(1)
-        // count avoids a domain scan on every outcome while keeping removals
-        // serialized with insertions.
-        let total = scores.count();
-        if total > IP_SCORE_CAP {
-            drop(scores);
-            let mut ranked: Vec<((String, IpAddr), f64)> = {
-                let scores = self.ip_scores.read();
-                scores
-                    .entries()
-                    .iter()
-                    .flat_map(|(domain, by_ip)| {
-                        by_ip
-                            .iter()
-                            .map(|(ip, score)| ((domain.clone(), *ip), score.rank()))
-                    })
-                    .collect()
-            };
-            ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            let victims: Vec<(String, IpAddr, f64)> = ranked
-                .into_iter()
-                .take(total - IP_SCORE_PRUNE_TO)
-                .map(|((domain, ip), score)| (domain, ip, score))
-                .collect();
-            let mut scores = self.ip_scores.write();
-            let mut removed = 0usize;
-            for (domain, ip, score) in victims {
-                if let Some(by_ip) = scores.entries_mut().get_mut(&domain) {
-                    // Only drop the observation that was ranked. A
-                    // connection that reported during the unlocked sort
-                    // changed it, and that one is worth keeping.
-                    let stale = by_ip.get(&ip).is_some_and(|entry| entry.rank() == score);
-                    if stale && by_ip.remove(&ip).is_some() {
-                        removed += 1;
-                    }
-                    if by_ip.is_empty() {
-                        scores.entries_mut().remove(&domain);
-                    }
-                }
-            }
-            scores.removed(removed);
+        if scores.count() > IP_SCORE_CAP {
+            prune(&mut scores);
         }
         degraded
     }
+}
+
+/// Drop the worst-ranked observations until the table is back under
+/// [`IP_SCORE_PRUNE_TO`]. Runs under the caller's write lock, so the count, the
+/// ranking and the removals all describe the same table: no other success can
+/// change an entry between being ranked and being dropped.
+fn prune(scores: &mut IpScores) {
+    let mut ranked: Vec<(f64, Arc<str>, IpAddr)> = scores
+        .entries()
+        .iter()
+        .flat_map(|(domain, by_ip)| {
+            by_ip
+                .iter()
+                .map(move |(ip, score)| (score.rank(), Arc::clone(domain), *ip))
+        })
+        .collect();
+    let victims = ranked.len().saturating_sub(IP_SCORE_PRUNE_TO);
+    if victims == 0 {
+        return;
+    }
+    ranked.select_nth_unstable_by(victims - 1, |a, b| b.0.total_cmp(&a.0));
+    let mut emptied: Vec<Arc<str>> = Vec::new();
+    let mut removed = 0usize;
+    for (_, domain, ip) in ranked.into_iter().take(victims) {
+        let Some(by_ip) = scores.entries_mut().get_mut(&*domain) else {
+            continue;
+        };
+        if by_ip.remove(&ip).is_some() {
+            removed += 1;
+        }
+        if by_ip.is_empty() {
+            emptied.push(domain);
+        }
+    }
+    for domain in emptied {
+        scores.entries_mut().remove(&*domain);
+    }
+    scores.removed(removed);
 }

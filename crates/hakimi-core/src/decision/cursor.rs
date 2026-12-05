@@ -10,8 +10,29 @@ use crate::util::{network_id_arc, now};
 
 use super::engine::DecisionEngine;
 use super::plan::{ConnectPlan, DecisionOutcome};
+use super::retire::Retirement;
 use super::score::IpOutcome;
 use super::types::{Candidate, DohExpansion};
+
+/// The cheap discriminant of a configured route attempt. Copying this instead
+/// of the whole `RouteAttempt` keeps the per-plan path free of the SNI host
+/// list's deep copy.
+#[derive(Clone, Copy)]
+enum Attempt {
+    Direct,
+    Ech(EchSource),
+    Sni,
+}
+
+impl Attempt {
+    fn mode(self) -> TlsMode {
+        match self {
+            Self::Direct => TlsMode::Direct,
+            Self::Ech(_) => TlsMode::Ech,
+            Self::Sni => TlsMode::FakeSni,
+        }
+    }
+}
 
 /// How many fake-SNI names one discovery may dial per address.
 ///
@@ -88,6 +109,8 @@ pub struct RouteCursor {
     /// Fake SNI candidates for the current SNI attempt.
     sni_candidates: Vec<Option<String>>,
     sni_attempt: Option<usize>,
+    /// The rejection-table generation `sni_candidates` was filtered against.
+    sni_candidates_generation: u64,
     sni_index: usize,
     network: Arc<str>,
     attempts: Vec<AttemptRecord>,
@@ -333,6 +356,7 @@ impl RouteCursor {
             ech_errors: [None, None],
             sni_candidates: Vec::new(),
             sni_attempt: None,
+            sni_candidates_generation: 0,
             sni_index: 0,
             network: network_id_arc(),
             remember: remember && only_ip.is_none(),
@@ -561,7 +585,6 @@ impl RouteCursor {
                     Some(candidate) => {
                         self.current = Some(candidate);
                         self.attempt_index = 0;
-                        self.sni_attempt = None;
                         self.sni_index = 0;
                     }
                     None => {
@@ -573,7 +596,12 @@ impl RouteCursor {
                     }
                 }
             }
-            let attempt = self.route_attempts[self.attempt_index].clone();
+            let index = self.attempt_index;
+            let attempt = match &self.route_attempts[index] {
+                RouteAttempt::Direct => Attempt::Direct,
+                RouteAttempt::Ech { ech } => Attempt::Ech(*ech),
+                RouteAttempt::Sni { .. } => Attempt::Sni,
+            };
             if self.engine.route_rejected(&self.domain, attempt.mode()) {
                 let mode = attempt.mode();
                 self.note_skip(format!(
@@ -589,7 +617,7 @@ impl RouteCursor {
             };
 
             match attempt {
-                RouteAttempt::Direct => {
+                Attempt::Direct => {
                     self.attempt_index += 1;
                     let plan = self.build_plan(candidate, TlsMode::Direct, None, None, None);
                     if self.take_skipped_plan(&plan) {
@@ -597,7 +625,7 @@ impl RouteCursor {
                     }
                     return Some(plan);
                 }
-                RouteAttempt::Ech { ech } => {
+                Attempt::Ech(ech) => {
                     let slot = ech_slot(ech);
                     if !self.ech_checked[slot] {
                         // Only an `own` request can be skipped before the lookup:
@@ -645,7 +673,7 @@ impl RouteCursor {
                     }
                     self.attempt_index += 1;
                     // A missing config never dialled; keep the real reason.
-                    let Some(config) = self.ech_configs[slot].clone() else {
+                    let Some(mut config) = self.ech_configs[slot].clone() else {
                         self.note_skip(format!(
                             "ech:{} not dialled: no ECHConfig was resolved",
                             if ech == EchSource::Shared {
@@ -656,23 +684,51 @@ impl RouteCursor {
                         ));
                         continue;
                     };
-                    let kind = self.ech_kinds[slot].unwrap_or(ech);
+                    let mut kind = self.ech_kinds[slot].unwrap_or(ech);
                     // The declared source is only a request: the ladder may have
                     // answered with the other record, and that is the one whose
                     // verdict applies.
                     if self.engine.ech_profile_disabled(&self.domain, kind) {
-                        self.ech_errors[slot] = Some(format!(
-                            "{kind:?} profile retired: the resolved record is disabled for this domain"
-                        ));
-                        self.note_skip(format!(
-                            "ech:{} not dialled: the resolved profile is retired",
-                            if kind == EchSource::Shared {
-                                "shared"
-                            } else {
-                                "own"
+                        // `shared` was answered by the domain's own record. When
+                        // that is the retired one, the borrowed profile is still
+                        // worth one dial — rewriting the resolved kind makes the
+                        // borrow happen at most once per symbol.
+                        let borrow = ech == EchSource::Shared
+                            && kind == EchSource::Own
+                            && !self
+                                .engine
+                                .ech_profile_disabled(&self.domain, EchSource::Shared);
+                        let borrowed = if borrow {
+                            self.engine.resolver.borrowed_ech().await.ok()
+                        } else {
+                            None
+                        };
+                        match borrowed {
+                            Some(outcome) => {
+                                self.ech_kinds[slot] = Some(EchSource::Shared);
+                                self.ech_configs[slot] = Some(outcome.config.clone());
+                                if self.doh.source.is_none() {
+                                    self.doh.source = Some(outcome.source);
+                                }
+                                self.doh.stale |= outcome.stale;
+                                config = outcome.config;
+                                kind = EchSource::Shared;
                             }
-                        ));
-                        continue;
+                            None => {
+                                self.ech_errors[slot] = Some(format!(
+                                    "{kind:?} profile retired: the resolved record is disabled for this domain"
+                                ));
+                                self.note_skip(format!(
+                                    "ech:{} not dialled: the resolved profile is retired",
+                                    if kind == EchSource::Shared {
+                                        "shared"
+                                    } else {
+                                        "own"
+                                    }
+                                ));
+                                continue;
+                            }
+                        }
                     }
                     let plan =
                         self.build_plan(candidate, TlsMode::Ech, None, Some(config), Some(kind));
@@ -681,11 +737,23 @@ impl RouteCursor {
                     }
                     return Some(plan);
                 }
-                RouteAttempt::Sni { sni: hosts } => {
-                    if self.sni_attempt != Some(self.attempt_index) {
-                        self.sni_candidates = self.sni_candidates_for(&hosts);
+                Attempt::Sni => {
+                    // The sweep restarts at index 0 for every address, which is
+                    // also the only moment a newer rejection table may change the
+                    // list: re-filtering mid-sweep would drop names this address
+                    // has not dialled yet.
+                    let generation = self.engine.sni_generation();
+                    let restart = self.sni_index == 0;
+                    if self.sni_attempt != Some(self.attempt_index)
+                        || (restart && self.sni_candidates_generation != generation)
+                    {
+                        let hosts = match &self.route_attempts[index] {
+                            RouteAttempt::Sni { sni } => sni.as_slice(),
+                            _ => &[],
+                        };
+                        self.sni_candidates = self.sni_candidates_for(hosts);
                         self.sni_attempt = Some(self.attempt_index);
-                        self.sni_index = 0;
+                        self.sni_candidates_generation = generation;
                     }
                     if self.sni_index >= self.sni_candidates.len() {
                         // The SNI list is exhausted for this candidate; the next
@@ -905,7 +973,7 @@ impl RouteCursor {
         let outranks = match self.last_reason {
             None => true,
             Some(_) if masked => false,
-            Some(known) => reason.rank() >= known.rank(),
+            Some(known) => reason.priority() >= known.priority(),
         };
         if outranks {
             self.last_reason = Some(reason);
@@ -920,32 +988,26 @@ impl RouteCursor {
             detail: Some(detail),
             latency_ms,
         });
-        // A diagnostic is an observation, not routing: its samples must not
-        // move the ranking that real traffic races on.
-        if self.remember && reason.is_ip_level() {
-            self.engine
-                .record_ip(&plan.domain, plan.ip, None, IpOutcome::AddressFailed);
-        }
-        // Only a timeout says anything about the local IPv6 path; a refusal or
-        // an unreachable network is the peer's answer, and a healthy stack must
-        // not be written off for it.
-        if self.remember && plan.ip.is_ipv6() && reason == FailureReason::TcpTimeout {
-            self.engine.note_v6_timeout();
-        }
-        // Only the origin's own verdict retires a name; interception is transient.
-        // A diagnostic is an observation, not routing: it must not retire a name
-        // or a profile that real traffic still depends on.
         if self.remember {
-            if plan.mode == TlsMode::FakeSni && reason == FailureReason::CertInvalid {
-                self.engine
-                    .note_sni_rejection(&plan.domain, plan.sni.clone());
-            }
-            if plan.mode == TlsMode::Ech && reason == FailureReason::EchProfileMismatch {
-                // Blame the profile that was dialled, not every borrowed one.
-                if let Some(source) = plan.ech_source {
-                    self.engine.disable_ech_profile(&plan.domain, source);
+            match Retirement::of(plan.mode, reason) {
+                Retirement::Nothing => {}
+                Retirement::Address => {
+                    self.engine
+                        .record_ip(&plan.domain, plan.ip, None, IpOutcome::AddressFailed);
+                }
+                Retirement::Name => self
+                    .engine
+                    .note_sni_rejection(&plan.domain, plan.sni.clone()),
+                Retirement::Profile => {
+                    if let Some(source) = plan.ech_source {
+                        self.engine.invalidate_ech(&plan.domain, source);
+                        self.engine.disable_ech_profile(&plan.domain, source);
+                    }
                 }
             }
+        }
+        if self.remember && plan.ip.is_ipv6() && reason == FailureReason::TcpTimeout {
+            self.engine.note_v6_timeout();
         }
     }
 

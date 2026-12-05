@@ -148,13 +148,17 @@ pub enum FailureReason {
     Internal,
 }
 
-/// Which layer a failure blames.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FailureClass {
-    Profile,
-    Route,
-    Transport,
-    Tls,
+/// How loudly a failure may headline a total failure. It says nothing about the
+/// layer the failure blames: that is `Retirement` (which record to drop) and
+/// `is_ip_level` (whether the address is at fault).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Priority {
+    /// An optional variant died; any other verdict explains the failure better.
+    Low,
+    /// A name or a route verdict.
+    Medium,
+    /// The path itself did not work: nothing was proven either way.
+    High,
 }
 
 impl FailureReason {
@@ -260,43 +264,45 @@ impl FailureReason {
         }
     }
 
+    /// Whether this failure condemns the address. Only a TCP-level failure
+    /// proves the address dead: a certificate verdict means the address answered,
+    /// so another name may still work.
     pub fn is_ip_level(self) -> bool {
-        self.class() == FailureClass::Transport
+        matches!(
+            self,
+            Self::TcpTimeout | Self::TcpUnreachable | Self::TcpRefused
+        )
     }
 
-    pub fn rank(self) -> u8 {
-        match self.class() {
-            FailureClass::Profile => 1,
-            FailureClass::Route => 2,
-            FailureClass::Transport | FailureClass::Tls => 3,
-        }
-    }
-
-    /// The single classification every consumer derives from. Listing every
-    /// variant (no wildcard) makes a new failure a compile error until its layer
-    /// is decided.
-    pub(crate) fn class(self) -> FailureClass {
+    /// Listing every variant (no wildcard) makes a new failure a compile error
+    /// until its headline priority is decided.
+    pub(crate) fn priority(self) -> Priority {
         match self {
-            Self::EchProfileMismatch | Self::EchUnavailable => FailureClass::Profile,
-            Self::TcpTimeout | Self::TcpUnreachable | Self::TcpRefused => FailureClass::Transport,
-            Self::TlsTimeout | Self::TlsReset | Self::TlsError | Self::RaceDeadline => {
-                FailureClass::Tls
-            }
-            Self::DohFailed
-            | Self::DohFallback
-            | Self::RemoteCatalogUnavailable
-            | Self::RemoteIpRejected
-            | Self::CertInvalid
+            Self::EchProfileMismatch | Self::EchUnavailable => Priority::Low,
+            Self::TcpTimeout
+            | Self::TcpUnreachable
+            | Self::TcpRefused
+            | Self::TlsTimeout
+            | Self::TlsReset
+            | Self::TlsError
+            | Self::RaceDeadline => Priority::High,
+            // A certificate verdict is a name-level answer: it must never
+            // outrank "nothing answered" in the headline.
+            Self::CertInvalid
             | Self::CertUnverifiable
             | Self::CertIntercepted
             | Self::SniRejected
             | Self::CaUntrusted
+            | Self::DohFailed
+            | Self::DohFallback
+            | Self::RemoteCatalogUnavailable
+            | Self::RemoteIpRejected
             | Self::ProxyNotApplied
             | Self::QuicBypass
             | Self::UnsupportedWithoutProxy
             | Self::NoCandidate
             | Self::ConfigInvalid
-            | Self::Internal => FailureClass::Route,
+            | Self::Internal => Priority::Medium,
         }
     }
 }
@@ -321,6 +327,79 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&FailureReason::CertInvalid).unwrap(),
             "\"cert_invalid\""
+        );
+    }
+
+    /// A certificate verdict is a name-level answer. It must never be able to
+    /// headline a total failure over "nothing answered", or an operator ends up
+    /// debugging a certificate that was never the problem.
+    #[test]
+    fn a_certificate_verdict_never_outranks_a_transport_failure() {
+        for reason in [
+            FailureReason::CertInvalid,
+            FailureReason::CertUnverifiable,
+            FailureReason::CertIntercepted,
+            FailureReason::CaUntrusted,
+            FailureReason::SniRejected,
+        ] {
+            assert_eq!(reason.priority(), Priority::Medium);
+            assert!(!reason.is_ip_level());
+        }
+        for reason in [
+            FailureReason::TcpTimeout,
+            FailureReason::TcpUnreachable,
+            FailureReason::TcpRefused,
+            FailureReason::TlsTimeout,
+            FailureReason::TlsReset,
+            FailureReason::TlsError,
+            FailureReason::RaceDeadline,
+        ] {
+            assert_eq!(reason.priority(), Priority::High);
+        }
+        assert!(Priority::Low < Priority::Medium);
+        assert!(Priority::Medium < Priority::High);
+    }
+
+    /// Only a TCP-level failure condemns the address. Widening this set would
+    /// demote healthy addresses for a name-level answer.
+    #[test]
+    fn only_a_tcp_failure_condemns_the_address() {
+        let condemned: Vec<FailureReason> = [
+            FailureReason::DohFailed,
+            FailureReason::DohFallback,
+            FailureReason::RemoteCatalogUnavailable,
+            FailureReason::RemoteIpRejected,
+            FailureReason::TcpTimeout,
+            FailureReason::TlsTimeout,
+            FailureReason::RaceDeadline,
+            FailureReason::TcpUnreachable,
+            FailureReason::TlsReset,
+            FailureReason::CertInvalid,
+            FailureReason::CertUnverifiable,
+            FailureReason::CertIntercepted,
+            FailureReason::EchProfileMismatch,
+            FailureReason::EchUnavailable,
+            FailureReason::SniRejected,
+            FailureReason::CaUntrusted,
+            FailureReason::ProxyNotApplied,
+            FailureReason::QuicBypass,
+            FailureReason::UnsupportedWithoutProxy,
+            FailureReason::NoCandidate,
+            FailureReason::TcpRefused,
+            FailureReason::TlsError,
+            FailureReason::ConfigInvalid,
+            FailureReason::Internal,
+        ]
+        .into_iter()
+        .filter(|reason| reason.is_ip_level())
+        .collect();
+        assert_eq!(
+            condemned,
+            vec![
+                FailureReason::TcpTimeout,
+                FailureReason::TcpUnreachable,
+                FailureReason::TcpRefused,
+            ]
         );
     }
 }

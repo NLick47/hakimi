@@ -22,6 +22,7 @@ mod lookup;
 mod query;
 
 pub use ech::EchOutcome;
+pub(crate) use ech::SHARED_ECH_DOMAIN;
 pub use endpoints::EffectiveEndpoint;
 pub use health::{DohHealth, DohStatsSnapshot};
 pub(crate) use query::doh_lookup_budget;
@@ -51,6 +52,15 @@ pub trait IpResolver: Send + Sync {
         self.doh_ips_uncached(domain).await
     }
     async fn doh_ech_config(&self, domain: &str, allow_shared: bool) -> Result<EchOutcome>;
+    /// The borrowed profile alone, ignoring the domain's own record.
+    ///
+    /// `doh_ech_config` always prefers the own record, so a `shared` route whose
+    /// own record turned out unusable had no way to ask for the borrowed one.
+    /// The default is "none available", which is exactly the behaviour before
+    /// this method existed.
+    async fn borrowed_ech(&self) -> Result<EchOutcome> {
+        Err(anyhow::anyhow!("this resolver has no borrowed ECH profile"))
+    }
 }
 
 #[async_trait::async_trait]
@@ -72,6 +82,10 @@ impl IpResolver for Resolver {
 
     async fn doh_ech_config(&self, domain: &str, allow_shared: bool) -> Result<EchOutcome> {
         self.ech_config(domain, allow_shared).await
+    }
+
+    async fn borrowed_ech(&self) -> Result<EchOutcome> {
+        self.shared_cloudflare_ech().await
     }
 }
 

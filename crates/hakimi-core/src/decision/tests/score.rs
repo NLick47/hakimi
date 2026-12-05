@@ -40,6 +40,30 @@ fn the_score_entry_count_matches_the_tables_after_a_prune() {
     );
 }
 
+/// The prune drops the worst-ranked observations. A flood of dead addresses
+/// must not take the one address that actually works down with it.
+#[test]
+fn a_proven_route_survives_a_flood_of_dead_addresses() {
+    let h = harness(&["flood.example"], RoutePolicy::direct());
+    let good: IpAddr = "203.0.113.9".parse().unwrap();
+    h.engine
+        .record_ip("flood.example", good, Some(30), IpOutcome::Connected);
+    for index in 0..(IP_SCORE_CAP + 200) {
+        let ip = IpAddr::from([10, (index >> 16) as u8, (index >> 8) as u8, index as u8]);
+        h.engine
+            .record_ip("flood.example", ip, None, IpOutcome::AddressFailed);
+    }
+    let scores = h.engine.ip_scores.read();
+    assert!(
+        scores
+            .entries()
+            .get("flood.example")
+            .is_some_and(|by_ip| by_ip.contains_key(&good)),
+        "the one proven address must survive a flood of dead ones"
+    );
+    assert!(scores.count() <= IP_SCORE_CAP);
+}
+
 #[tokio::test]
 async fn a_dead_address_is_still_a_candidate_for_a_sibling_domain() {
     let h = harness(&["a.example", "b.example"], RoutePolicy::direct());

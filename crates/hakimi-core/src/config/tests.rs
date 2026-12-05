@@ -99,6 +99,29 @@ fn the_unreleased_per_attempt_verify_key_is_tolerated_and_ignored() {
 }
 
 #[test]
+fn the_dropped_per_attempt_verify_key_is_reported() {
+    let released = serde_json::json!({
+        "groups": [{
+            "defaultRoute": {"attempts": [{"mode": "sni", "sni": ["www.bing.com"]}]},
+            "domains": [{"pattern": "example.test"}],
+        }],
+    });
+    assert!(!super::manager::carries_per_attempt_verify(&released));
+
+    let mut in_default_route = released.clone();
+    in_default_route["groups"][0]["defaultRoute"]["attempts"][0]["verify"] = "off".into();
+    assert!(super::manager::carries_per_attempt_verify(
+        &in_default_route
+    ));
+
+    let mut in_rule = released.clone();
+    in_rule["groups"][0]["domains"][0]["route"] = serde_json::json!({
+        "attempts": [{"mode": "sni", "sni": [], "verify": "off"}],
+    });
+    assert!(super::manager::carries_per_attempt_verify(&in_rule));
+}
+
+#[test]
 fn the_group_index_points_at_the_same_group_as_a_scan() {
     let mut config = AppConfig::default();
     config.canonicalize();

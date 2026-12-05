@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::Arc;
 
 /// Rank of an address that has never been observed. Lower is better.
 ///
@@ -128,7 +129,9 @@ pub(super) const IP_SCORE_PRUNE_TO: usize = IP_SCORE_CAP * 3 / 4;
 /// concurrent prune underflow a detached atomic.
 #[derive(Default)]
 pub(super) struct IpScores {
-    entries: HashMap<String, HashMap<IpAddr, IpScore>>,
+    /// `Arc<str>` keys: the prune has to name the entries it drops, and a
+    /// refcount bump keeps that off the allocator while the table is bounded.
+    entries: HashMap<Arc<str>, HashMap<IpAddr, IpScore>>,
     count: usize,
 }
 
@@ -142,11 +145,11 @@ impl IpScores {
         self.count = 0;
     }
 
-    pub(super) fn entries(&self) -> &HashMap<String, HashMap<IpAddr, IpScore>> {
+    pub(super) fn entries(&self) -> &HashMap<Arc<str>, HashMap<IpAddr, IpScore>> {
         &self.entries
     }
 
-    pub(super) fn entries_mut(&mut self) -> &mut HashMap<String, HashMap<IpAddr, IpScore>> {
+    pub(super) fn entries_mut(&mut self) -> &mut HashMap<Arc<str>, HashMap<IpAddr, IpScore>> {
         &mut self.entries
     }
 
