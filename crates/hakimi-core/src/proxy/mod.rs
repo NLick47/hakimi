@@ -572,7 +572,7 @@ fn is_local_request(req: &Request<Incoming>, ctx: &ProxyContext) -> bool {
                 return false;
             };
             owned = parsed;
-            &owned
+            owned
         }
     };
     let host = host.trim_matches(['[', ']']);

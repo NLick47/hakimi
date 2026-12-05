@@ -801,7 +801,7 @@ mod tests {
             paused_watch.has_changed().unwrap(),
             "a pause flip must wake the watchers at once"
         );
-        assert_eq!(*paused_watch.borrow_and_update(), true);
+        assert!(*paused_watch.borrow_and_update());
 
         // Setting the same value again is not a change.
         store.set_paused(true);

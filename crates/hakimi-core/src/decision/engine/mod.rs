@@ -21,7 +21,7 @@ use crate::util::now;
 
 use super::cursor::{Route, RouteCursor};
 use super::plan::{ConnectPlan, DecisionOutcome, Prober};
-use super::score::{IpOutcome, IpScore, IP_SCORE_CAP, IP_SCORE_PRUNE_TO, UNSEEN_RANK};
+use super::score::{IpOutcome, IpScore, IpScores, IP_SCORE_CAP, IP_SCORE_PRUNE_TO, UNSEEN_RANK};
 use super::state::{ClearCause, Observations};
 use super::types::{Candidate, DohExpansion, EARLY_DOH_AFTER};
 use super::verdict::AddressVerdicts;
@@ -58,7 +58,7 @@ pub struct DecisionEngine {
     pub(super) plan_cache: parking_lot::RwLock<PlanCache>,
     /// Per (domain, IP) observations. Candidates are ordered by score, so a host picks the
     /// address that has actually been fast on this network instead of a static list.
-    pub(super) ip_scores: parking_lot::RwLock<HashMap<String, HashMap<IpAddr, IpScore>>>,
+    pub(super) ip_scores: parking_lot::RwLock<IpScores>,
     /// Number of entries in `plan_cache`, maintained under its write lock. The
     /// cache is read on every cold connection and written on every success, so
     /// a full-map sum there would put an O(cache size) scan under an exclusive
@@ -136,7 +136,7 @@ impl DecisionEngine {
             prober,
             status,
             plan_cache: parking_lot::RwLock::new(HashMap::new()),
-            ip_scores: parking_lot::RwLock::new(HashMap::new()),
+            ip_scores: parking_lot::RwLock::new(IpScores::default()),
             plan_cache_count: AtomicUsize::new(0),
             observations: Observations::default(),
             logged_routes: parking_lot::RwLock::new(HashMap::new()),

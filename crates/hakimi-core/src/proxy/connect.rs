@@ -279,6 +279,26 @@ async fn tunnel_direct_group(
     }
 }
 
+/// Account for the dials a deadline cancelled, then produce the cursor's
+/// outcome. A race deadline says nothing about the addresses: the DoH
+/// expansion or the race budget may be the slow part, so this reason must not
+/// write an address verdict.
+pub(super) fn finish_race(
+    mut cursor: RouteCursor,
+    in_flight: Vec<Arc<ConnectPlan>>,
+) -> Arc<crate::status::DomainDiagnostics> {
+    for plan in in_flight {
+        cursor.forget_plan(&plan);
+        cursor.note_failure(
+            &plan,
+            FailureReason::RaceDeadline,
+            "raw tunnel race deadline: TCP connect did not finish".into(),
+            None,
+        );
+    }
+    cursor.into_failure_outcome()
+}
+
 /// Connect a raw tunnel with Happy-Eyeballs-style hedging: direct candidates are
 /// raced in a rolling window instead of being tried one at a time. Non-direct
 /// plans are skipped (the caller's browser performs the real TLS handshake, so a
@@ -353,18 +373,6 @@ pub(super) async fn race_tcp_plans(
     // Finalize a failure after the race has stopped. Every plan still in
     // flight is cancelled, so account for it explicitly before asking the
     // cursor for its outcome; that is the contract `outcome()` documents.
-    let finish = |mut cursor: RouteCursor, in_flight: Vec<Arc<ConnectPlan>>| {
-        for plan in in_flight {
-            cursor.forget_plan(&plan);
-            cursor.note_failure(
-                &plan,
-                FailureReason::TlsTimeout,
-                "raw tunnel race deadline: TCP connect did not finish".into(),
-                None,
-            );
-        }
-        cursor.into_failure_outcome()
-    };
 
     loop {
         let event = if !exhausted && pending.len() < RAW_RACE_SIZE {
@@ -372,16 +380,16 @@ pub(super) async fn race_tcp_plans(
                 plan = cursor.next_plan() => Event::Plan(plan.map(Arc::new)),
                 Some(result) = pending.next(), if !pending.is_empty() => Event::Result(result),
                 _ = tokio::time::sleep_until(deadline) => {
-                    return Err(finish(cursor, in_flight));
+                    return Err(finish_race(cursor, in_flight));
                 }
             }
         } else if !pending.is_empty() {
             match tokio::time::timeout_at(deadline, pending.next()).await {
                 Ok(Some(result)) => Event::Result(result),
-                Ok(None) | Err(_) => return Err(finish(cursor, in_flight)),
+                Ok(None) | Err(_) => return Err(finish_race(cursor, in_flight)),
             }
         } else {
-            return Err(finish(cursor, Vec::new()));
+            return Err(finish_race(cursor, Vec::new()));
         };
 
         match event {

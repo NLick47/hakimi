@@ -399,8 +399,8 @@ impl HakimiRuntime {
         // `name` and `homepage` are therefore deliberately absent here. The
         // remaining fields are exactly the ones a route decision reads: the
         // id, the domain rules (patterns and their per-rule routes), the
-        // enabled/hidden gates and the default route (whose masked-SNI attempts
-        // now carry the verification mode).
+        // enabled/hidden gates, the default route and the site-level
+        // certificate verification mode.
         fn route_shape(group: &crate::config::GroupConfig) -> impl PartialEq + '_ {
             (
                 group.id.as_str(),
@@ -408,6 +408,7 @@ impl HakimiRuntime {
                 group.enabled,
                 group.hidden,
                 &group.default_route,
+                group.verify,
             )
         }
         let groups_route_changed = current.groups.len() != config.groups.len()

@@ -683,20 +683,70 @@ mod route_change_tests {
     }
 
     fn plan(domain: &str, group_id: &str) -> Arc<ConnectPlan> {
+        plan_with_mode(domain, group_id, TlsMode::Direct, VerifyMode::Real)
+    }
+
+    fn plan_with_mode(
+        domain: &str,
+        group_id: &str,
+        mode: TlsMode,
+        verify: VerifyMode,
+    ) -> Arc<ConnectPlan> {
         Arc::new(ConnectPlan {
             domain: domain.into(),
             group_id: group_id.into(),
             ip: "203.0.113.9".parse().unwrap(),
             port: 443,
-            mode: TlsMode::Direct,
-            sni: None,
-            verify: Default::default(),
+            mode,
+            sni: (mode == TlsMode::FakeSni).then(|| "fake.example".into()),
+            verify,
             ech_config: None,
             ech_source: None,
             tls: true,
             source: IpSource::Doh,
             rule_index: None,
         })
+    }
+
+    /// Verification is now a site-level route input. Changing only that field
+    /// must retire the remembered fake-SNI plan instead of keeping the old
+    /// validated/unvalidated handshake alive.
+    #[test]
+    fn changing_only_verify_forgets_the_route_it_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = HakimiRuntime::new(Some(dir.path().to_path_buf())).unwrap();
+        let mut group = group("custom", "custom.example");
+        group.default_route = RoutePolicy::sni(vec!["fake.example".into()]);
+        runtime.upsert_group(group).unwrap();
+        runtime
+            .engine
+            .note_tunnel_success(&plan_with_mode(
+                "custom.example",
+                "custom",
+                TlsMode::FakeSni,
+                VerifyMode::Real,
+            ), 5);
+        assert!(runtime
+            .engine
+            .cached_plan("custom.example", 443, true)
+            .is_some());
+
+        let before = runtime.upstream.retired_generations();
+        let mut config = runtime.config.snapshot().as_ref().clone();
+        config.group_mut("custom").unwrap().verify = VerifyMode::Off;
+        runtime.update_config(config).unwrap();
+
+        assert!(
+            runtime.upstream.retired_generations() > before,
+            "changing verify must retire the pooled sockets that carry the old route"
+        );
+        assert!(
+            runtime
+                .engine
+                .cached_plan("custom.example", 443, true)
+                .is_none(),
+            "changing verify must forget the route it remembered"
+        );
     }
 
     /// Deleting a site is a route change like any other: the plan remembered for

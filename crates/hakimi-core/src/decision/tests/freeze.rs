@@ -101,6 +101,9 @@ fn a_failed_attempt_only_touches_its_own_layer() {
         (Direct, Real, None, TlsReset, NOTHING),
         (Direct, Real, None, TlsTimeout, NOTHING),
         (Direct, Real, None, TlsError, NOTHING),
+        // The whole race hit its budget; neither the address nor a name is
+        // condemned, so this one must also write nothing.
+        (Direct, Real, None, RaceDeadline, NOTHING),
         // Name: only the origin's own certificate retires the name.
         (
             FakeSni,

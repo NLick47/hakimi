@@ -13,11 +13,11 @@ use crate::ip_tester::TlsContext;
 use crate::paths::Paths;
 use crate::resolver::{DohResolution, EchOutcome, IpResolver};
 use crate::status::StatusStore;
-use crate::strategy::{IpSource, TlsMode};
+use crate::strategy::{FailureReason, IpSource, TlsMode};
 use crate::util::now;
 
 use super::connect::{
-    connect_tcp_upstream, may_tunnel_directly, race_tcp_addresses, race_tcp_plans,
+    connect_tcp_upstream, finish_race, may_tunnel_directly, race_tcp_addresses, race_tcp_plans,
 };
 use super::*;
 
@@ -277,7 +277,7 @@ async fn raw_tunnel_races_past_a_blackholed_candidate() {
         "192.0.2.1".parse().unwrap(),
         vec!["127.0.0.1".parse().unwrap()],
     );
-    let mut cursor = match engine.route("upstream.test", port, true) {
+    let cursor = match engine.route("upstream.test", port, true) {
         Route::Group(cursor) => cursor,
         _ => panic!("expected a group route"),
     };
@@ -321,7 +321,7 @@ async fn raw_tunnel_race_stops_at_its_overall_deadline() {
         Vec::new(),
         Arc::new(SlowDohResolver),
     );
-    let mut cursor = match engine.route("upstream.test", port, true) {
+    let cursor = match engine.route("upstream.test", port, true) {
         Route::Group(cursor) => cursor,
         _ => panic!("expected a group route"),
     };
@@ -344,6 +344,34 @@ async fn raw_tunnel_race_stops_at_its_overall_deadline() {
     );
 }
 
+/// A race that runs out of wall-clock budget must not blame the addresses it
+/// had in flight: the DoH expansion or the race budget may be the slow part.
+/// Only a real TCP timeout may write an address verdict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raw_tunnel_deadline_is_not_an_address_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    let blackholed: IpAddr = "192.0.2.1".parse().unwrap();
+    let engine = engine_for_direct_test(dir.path(), blackholed, Vec::new());
+    let mut cursor = match engine.route("upstream.test", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    let plan = Arc::new(cursor.next_plan().await.expect("a candidate plan"));
+
+    let diagnostics = finish_race(*cursor, vec![plan]);
+
+    assert_eq!(diagnostics.error, Some(FailureReason::RaceDeadline));
+    assert_eq!(
+        diagnostics.attempts.last().and_then(|attempt| attempt.error),
+        Some(FailureReason::RaceDeadline)
+    );
+    assert_eq!(
+        engine.ip_failures("upstream.test", blackholed),
+        0,
+        "a race deadline must not write an address failure"
+    );
+}
+
 /// A refused first raw candidate must release the hedge window immediately.
 /// The black-hole test above only proves that a slow first candidate is
 /// eventually bypassed; this one measures the fast-failure path that a stale
@@ -360,7 +388,7 @@ async fn raw_tunnel_releases_hedge_after_refusal() {
         "::1".parse().unwrap(),
         vec!["127.0.0.1".parse().unwrap()],
     );
-    let mut cursor = match engine.route("upstream.test", port, true) {
+    let cursor = match engine.route("upstream.test", port, true) {
         Route::Group(cursor) => cursor,
         _ => panic!("expected a group route"),
     };
@@ -387,7 +415,7 @@ async fn raw_tunnel_success_is_not_remembered_as_a_verified_route() {
     let dir = tempfile::tempdir().unwrap();
     let seeded: IpAddr = "192.0.2.1".parse().unwrap();
     let engine = engine_for_direct_test(dir.path(), seeded, vec!["127.0.0.1".parse().unwrap()]);
-    let mut cursor = match engine.route("upstream.test", port, true) {
+    let cursor = match engine.route("upstream.test", port, true) {
         Route::Group(cursor) => cursor,
         _ => panic!("expected a group route"),
     };

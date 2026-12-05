@@ -69,6 +69,7 @@ async fn blocked_warmup_penalizes_only_the_cached_ip() {
     assert!(h.engine.cached_plan("github.com", 443, true).is_none());
     let scores = h.engine.ip_scores.read();
     let entry = scores
+        .entries()
         .get("github.com")
         .and_then(|by_ip| by_ip.get(&bad))
         .expect("the blocked IP should have a failure score");
@@ -125,7 +126,7 @@ async fn traffic_path_block_pages_retire_without_penalizing_the_ip() {
     );
     let scores = h.engine.ip_scores.read();
     assert!(
-        scores.get("github.com").is_none(),
+        scores.entries().get("github.com").is_none(),
         "an unattributable response must not write a failure record"
     );
     drop(scores);
@@ -318,6 +319,7 @@ async fn route_level_403_keeps_the_ip_unpunished() {
     let scores = h.engine.ip_scores.read();
     assert!(
         scores
+            .entries()
             .get("api.github.com")
             .and_then(|by_ip| by_ip.get(&ip))
             .is_none(),

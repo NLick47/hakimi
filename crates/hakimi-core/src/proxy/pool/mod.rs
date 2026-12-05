@@ -419,6 +419,10 @@ pub struct UpstreamPool {
     stats: Arc<UpstreamStats>,
     /// HTTP/2 connection coalescing pool. See [`h2pool`].
     h2: h2pool::H2Pool,
+    /// How many times the pooled clients were swapped. Tests use it to prove a
+    /// configuration change really retired the sockets that carry the old route.
+    #[cfg(test)]
+    generations: AtomicU64,
 }
 
 /// Replacement pools for one authority after its route was rejected.
@@ -677,6 +681,8 @@ impl UpstreamPool {
             inflight: RwLock::new(HashMap::new()),
             stats,
             h2,
+            #[cfg(test)]
+            generations: AtomicU64::new(0),
         })
     }
 
@@ -1500,7 +1506,15 @@ impl UpstreamPool {
         // Pooled h2 connections are equally stale after a pause/resume or a
         // network change.
         self.h2.clear();
+        #[cfg(test)]
+        self.generations.fetch_add(1, Ordering::Relaxed);
         tracing::info!("upstream connection pools retired");
+    }
+
+    /// Test-only: how many client generations have replaced each other.
+    #[cfg(test)]
+    pub(crate) fn retired_generations(&self) -> u64 {
+        self.generations.load(Ordering::Relaxed)
     }
 
     pub(crate) fn stats_json(&self) -> serde_json::Value {

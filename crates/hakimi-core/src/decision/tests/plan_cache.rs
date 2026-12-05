@@ -4,7 +4,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::config::{RouteAttempt, RoutePolicy, VerifyMode};
+use crate::config::{RouteAttempt, RoutePolicy};
 use crate::strategy::TlsMode;
 
 use crate::decision::engine::PLAN_CACHE_MAX;
@@ -108,7 +108,7 @@ fn network_change_clears_network_scoped_state() {
         "candidate rejections must not leak across networks"
     );
     assert!(
-        h.engine.ip_scores.read().is_empty(),
+        h.engine.ip_scores.read().entries().is_empty(),
         "quality scores describe the old network"
     );
 }
@@ -233,7 +233,7 @@ async fn plan_cache_overwrite_does_not_penalize_either_ip() {
 
     let scores = h.engine.ip_scores.read();
     assert!(
-        scores.get("api.github.com").is_none(),
+        scores.entries().get("api.github.com").is_none(),
         "no ip may gain a failure record from a route-level rejection"
     );
 }

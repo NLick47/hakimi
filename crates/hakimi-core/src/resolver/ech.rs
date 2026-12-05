@@ -6,7 +6,7 @@ use super::lookup::{
     MIN_CACHE_TTL_SECS, STALE_REFRESH_BACKOFF, STALE_REFRESH_BACKOFF_MAX,
     STALE_WHILE_REVALIDATE_SECS,
 };
-use super::{EffectiveEndpoint, Resolver};
+use super::Resolver;
 use crate::cache::CachedEch;
 use crate::config::EchSource;
 use crate::dns::TYPE_HTTPS;
@@ -229,8 +229,7 @@ impl Resolver {
     }
 
     /// Cloudflare's shared ECH config used for `www.pixiv.net` and other CF-fronted sites.
-    /// Piku pins AliDNS; we first try the configured DoH pool (CleanBrowsing serves it too)
-    /// and then AliDNS as a fallback.
+    /// Only the configured DoH pool is queried; an expired cached config is the last resort.
     pub(super) async fn shared_cloudflare_ech(&self) -> Result<EchOutcome> {
         // Join the resolver's per-key single-flight instead of using a
         // second, ad-hoc global mutex. `ech_config("cloudflare-ech.com")`
@@ -271,37 +270,6 @@ impl Resolver {
                         kind: EchSource::Shared,
                         source: query.source,
                         endpoint: Some(query.endpoint),
-                        stale: false,
-                    });
-                }
-            }
-            Err(_) => live_failed = true,
-        }
-
-        let alidns = EffectiveEndpoint {
-            name: "AliDNS".to_string(),
-            url: "https://dns.alidns.com/dns-query".to_string(),
-            bootstrap_ip: None,
-            source: DohSource::Custom,
-        };
-        match self
-            .query_endpoint(&alidns, SHARED_ECH_DOMAIN, TYPE_HTTPS)
-            .await
-        {
-            Ok(answer) => {
-                if let Some(ech) = answer.ech {
-                    self.cache.put_ech(CachedEch {
-                        domain: SHARED_ECH_DOMAIN.to_string(),
-                        ech_config: ech.clone(),
-                        ttl_secs: answer.ttl.max(SHARED_ECH_TTL_SECS),
-                        fetched_at: now(),
-                    });
-                    tracing::info!("using shared Cloudflare ECH config from AliDNS");
-                    return Ok(EchOutcome {
-                        config: ech,
-                        kind: EchSource::Shared,
-                        source: DohSource::Custom,
-                        endpoint: Some("AliDNS".to_string()),
                         stale: false,
                     });
                 }

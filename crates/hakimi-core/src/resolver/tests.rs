@@ -3,7 +3,6 @@ use crate::dns::{ResolvedAnswer, TYPE_HTTPS};
 use super::endpoints::{read_limited_body, MAX_DOH_CLIENTS};
 use super::ech::SHARED_ECH_DOMAIN;
 use super::lookup::{any_family_expired, STALE_WHILE_REVALIDATE_SECS};
-use std::net::SocketAddr;
 use std::time::Duration;
     use super::*;
 
@@ -508,26 +507,6 @@ use std::time::Duration;
             })
             .unwrap();
 
-        // `shared_cloudflare_ech` tries AliDNS directly after the configured
-        // endpoints. Pin that client to a closed local port so the test never
-        // depends on the real network.
-        let timeout = Duration::from_secs(config.snapshot().catalogs.timeout_secs.max(1));
-        let key = format!("https://dns.alidns.com/dns-query||{}", timeout.as_secs());
-        let alidns = reqwest::Client::builder()
-            .no_proxy()
-            .https_only(true)
-            .resolve("dns.alidns.com", SocketAddr::from(([127, 0, 0, 1], 1)))
-            .build()
-            .unwrap();
-        resolver.clients.write().insert(
-            key,
-            CachedDohClient {
-                client: alidns,
-                source: DohSource::Custom,
-                created_at: Instant::now(),
-            },
-        );
-
         let ech_config = vec![0xfe, 0x0d, 0x00, 0x01, 0x00, 0x00];
         cache.put_ech(CachedEch {
             domain: SHARED_ECH_DOMAIN.into(),
@@ -937,4 +916,3 @@ use std::time::Duration;
         assert_eq!(outcome.config, ech);
         assert_eq!(outcome.kind, crate::config::EchSource::Own);
     }
-

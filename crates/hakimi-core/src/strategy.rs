@@ -119,6 +119,10 @@ pub enum FailureReason {
     TcpTimeout,
     /// TCP came up but the TLS handshake did not finish in time.
     TlsTimeout,
+    /// The whole connection race hit its deadline while dials were still in
+    /// flight. The address is not condemned: the DoH expansion or the race
+    /// budget, not the peer, may be the slow part.
+    RaceDeadline,
     /// The address could not be reached at the IP layer (no route, network down).
     TcpUnreachable,
     TlsReset,
@@ -153,6 +157,7 @@ impl FailureReason {
             Self::RemoteIpRejected => "remote_ip_rejected",
             Self::TcpTimeout => "tcp_timeout",
             Self::TlsTimeout => "tls_timeout",
+            Self::RaceDeadline => "race_deadline",
             Self::TcpUnreachable => "tcp_unreachable",
             Self::TlsReset => "tls_reset",
             Self::CertInvalid => "cert_invalid",
@@ -192,6 +197,9 @@ impl FailureReason {
             }
             Self::TlsTimeout => {
                 "TCP reached the address but the TLS handshake stalled. The route and the IP are healthy; try another SNI/ECH strategy."
+            }
+            Self::RaceDeadline => {
+                "The connection race hit its overall deadline before a candidate finished. Check DoH endpoint latency or raise the probe timeout."
             }
             Self::TcpUnreachable => {
                 "The candidate address is unreachable at the IP layer (no route or network down). Pick another candidate."
@@ -262,7 +270,12 @@ impl FailureReason {
     }
 
     pub fn rank(self) -> u8 {
-        if self.is_ip_level() || matches!(self, Self::TlsTimeout | Self::TlsReset | Self::TlsError) {
+        if self.is_ip_level()
+            || matches!(
+                self,
+                Self::TlsTimeout | Self::RaceDeadline | Self::TlsReset | Self::TlsError
+            )
+        {
             3
         } else if self.is_profile_level() {
             1

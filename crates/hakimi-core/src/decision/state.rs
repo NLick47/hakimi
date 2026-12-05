@@ -27,6 +27,9 @@ const ECH_PROFILE_TTL: Duration = Duration::from_secs(60 * 60);
 const V6_DEAD_TTL: Duration = Duration::from_secs(600);
 /// Entry cap for every table here, matching the other observation tables.
 const CAP: usize = 1024;
+/// Cap on the inner entries of one domain's rejection table. The outer
+/// `CAP` alone would let a single hot domain grow without bound.
+const INNER_CAP: usize = 256;
 /// How long one domain's post-timeout DoH bypass lookup stays claimed.
 pub(crate) const ESCALATE_COOLDOWN: Duration = Duration::from_secs(60);
 /// Cap on domains holding an escalation claim.
@@ -57,6 +60,11 @@ pub(crate) struct Observations {
 struct V6Verdict {
     timeouts: usize,
     dead_until: Option<Instant>,
+}
+
+/// Keep only entries inside `ttl`, using one captured `now` for the whole table.
+fn retain_recent<V>(table: &mut HashMap<V, Instant>, ttl: Duration, now: Instant) {
+    table.retain(|_, at| now.duration_since(*at) < ttl);
 }
 
 impl Observations {
@@ -117,17 +125,28 @@ impl Observations {
 
     pub(super) fn note_ip_rejection(&self, domain: &str, ip: IpAddr) {
         let mut rejected = self.ip_rejections.write();
+        let now = Instant::now();
         if rejected.len() > CAP {
-            let now = Instant::now();
             for by_ip in rejected.values_mut() {
-                by_ip.retain(|_, at| now.duration_since(*at) < IP_REJECTION_TTL);
+                retain_recent(by_ip, IP_REJECTION_TTL, now);
             }
             rejected.retain(|_, by_ip| !by_ip.is_empty());
         }
-        rejected
-            .entry(domain.to_string())
-            .or_default()
-            .insert(ip, Instant::now());
+        let by_ip = rejected.entry(domain.to_string()).or_default();
+        if by_ip.len() >= INNER_CAP {
+            // Expire first; if the whole table is still hot, drop the oldest
+            // observation instead of clearing every verdict at once.
+            retain_recent(by_ip, IP_REJECTION_TTL, now);
+        }
+        while by_ip.len() >= INNER_CAP {
+            let oldest = by_ip
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(ip, _)| *ip);
+            let Some(ip) = oldest else { break };
+            by_ip.remove(&ip);
+        }
+        by_ip.insert(ip, now);
     }
 
     // ---- fake-SNI names --------------------------------------------------
@@ -144,17 +163,26 @@ impl Observations {
 
     pub(super) fn note_sni_rejection(&self, domain: &str, name: Option<&str>) {
         let mut rejected = self.sni_rejections.write();
+        let now = Instant::now();
         if rejected.len() > CAP {
-            let now = Instant::now();
             for by_name in rejected.values_mut() {
-                by_name.retain(|_, at| now.duration_since(*at) < SNI_REJECTION_TTL);
+                retain_recent(by_name, SNI_REJECTION_TTL, now);
             }
             rejected.retain(|_, by_name| !by_name.is_empty());
         }
-        rejected
-            .entry(domain.to_string())
-            .or_default()
-            .insert(name.map(ToOwned::to_owned), Instant::now());
+        let by_name = rejected.entry(domain.to_string()).or_default();
+        if by_name.len() >= INNER_CAP {
+            retain_recent(by_name, SNI_REJECTION_TTL, now);
+        }
+        while by_name.len() >= INNER_CAP {
+            let oldest = by_name
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(name, _)| name.clone());
+            let Some(name) = oldest else { break };
+            by_name.remove(&name);
+        }
+        by_name.insert(name.map(ToOwned::to_owned), now);
     }
 
     pub(super) fn clear_sni_rejection(&self, domain: &str, name: Option<&str>) {
@@ -333,6 +361,18 @@ mod tests {
         );
         obs.note_v6_timeout();
         assert!(obs.ipv6_dead());
+    }
+
+    #[test]
+    fn a_single_domains_ip_rejections_stay_bounded() {
+        let obs = Observations::default();
+        for index in 0..(INNER_CAP * 2) {
+            obs.note_ip_rejection(domain(), IpAddr::from([10, 0, (index >> 8) as u8, index as u8]));
+        }
+        assert!(
+            obs.ip_rejections.read().get(domain()).unwrap().len() <= INNER_CAP,
+            "one domain must not grow an unbounded rejection table"
+        );
     }
 
     /// Destructuring without `..` is the checklist: a new field fails to compile

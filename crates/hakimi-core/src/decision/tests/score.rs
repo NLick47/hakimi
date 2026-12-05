@@ -6,9 +6,39 @@ use std::sync::Arc;
 use crate::config::RoutePolicy;
 use crate::strategy::{FailureReason, TlsMode};
 
-use crate::decision::score::IpOutcome;
+use crate::decision::score::{IpOutcome, IP_SCORE_CAP};
 use crate::decision::tests::common::*;
 use crate::decision::*;
+
+/// The prune's O(1) cap check trusts the manual count in [`IpScores`]. If that
+/// count ever drifts from the tables, the cap silently stops working and the
+/// observation map grows without bound. Drive real outcomes past the cap so the
+/// prune runs, then compare the bookkeeping with the actual tables.
+#[test]
+fn the_score_entry_count_matches_the_tables_after_a_prune() {
+    let h = harness(&["count.example"], RoutePolicy::direct());
+    for index in 0..(IP_SCORE_CAP + 200) {
+        let ip = IpAddr::from([10, (index >> 16) as u8, (index >> 8) as u8, index as u8]);
+        h.engine
+            .record_ip("count.example", ip, None, IpOutcome::AddressFailed);
+    }
+    let scores = h.engine.ip_scores.read();
+    let actual: usize = scores
+        .entries()
+        .values()
+        .map(|by_ip| by_ip.len())
+        .sum();
+    assert!(actual > 0, "the outcomes must have written some scores");
+    assert!(
+        actual <= IP_SCORE_CAP,
+        "the prune must keep the table under the cap"
+    );
+    assert_eq!(
+        scores.count(),
+        actual,
+        "the manual entry count must track the tables it bounds"
+    );
+}
 
 #[tokio::test]
 async fn a_dead_address_is_still_a_candidate_for_a_sibling_domain() {
