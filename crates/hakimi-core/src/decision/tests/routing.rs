@@ -1895,51 +1895,55 @@ async fn a_shared_ech_profile_is_retired_for_the_domain() {
     }
 }
 
-/// Rejecting a profile is evidence that the cached bytes are unusable: dropping
-/// them makes the next connection ask DoH again instead of replaying the same
-/// config. The shared entry is one row for every Cloudflare-fronted host.
+/// Only a server that rejects the offer proves the cached bytes are stale.
+/// "This origin cannot borrow" is no evidence about the shared config, and
+/// dropping it there makes every non-Cloudflare site refetch it.
 #[tokio::test]
-async fn a_rejected_profile_drops_the_cached_config() {
-    let harness = harness(&["example.com"], RoutePolicy::auto());
-    *harness.remote.catalog.lock() = true;
-    let ip: IpAddr = "1.1.1.1".parse().unwrap();
-    *harness.remote.ips.lock() = Some(vec![ip]);
-    *harness.resolver.ech_config.lock() = Some(vec![0xfe, 0x0d, 0, 1]);
-    *harness.resolver.ech_kind.lock() = Some(crate::config::EchSource::Shared);
+async fn only_a_server_rejection_drops_the_cached_ech_config() {
     let shared = crate::resolver::SHARED_ECH_DOMAIN;
-    harness.cache.put_ech(crate::cache::CachedEch::from_record(
-        shared.to_string(),
-        vec![0xfe, 0x0d, 0, 1],
-        300,
-    ));
-    assert!(harness.cache.ech(shared, true).is_some());
 
-    let mut cursor = match harness.engine.route("example.com", 443, true) {
-        Route::Group(cursor) => cursor,
-        _ => panic!("expected a group cursor"),
-    };
-    loop {
-        let plan = cursor.next_plan().await.expect("a plan");
-        if plan.mode != TlsMode::Ech {
-            continue;
+    for (reason, dropped) in [
+        (FailureReason::EchProfileMismatch, false),
+        (FailureReason::EchConfigRejected, true),
+    ] {
+        let harness = harness(&["example.com"], RoutePolicy::auto());
+        *harness.remote.catalog.lock() = true;
+        *harness.remote.ips.lock() = Some(vec!["1.1.1.1".parse().unwrap()]);
+        *harness.resolver.ech_config.lock() = Some(vec![0xfe, 0x0d, 0, 1]);
+        *harness.resolver.ech_kind.lock() = Some(crate::config::EchSource::Shared);
+        harness.cache.put_ech(crate::cache::CachedEch::from_record(
+            shared.to_string(),
+            vec![0xfe, 0x0d, 0, 1],
+            300,
+        ));
+
+        let mut cursor = match harness.engine.route("example.com", 443, true) {
+            Route::Group(cursor) => cursor,
+            _ => panic!("expected a group cursor"),
+        };
+        loop {
+            let plan = cursor.next_plan().await.expect("a plan");
+            if plan.mode != TlsMode::Ech {
+                continue;
+            }
+            assert_eq!(plan.ech_source, Some(crate::config::EchSource::Shared));
+            cursor.note_failure(&plan, reason, "detail".into(), None);
+            break;
         }
-        assert_eq!(plan.ech_source, Some(crate::config::EchSource::Shared));
-        cursor.note_failure(
-            &plan,
-            FailureReason::EchProfileMismatch,
-            "public name not covered".into(),
-            None,
-        );
-        break;
-    }
 
-    assert!(
-        harness.cache.ech(shared, false).is_none(),
-        "a config that just proved unusable must not stay cached"
-    );
-    assert!(harness
-        .engine
-        .ech_profile_disabled("example.com", crate::config::EchSource::Shared));
+        assert_eq!(
+            harness.cache.ech(shared, false).is_none(),
+            dropped,
+            "{reason} must{} drop the borrowed config",
+            if dropped { "" } else { " not" }
+        );
+        assert!(
+            harness
+                .engine
+                .ech_profile_disabled("example.com", crate::config::EchSource::Shared),
+            "{reason} must still brake the profile for this domain"
+        );
+    }
 }
 
 /// The headline must describe why nothing worked, not one optional variant.
@@ -2338,6 +2342,37 @@ async fn a_retired_own_profile_still_borrows_for_a_shared_route() {
     assert_eq!(plan.ech_source, Some(crate::config::EchSource::Shared));
     assert_eq!(plan.ech_config, Some(vec![0xfe, 0x0d, 0, 1, 0xBB]));
     assert_eq!(harness.resolver.borrowed_calls.load(Ordering::SeqCst), 1);
+}
+
+/// A borrow that fails must not be re-queried for every address of the same
+/// discovery: one DoH lookup per discovery is the bound.
+#[tokio::test]
+async fn a_failed_borrow_is_attempted_once() {
+    let harness = harness(
+        &["example.com"],
+        RoutePolicy::new(vec![RouteAttempt::Ech {
+            ech: crate::config::EchSource::Shared,
+        }]),
+    );
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec!["1.1.1.1".parse().unwrap(), "2.2.2.2".parse().unwrap()]);
+    harness
+        .engine
+        .disable_ech_profile("example.com", crate::config::EchSource::Own);
+    *harness.resolver.ech_config.lock() = Some(vec![0xfe, 0x0d, 0, 1, 0xAA]);
+    *harness.resolver.ech_kind.lock() = Some(crate::config::EchSource::Own);
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group cursor"),
+    };
+    while cursor.next_plan().await.is_some() {}
+
+    assert_eq!(
+        harness.resolver.borrowed_calls.load(Ordering::SeqCst),
+        1,
+        "two addresses must not each trigger a borrow lookup"
+    );
 }
 
 /// `ech: own` never borrows, however broken its own record is. The own profile

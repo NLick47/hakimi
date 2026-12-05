@@ -26,7 +26,7 @@ impl Retirement {
                 TlsMode::FakeSni => Self::Name,
                 TlsMode::Direct | TlsMode::Ech => Self::Nothing,
             },
-            EchProfileMismatch => match mode {
+            EchProfileMismatch | EchConfigRejected => match mode {
                 TlsMode::Ech => Self::Profile,
                 TlsMode::Direct | TlsMode::FakeSni => Self::Nothing,
             },
@@ -77,18 +77,17 @@ mod tests {
 
     #[test]
     fn a_profile_verdict_retires_the_ech_profile_only() {
-        assert_eq!(
-            Retirement::of(TlsMode::Ech, FailureReason::EchProfileMismatch),
-            Retirement::Profile
-        );
-        assert_eq!(
-            Retirement::of(TlsMode::Direct, FailureReason::EchProfileMismatch),
-            Retirement::Nothing
-        );
-        assert_eq!(
-            Retirement::of(TlsMode::FakeSni, FailureReason::EchProfileMismatch),
-            Retirement::Nothing
-        );
+        for reason in [
+            FailureReason::EchProfileMismatch,
+            FailureReason::EchConfigRejected,
+        ] {
+            assert_eq!(Retirement::of(TlsMode::Ech, reason), Retirement::Profile);
+            assert_eq!(Retirement::of(TlsMode::Direct, reason), Retirement::Nothing);
+            assert_eq!(
+                Retirement::of(TlsMode::FakeSni, reason),
+                Retirement::Nothing
+            );
+        }
     }
 
     #[test]

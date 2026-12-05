@@ -135,6 +135,9 @@ pub enum FailureReason {
     CertIntercepted,
     /// The ECH profile's `public_name` is not covered by the certificate.
     EchProfileMismatch,
+    /// The server rejected the ECH offer itself and handed back newer configs:
+    /// evidence about the cached ECHConfig, not about this origin.
+    EchConfigRejected,
     EchUnavailable,
     SniRejected,
     CaUntrusted,
@@ -177,6 +180,7 @@ impl FailureReason {
             Self::CertUnverifiable => "cert_unverifiable",
             Self::CertIntercepted => "cert_intercepted",
             Self::EchProfileMismatch => "ech_profile_mismatch",
+            Self::EchConfigRejected => "ech_config_rejected",
             Self::EchUnavailable => "ech_unavailable",
             Self::SniRejected => "sni_rejected",
             Self::CaUntrusted => "ca_untrusted",
@@ -232,6 +236,9 @@ impl FailureReason {
             Self::EchProfileMismatch => {
                 "This ECH profile's public name is not covered by the origin's certificate. The profile does not apply to this site."
             }
+            Self::EchConfigRejected => {
+                "The server rejected the cached ECHConfig; a fresh one will be fetched."
+            }
             Self::EchUnavailable => {
                 "No usable ECHConfig was found in the HTTPS RR. Use auto/SNI or lock a different strategy."
             }
@@ -278,7 +285,9 @@ impl FailureReason {
     /// until its headline priority is decided.
     pub(crate) fn priority(self) -> Priority {
         match self {
-            Self::EchProfileMismatch | Self::EchUnavailable => Priority::Low,
+            Self::EchProfileMismatch | Self::EchConfigRejected | Self::EchUnavailable => {
+                Priority::Low
+            }
             Self::TcpTimeout
             | Self::TcpUnreachable
             | Self::TcpRefused

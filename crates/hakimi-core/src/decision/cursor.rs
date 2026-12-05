@@ -111,6 +111,9 @@ pub struct RouteCursor {
     sni_attempt: Option<usize>,
     /// The rejection-table generation `sni_candidates` was filtered against.
     sni_candidates_generation: u64,
+    /// Whether this cursor already asked for the borrowed profile, so one
+    /// discovery never pays a DoH lookup per address for it.
+    ech_borrow_tried: [bool; 2],
     sni_index: usize,
     network: Arc<str>,
     attempts: Vec<AttemptRecord>,
@@ -357,6 +360,7 @@ impl RouteCursor {
             sni_candidates: Vec::new(),
             sni_attempt: None,
             sni_candidates_generation: 0,
+            ech_borrow_tried: [false; 2],
             sni_index: 0,
             network: network_id_arc(),
             remember: remember && only_ip.is_none(),
@@ -695,11 +699,16 @@ impl RouteCursor {
                         // borrow happen at most once per symbol.
                         let borrow = ech == EchSource::Shared
                             && kind == EchSource::Own
+                            && !self.ech_borrow_tried[slot]
                             && !self
                                 .engine
                                 .ech_profile_disabled(&self.domain, EchSource::Shared);
                         let borrowed = if borrow {
-                            self.engine.resolver.borrowed_ech().await.ok()
+                            let outcome = self.engine.resolver.borrowed_ech().await.ok();
+                            // After the await: a cancelled race retries, and a
+                            // failed borrow is not repeated for every address.
+                            self.ech_borrow_tried[slot] = true;
+                            outcome
                         } else {
                             None
                         };
@@ -1000,7 +1009,12 @@ impl RouteCursor {
                     .note_sni_rejection(&plan.domain, plan.sni.clone()),
                 Retirement::Profile => {
                     if let Some(source) = plan.ech_source {
-                        self.engine.invalidate_ech(&plan.domain, source);
+                        // Only a server that rejects the offer proves the cached
+                        // bytes are stale. A certificate mismatch says the origin
+                        // cannot borrow, which is no evidence about the config.
+                        if reason == FailureReason::EchConfigRejected {
+                            self.engine.invalidate_ech(&plan.domain, source);
+                        }
                         self.engine.disable_ech_profile(&plan.domain, source);
                     }
                 }

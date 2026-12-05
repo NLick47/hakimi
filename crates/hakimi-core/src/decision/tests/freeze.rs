@@ -150,6 +150,16 @@ fn a_failed_attempt_only_touches_its_own_layer() {
                 ..NOTHING
             },
         ),
+        (
+            Ech,
+            Real,
+            Some(Shared),
+            FailureReason::EchConfigRejected,
+            Footprint {
+                profile_retired_shared: true,
+                ..NOTHING
+            },
+        ),
         (Ech, Real, Some(Shared), CertInvalid, NOTHING),
         (Ech, Real, Some(Shared), EchUnavailable, NOTHING),
         (Ech, Real, None, EchProfileMismatch, NOTHING),

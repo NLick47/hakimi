@@ -777,7 +777,7 @@ impl ConnectError {
             Self::TlsReset(_) => FailureReason::TlsReset,
             Self::CertInvalid { .. } => FailureReason::CertInvalid,
             Self::EchUnavailable(_) => FailureReason::EchUnavailable,
-            Self::EchRejected(_) => FailureReason::EchProfileMismatch,
+            Self::EchRejected(_) => FailureReason::EchConfigRejected,
             Self::Name(_) => FailureReason::TlsError,
             Self::Tls(_) => FailureReason::TlsError,
         }
@@ -925,10 +925,10 @@ mod tests {
         let error = ConnectError::from_rustls(rustls::Error::PeerIncompatible(
             PeerIncompatible::ServerRejectedEncryptedClientHello(None),
         ));
-        assert_eq!(error.reason(), FailureReason::EchProfileMismatch);
+        assert_eq!(error.reason(), FailureReason::EchConfigRejected);
         assert_eq!(
             error.reason_for("zh.wikipedia.org", TlsMode::Ech),
-            FailureReason::EchProfileMismatch
+            FailureReason::EchConfigRejected
         );
     }
 
