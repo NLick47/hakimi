@@ -535,6 +535,58 @@ use std::time::Duration;
         assert!(outcome.stale);
     }
 
+    /// Dropping the rejected config must send the next lookup back to DoH. The
+    /// stale fallback is gone too, so there is nothing left to replay.
+    #[tokio::test]
+    async fn a_dropped_shared_config_is_fetched_again_not_replayed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, cache, resolver) = resolver(dir.path());
+        config
+            .mutate(|config| {
+                config.doh.primary = "https://127.0.0.1:1/dns-query".into();
+                config.doh.fallback = config.doh.primary.clone();
+                config.doh.custom.clear();
+                Ok(())
+            })
+            .unwrap();
+
+        let ech_config = vec![0xfe, 0x0d, 0x00, 0x01, 0x00, 0x00];
+        cache.put_ech(CachedEch::from_record(
+            SHARED_ECH_DOMAIN.into(),
+            ech_config.clone(),
+            300,
+        ));
+        let served = resolver.ech_config("pixiv.net", true).await.unwrap();
+        assert_eq!(served.config, ech_config);
+        assert_eq!(served.kind, crate::config::EchSource::Shared);
+
+        cache.remove_ech(SHARED_ECH_DOMAIN);
+
+        assert!(
+            resolver.ech_config("pixiv.net", true).await.is_err(),
+            "with the entry dropped and DoH offline, the config must not be replayed"
+        );
+    }
+
+    /// `borrowed_ech` answers the shared record itself, even when the requesting
+    /// host has an own record: the kind is what a failure is blamed on.
+    #[tokio::test]
+    async fn borrowed_ech_reports_the_shared_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, cache, resolver) = resolver(dir.path());
+        let shared = vec![0xfe, 0x0d, 0, 1, 0xCC];
+        cache.put_ech(CachedEch::from_record(
+            SHARED_ECH_DOMAIN.into(),
+            shared.clone(),
+            300,
+        ));
+        cache.put_ech(CachedEch::from_record("own.test".into(), vec![0xFE, 0xAA], 300));
+
+        let outcome = resolver.borrowed_ech().await.unwrap();
+        assert_eq!(outcome.config, shared);
+        assert_eq!(outcome.kind, crate::config::EchSource::Shared);
+    }
+
     /// The endpoint order is the policy that keeps a blocked primary off the
     /// hot path. Two failures must not demote it (a single bad round trip is
     /// noise), the third cools it, a success restores it, and an expired

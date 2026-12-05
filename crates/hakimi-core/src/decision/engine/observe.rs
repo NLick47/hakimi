@@ -25,6 +25,10 @@ impl DecisionEngine {
     pub(in crate::decision) fn sni_rejected(&self, domain: &str, name: Option<&str>) -> bool {
         self.observations.sni_rejected(domain, name)
     }
+    /// Changes whenever any fake-SNI name is rejected or cleared.
+    pub(in crate::decision) fn sni_generation(&self) -> u64 {
+        self.observations.sni_generation()
+    }
     /// The shared profile borrows Cloudflare's public name, so a non-Cloudflare
     /// origin can never cover it: one verdict retires it for this domain.
     pub(in crate::decision) fn ech_profile_disabled(
@@ -42,6 +46,17 @@ impl DecisionEngine {
     }
     pub(in crate::decision) fn disable_ech_profile(&self, domain: &str, source: EchSource) {
         self.observations.disable_ech_profile(domain, source);
+    }
+    /// Drop the cached ECH config that just proved unusable, so the next
+    /// connection asks DoH again instead of replaying the same bytes. The
+    /// shared profile is one cache entry for every Cloudflare-fronted host, so
+    /// this heals them all at once.
+    pub(in crate::decision) fn invalidate_ech(&self, domain: &str, source: EchSource) {
+        let key = match source {
+            EchSource::Own => domain,
+            EchSource::Shared => crate::resolver::SHARED_ECH_DOMAIN,
+        };
+        self.cache.remove_ech(key);
     }
     /// Remember that `name` got a certificate that cannot cover `domain`.
     pub(in crate::decision) fn note_sni_rejection(&self, domain: &str, name: Option<String>) {

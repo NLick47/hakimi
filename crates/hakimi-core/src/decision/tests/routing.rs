@@ -396,6 +396,88 @@ async fn masked_attempts_do_not_mask_the_real_failure() {
         "the real-domain reset must stay the headline"
     );
 }
+
+/// A certificate verdict is a name-level answer: it must not replace "nothing
+/// answered" as the headline, or the operator debugs the wrong layer.
+#[tokio::test]
+async fn a_certificate_verdict_does_not_outrank_a_transport_failure() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec![
+        "203.0.113.21".parse().unwrap(),
+        "203.0.113.22".parse().unwrap(),
+    ]);
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group cursor"),
+    };
+
+    let first = cursor.next_plan().await.expect("a plan");
+    cursor.note_failure(&first, FailureReason::TcpTimeout, "silent".into(), None);
+    let second = cursor.next_plan().await.expect("a second plan");
+    cursor.note_failure(
+        &second,
+        FailureReason::CertInvalid,
+        "certificate does not cover the name".into(),
+        None,
+    );
+    assert!(cursor.next_plan().await.is_none());
+
+    let outcome = cursor.outcome().expect("a failure outcome");
+    assert_eq!(
+        outcome.diagnostics.error,
+        Some(FailureReason::TcpTimeout),
+        "a certificate verdict must not headline a timeout"
+    );
+}
+
+/// `verify = sni` proves the masked name, not the route through the real domain.
+/// The route is remembered; the name is deliberately not, because a cached name
+/// is reused under a different verify mode later.
+#[tokio::test]
+async fn a_sni_verified_success_remembers_the_route_but_not_the_name() {
+    let harness = harness(&["example.com"], RoutePolicy::auto());
+    harness
+        .config
+        .mutate(|config| {
+            let group = config
+                .groups
+                .iter_mut()
+                .find(|group| group.id == "test")
+                .expect("the harness group");
+            group.verify = crate::config::VerifyMode::Sni;
+            Ok(())
+        })
+        .unwrap();
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec!["203.0.113.31".parse().unwrap()]);
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group cursor"),
+    };
+    let plan = loop {
+        let plan = cursor.next_plan().await.expect("a plan");
+        if plan.mode == TlsMode::FakeSni {
+            break plan;
+        }
+    };
+    assert_eq!(plan.verify, crate::config::VerifyMode::Sni);
+    assert!(plan.is_verified());
+    cursor.note_success(Arc::new(plan), 30);
+
+    assert!(
+        harness.cache.last_good("example.com", 7).is_some(),
+        "the route itself is proven"
+    );
+    assert!(
+        harness
+            .cache
+            .sni("test", "example.com", &network_id())
+            .is_none(),
+        "a name proven under `verify = sni` must not be reused as the real route"
+    );
+}
 /// A forced-address diagnostic must not become the remembered route: it would
 /// pin real traffic (and the plan cache) to whichever IP the user just tested.
 #[tokio::test]
@@ -1813,6 +1895,53 @@ async fn a_shared_ech_profile_is_retired_for_the_domain() {
     }
 }
 
+/// Rejecting a profile is evidence that the cached bytes are unusable: dropping
+/// them makes the next connection ask DoH again instead of replaying the same
+/// config. The shared entry is one row for every Cloudflare-fronted host.
+#[tokio::test]
+async fn a_rejected_profile_drops_the_cached_config() {
+    let harness = harness(&["example.com"], RoutePolicy::auto());
+    *harness.remote.catalog.lock() = true;
+    let ip: IpAddr = "1.1.1.1".parse().unwrap();
+    *harness.remote.ips.lock() = Some(vec![ip]);
+    *harness.resolver.ech_config.lock() = Some(vec![0xfe, 0x0d, 0, 1]);
+    *harness.resolver.ech_kind.lock() = Some(crate::config::EchSource::Shared);
+    let shared = crate::resolver::SHARED_ECH_DOMAIN;
+    harness.cache.put_ech(crate::cache::CachedEch::from_record(
+        shared.to_string(),
+        vec![0xfe, 0x0d, 0, 1],
+        300,
+    ));
+    assert!(harness.cache.ech(shared, true).is_some());
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group cursor"),
+    };
+    loop {
+        let plan = cursor.next_plan().await.expect("a plan");
+        if plan.mode != TlsMode::Ech {
+            continue;
+        }
+        assert_eq!(plan.ech_source, Some(crate::config::EchSource::Shared));
+        cursor.note_failure(
+            &plan,
+            FailureReason::EchProfileMismatch,
+            "public name not covered".into(),
+            None,
+        );
+        break;
+    }
+
+    assert!(
+        harness.cache.ech(shared, false).is_none(),
+        "a config that just proved unusable must not stay cached"
+    );
+    assert!(harness
+        .engine
+        .ech_profile_disabled("example.com", crate::config::EchSource::Shared));
+}
+
 /// The headline must describe why nothing worked, not one optional variant.
 #[tokio::test]
 async fn a_retired_ech_profile_does_not_become_the_headline() {
@@ -2044,6 +2173,79 @@ async fn a_learned_direct_route_does_not_displace_a_configured_sni_attempt() {
     let first = cursor.next_plan().await.expect("a plan");
     assert_eq!(first.mode, TlsMode::FakeSni);
 }
+/// The fake-SNI ladder is filtered against the rejection table. Reusing it for
+/// the next address must not resurrect a name that was retired in between.
+#[tokio::test]
+async fn a_rejected_name_does_not_come_back_for_the_next_address() {
+    let harness = harness(
+        &["example.com"],
+        RoutePolicy::new(vec![RouteAttempt::Sni {
+            sni: vec!["a.test".into(), "b.test".into()],
+        }]),
+    );
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec!["1.1.1.1".parse().unwrap(), "2.2.2.2".parse().unwrap()]);
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group cursor"),
+    };
+    let first = cursor.next_plan().await.expect("a plan");
+    assert_eq!(first.ip, "1.1.1.1".parse::<IpAddr>().unwrap());
+    assert_eq!(first.sni.as_deref(), Some("a.test"));
+    cursor.note_failure(
+        &first,
+        FailureReason::CertInvalid,
+        "foreign cert".into(),
+        None,
+    );
+
+    let second = cursor.next_plan().await.expect("the next name");
+    assert_eq!(second.sni.as_deref(), Some("b.test"));
+    cursor.note_failure(&second, FailureReason::TlsReset, "reset".into(), None);
+
+    let third = cursor.next_plan().await.expect("the next address");
+    assert_eq!(third.ip, "2.2.2.2".parse::<IpAddr>().unwrap());
+    assert_eq!(
+        third.sni.as_deref(),
+        Some("b.test"),
+        "a retired name must not come back for another address"
+    );
+}
+
+/// The fake-SNI ladder is computed once per route attempt, so the same names
+/// are swept for every address of one discovery.
+#[tokio::test]
+async fn every_address_sweeps_the_same_name_list() {
+    let harness = harness(
+        &["example.com"],
+        RoutePolicy::new(vec![RouteAttempt::Sni {
+            sni: vec!["a.test".into(), "b.test".into()],
+        }]),
+    );
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec!["1.1.1.1".parse().unwrap(), "2.2.2.2".parse().unwrap()]);
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group cursor"),
+    };
+    let mut seen = Vec::new();
+    while let Some(plan) = cursor.next_plan().await {
+        seen.push((plan.ip, plan.sni.clone()));
+        cursor.note_failure(&plan, FailureReason::TlsReset, "reset".into(), None);
+    }
+    assert_eq!(
+        seen,
+        vec![
+            ("1.1.1.1".parse::<IpAddr>().unwrap(), Some("a.test".into())),
+            ("1.1.1.1".parse::<IpAddr>().unwrap(), Some("b.test".into())),
+            ("2.2.2.2".parse::<IpAddr>().unwrap(), Some("a.test".into())),
+            ("2.2.2.2".parse::<IpAddr>().unwrap(), Some("b.test".into())),
+        ]
+    );
+}
+
 /// A refused profile must only retire itself: own and shared are different records.
 #[tokio::test]
 async fn a_refused_own_profile_does_not_retire_the_shared_one() {
@@ -2107,6 +2309,100 @@ async fn a_retired_shared_profile_does_not_block_the_own_one() {
         .await
         .expect("the own profile must still be dialled");
     assert_eq!(plan.ech_source, Some(crate::config::EchSource::Own));
+}
+
+/// A `shared` route was answered by the domain's own record, and that record is
+/// the retired one. The borrowed profile is still worth one dial, and the plan
+/// must be blamed on the borrowed record, not on the one that was skipped.
+#[tokio::test]
+async fn a_retired_own_profile_still_borrows_for_a_shared_route() {
+    let harness = harness(&["example.com"], RoutePolicy::ech_shared());
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec!["1.1.1.1".parse().unwrap()]);
+    harness
+        .engine
+        .disable_ech_profile("example.com", crate::config::EchSource::Own);
+    *harness.resolver.ech_config.lock() = Some(vec![0xfe, 0x0d, 0, 1, 0xAA]);
+    *harness.resolver.ech_kind.lock() = Some(crate::config::EchSource::Own);
+    *harness.resolver.borrowed_config.lock() = Some(vec![0xfe, 0x0d, 0, 1, 0xBB]);
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group cursor"),
+    };
+    let plan = cursor
+        .next_plan()
+        .await
+        .expect("the borrowed profile must be dialled");
+    assert_eq!(plan.mode, TlsMode::Ech);
+    assert_eq!(plan.ech_source, Some(crate::config::EchSource::Shared));
+    assert_eq!(plan.ech_config, Some(vec![0xfe, 0x0d, 0, 1, 0xBB]));
+    assert_eq!(harness.resolver.borrowed_calls.load(Ordering::SeqCst), 1);
+}
+
+/// `ech: own` never borrows, however broken its own record is. The own profile
+/// can be retired *between* two plans of one discovery, which is the only way
+/// this branch is reached with an `own` request.
+#[tokio::test]
+async fn an_own_only_route_never_borrows() {
+    let harness = harness(
+        &["example.com"],
+        RoutePolicy::new(vec![RouteAttempt::Ech {
+            ech: crate::config::EchSource::Own,
+        }]),
+    );
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec!["1.1.1.1".parse().unwrap(), "2.2.2.2".parse().unwrap()]);
+    *harness.resolver.ech_config.lock() = Some(vec![0xfe, 0x0d, 0, 1, 0xAA]);
+    *harness.resolver.ech_kind.lock() = Some(crate::config::EchSource::Own);
+    *harness.resolver.borrowed_config.lock() = Some(vec![0xfe, 0x0d, 0, 1, 0xBB]);
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group cursor"),
+    };
+    let first = cursor
+        .next_plan()
+        .await
+        .expect("the own record is still alive");
+    assert_eq!(first.ech_source, Some(crate::config::EchSource::Own));
+
+    harness
+        .engine
+        .disable_ech_profile("example.com", crate::config::EchSource::Own);
+
+    assert!(
+        cursor.next_plan().await.is_none(),
+        "an own-only route must not fall back to the borrowed profile"
+    );
+    assert_eq!(harness.resolver.borrowed_calls.load(Ordering::SeqCst), 0);
+}
+
+/// When the borrowed profile is retired too, there is nothing left to dial and
+/// no lookup is spent on it.
+#[tokio::test]
+async fn a_shared_route_does_not_borrow_a_retired_profile() {
+    let harness = harness(&["example.com"], RoutePolicy::ech_shared());
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec!["1.1.1.1".parse().unwrap()]);
+    harness
+        .engine
+        .disable_ech_profile("example.com", crate::config::EchSource::Own);
+    harness
+        .engine
+        .disable_ech_profile("example.com", crate::config::EchSource::Shared);
+    *harness.resolver.ech_config.lock() = Some(vec![0xfe, 0x0d, 0, 1, 0xAA]);
+    *harness.resolver.ech_kind.lock() = Some(crate::config::EchSource::Own);
+    *harness.resolver.borrowed_config.lock() = Some(vec![0xfe, 0x0d, 0, 1, 0xBB]);
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group cursor"),
+    };
+    while let Some(plan) = cursor.next_plan().await {
+        assert_ne!(plan.mode, TlsMode::Ech, "both records are retired");
+    }
+    assert_eq!(harness.resolver.borrowed_calls.load(Ordering::SeqCst), 0);
 }
 
 /// An `own` request cannot be answered by another record, so a retired own

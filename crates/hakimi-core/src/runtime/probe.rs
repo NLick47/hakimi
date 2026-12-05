@@ -38,12 +38,7 @@ impl HakimiRuntime {
             .clone()
     }
     pub async fn probe_domain(&self, domain: &str) -> DomainDiagnostics {
-        self.engine
-            .decide_https_diagnostic(domain)
-            .await
-            .diagnostics
-            .as_ref()
-            .clone()
+        self.diagnose(domain).await
     }
     /// Probe every exact domain of every enabled group once, honouring the
     /// shared concurrency limit. Resolves when the whole sweep is done, so a

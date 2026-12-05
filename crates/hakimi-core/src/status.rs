@@ -407,7 +407,8 @@ impl StatusStore {
     /// shared records and sorts them; it does not rescan the whole map.
     pub fn domains_snapshot_with_counts(&self) -> (Vec<Arc<DomainDiagnostics>>, StatusCounts) {
         let data = self.data.read();
-        let values: Vec<Arc<DomainDiagnostics>> = data.domains.values().cloned().collect();
+        let mut values: Vec<Arc<DomainDiagnostics>> = data.domains.values().cloned().collect();
+        values.sort_by(|a, b| a.domain.cmp(&b.domain));
         (values, data.counts)
     }
 

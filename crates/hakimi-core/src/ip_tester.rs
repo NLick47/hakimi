@@ -920,6 +920,18 @@ impl From<io::Error> for ConnectError {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_rejected_ech_offer_blames_the_dialled_profile() {
+        let error = ConnectError::from_rustls(rustls::Error::PeerIncompatible(
+            PeerIncompatible::ServerRejectedEncryptedClientHello(None),
+        ));
+        assert_eq!(error.reason(), FailureReason::EchProfileMismatch);
+        assert_eq!(
+            error.reason_for("zh.wikipedia.org", TlsMode::Ech),
+            FailureReason::EchProfileMismatch
+        );
+    }
+
     fn cert_error(names: &[&str]) -> ConnectError {
         cert_error_expected(names, None)
     }

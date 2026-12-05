@@ -32,7 +32,7 @@ impl FailureGate {
         if *rx.borrow() {
             return;
         }
-        let _ = tokio::select! {
+        tokio::select! {
             _ = tokio::time::sleep_until(at) => (),
             _ = rx.changed() => (),
         };
@@ -62,7 +62,6 @@ impl Stagger {
     pub(crate) fn reset(&mut self) {
         self.first_start = None;
     }
-
 }
 
 #[cfg(test)]

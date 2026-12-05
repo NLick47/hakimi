@@ -3,8 +3,7 @@ use std::time::Instant;
 use anyhow::{bail, Result};
 
 use super::lookup::{
-    MIN_CACHE_TTL_SECS, STALE_REFRESH_BACKOFF, STALE_REFRESH_BACKOFF_MAX,
-    STALE_WHILE_REVALIDATE_SECS,
+    STALE_REFRESH_BACKOFF, STALE_REFRESH_BACKOFF_MAX, STALE_WHILE_REVALIDATE_SECS,
 };
 use super::Resolver;
 use crate::cache::CachedEch;
@@ -14,8 +13,7 @@ use crate::domain::normalize_hostname_cow;
 use crate::strategy::DohSource;
 use crate::util::now;
 
-pub(super) const SHARED_ECH_DOMAIN: &str = "cloudflare-ech.com";
-const SHARED_ECH_TTL_SECS: u32 = 30 * 60;
+pub(crate) const SHARED_ECH_DOMAIN: &str = "cloudflare-ech.com";
 
 #[derive(Debug, Clone)]
 pub struct EchOutcome {
@@ -159,15 +157,11 @@ impl Resolver {
                 // matching the documented policy.
                 live_failed |= !query.authoritative;
                 if let Some(ech) = query.answer.ech {
-                    self.cache.put_ech(CachedEch {
-                        domain: domain.to_string(),
-                        ech_config: ech.clone(),
-                        // Same floor as the address cache: a zero-TTL HTTPS
-                        // RR must not turn every handshake into a live race
-                        // (RFC 8767).
-                        ttl_secs: query.answer.ttl.max(MIN_CACHE_TTL_SECS),
-                        fetched_at: now(),
-                    });
+                    self.cache.put_ech(CachedEch::from_record(
+                        domain.to_string(),
+                        ech.clone(),
+                        query.answer.ttl,
+                    ));
                     return Ok(EchOutcome {
                         config: ech,
                         kind: EchSource::Own,
@@ -255,12 +249,11 @@ impl Resolver {
             Ok(query) => {
                 live_failed |= !query.authoritative;
                 if let Some(ech) = query.answer.ech {
-                    self.cache.put_ech(CachedEch {
-                        domain: SHARED_ECH_DOMAIN.to_string(),
-                        ech_config: ech.clone(),
-                        ttl_secs: query.answer.ttl.max(SHARED_ECH_TTL_SECS),
-                        fetched_at: now(),
-                    });
+                    self.cache.put_ech(CachedEch::from_record(
+                        SHARED_ECH_DOMAIN.to_string(),
+                        ech.clone(),
+                        query.answer.ttl,
+                    ));
                     tracing::info!(
                         endpoint = %query.endpoint,
                         "using shared Cloudflare ECH config"

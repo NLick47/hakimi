@@ -50,10 +50,6 @@ pub struct DecisionEngine {
     pub resolver: Arc<dyn IpResolver>,
     pub prober: Arc<dyn Prober>,
     pub status: Arc<StatusStore>,
-    /// Last successful route per authority. New pooled connections start here, so a
-    /// connection failure is the only event that triggers re-resolution.
-    /// Read on every new connection, written on every success. Keyed by
-    /// domain first so a lookup needs no formatted key.
     pub(super) observations: Observations,
     pub(super) plan_cache: parking_lot::RwLock<PlanCache>,
     /// Per (domain, IP) observations. Candidates are ordered by score, so a host picks the
@@ -64,18 +60,6 @@ pub struct DecisionEngine {
     /// a full-map sum there would put an O(cache size) scan under an exclusive
     /// lock on the success path.
     plan_cache_count: AtomicUsize,
-    /// Routes that produced an HTTP rejection. A 421 rejects the route of
-    /// every group; 403/451 do so only for groups that opt in (GitHub). Keyed
-    /// by `domain|mode`; entries expire after [`ROUTE_REJECTION_TTL`].
-    /// Individual IPs that returned an abuse/block page for a domain. Unlike
-    /// `route_rejections`, only the address is dropped; other IPs on the same
-    /// route mode may still work.
-    /// Fake-SNI names that answered with a certificate which cannot cover the
-    /// domain. This is the one failure that is a property of the *name*: the
-    /// same CDN edge serves the same foreign certificate on every address, so
-    /// redialling the name on the next cold connection only burns a handshake.
-    /// Keyed by domain (the cert has to cover that name), then by the name
-    /// (`None` is "no SNI"); entries expire after [`SNI_REJECTION_TTL`].
     /// The route that was last logged for a domain.
     ///
     /// The resolution line is by far the most frequent line in the log: a

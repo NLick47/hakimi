@@ -119,10 +119,16 @@ mod status_snapshot_tests {
         assert_eq!(value["counts"]["total"], 3);
 
         let full = runtime.status_provider.snapshot_json_full();
+        let domains: Vec<&str> = full["domains"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|record| record["domain"].as_str().unwrap())
+            .collect();
         assert_eq!(
-            full["domains"].as_array().unwrap().len(),
-            3,
-            "the export keeps every known domain"
+            domains,
+            vec!["a.test", "b.wild.test", "other.test"],
+            "the export keeps every known domain, sorted"
         );
 
         // The domain-set cache is keyed by the config revision: adding an

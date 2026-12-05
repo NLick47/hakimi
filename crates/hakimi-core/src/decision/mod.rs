@@ -7,10 +7,12 @@
 //! - [`score`]: per-IP quality scores
 //! - [`types`]: small internal candidate/DoH types
 //! - [`verdict`]: whether an address answered within one discovery
+//! - [`retire`]: what one failure retires, as an exhaustive table
 
 mod cursor;
 mod engine;
 mod plan;
+mod retire;
 mod score;
 mod state;
 mod types;
