@@ -1025,6 +1025,16 @@ impl HakimiRuntime {
         tracing::info!("hakimi resumed");
     }
 
+    /// Retire everything measured on the previous local path. New path-scoped
+    /// resources go here and in `runtime/tests.rs` (the checklist test).
+    pub fn on_network_change(&self) {
+        *self.status_provider.current_network.write() = crate::util::network_id();
+        self.engine.on_network_change();
+        self.upstream.retire_pools();
+        crate::proxy::clear_dns_cache();
+        self.warm_backoff.lock().clear();
+    }
+
     pub fn set_paused(self: &Arc<Self>, paused: bool) {
         if paused {
             self.pause();

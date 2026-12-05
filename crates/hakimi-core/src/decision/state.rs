@@ -67,6 +67,27 @@ fn retain_recent<V>(table: &mut HashMap<V, Instant>, ttl: Duration, now: Instant
     table.retain(|_, at| now.duration_since(*at) < ttl);
 }
 
+/// Expire, then evict the oldest entries until there is room.
+fn make_room<K: Eq + std::hash::Hash + Clone>(
+    by_key: &mut HashMap<K, Instant>,
+    ttl: Duration,
+    cap: usize,
+    now: Instant,
+) {
+    if by_key.len() < cap {
+        return;
+    }
+    retain_recent(by_key, ttl, now);
+    while by_key.len() >= cap {
+        let oldest = by_key
+            .iter()
+            .min_by_key(|(_, at)| **at)
+            .map(|(key, _)| key.clone());
+        let Some(key) = oldest else { break };
+        by_key.remove(&key);
+    }
+}
+
 impl Observations {
     // ---- routes ----------------------------------------------------------
 
@@ -133,19 +154,7 @@ impl Observations {
             rejected.retain(|_, by_ip| !by_ip.is_empty());
         }
         let by_ip = rejected.entry(domain.to_string()).or_default();
-        if by_ip.len() >= INNER_CAP {
-            // Expire first; if the whole table is still hot, drop the oldest
-            // observation instead of clearing every verdict at once.
-            retain_recent(by_ip, IP_REJECTION_TTL, now);
-        }
-        while by_ip.len() >= INNER_CAP {
-            let oldest = by_ip
-                .iter()
-                .min_by_key(|(_, at)| **at)
-                .map(|(ip, _)| *ip);
-            let Some(ip) = oldest else { break };
-            by_ip.remove(&ip);
-        }
+        make_room(by_ip, IP_REJECTION_TTL, INNER_CAP, now);
         by_ip.insert(ip, now);
     }
 
@@ -171,17 +180,7 @@ impl Observations {
             rejected.retain(|_, by_name| !by_name.is_empty());
         }
         let by_name = rejected.entry(domain.to_string()).or_default();
-        if by_name.len() >= INNER_CAP {
-            retain_recent(by_name, SNI_REJECTION_TTL, now);
-        }
-        while by_name.len() >= INNER_CAP {
-            let oldest = by_name
-                .iter()
-                .min_by_key(|(_, at)| **at)
-                .map(|(name, _)| name.clone());
-            let Some(name) = oldest else { break };
-            by_name.remove(&name);
-        }
+        make_room(by_name, SNI_REJECTION_TTL, INNER_CAP, now);
         by_name.insert(name.map(ToOwned::to_owned), now);
     }
 
@@ -211,16 +210,16 @@ impl Observations {
     /// origin can never cover it: one verdict retires it for this domain.
     pub(super) fn disable_ech_profile(&self, domain: &str, source: EchSource) {
         let mut off = self.ech_profile_off.write();
+        let now = Instant::now();
         if off.len() > CAP {
-            let now = Instant::now();
             for by_source in off.values_mut() {
-                by_source.retain(|_, at| now.duration_since(*at) < ECH_PROFILE_TTL);
+                retain_recent(by_source, ECH_PROFILE_TTL, now);
             }
             off.retain(|_, by_source| !by_source.is_empty());
         }
         off.entry(domain.to_string())
             .or_default()
-            .insert(source, Instant::now());
+            .insert(source, now);
     }
 
     // ---- post-timeout DoH escalation -------------------------------------
@@ -367,7 +366,10 @@ mod tests {
     fn a_single_domains_ip_rejections_stay_bounded() {
         let obs = Observations::default();
         for index in 0..(INNER_CAP * 2) {
-            obs.note_ip_rejection(domain(), IpAddr::from([10, 0, (index >> 8) as u8, index as u8]));
+            obs.note_ip_rejection(
+                domain(),
+                IpAddr::from([10, 0, (index >> 8) as u8, index as u8]),
+            );
         }
         assert!(
             obs.ip_rejections.read().get(domain()).unwrap().len() <= INNER_CAP,

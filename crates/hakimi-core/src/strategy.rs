@@ -148,6 +148,15 @@ pub enum FailureReason {
     Internal,
 }
 
+/// Which layer a failure blames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FailureClass {
+    Profile,
+    Route,
+    Transport,
+    Tls,
+}
+
 impl FailureReason {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -251,36 +260,43 @@ impl FailureReason {
         }
     }
 
-    /// Whether this failure condemns the address itself.
-    ///
-    /// TCP come-up is a property of the address, TLS success is a property of
-    /// the (address, SNI, ECH) triple. Only the first group justifies retiring
-    /// every other variant on the same IP: a `tls_reset` or `cert_invalid`
-    /// means the address answered, so another SNI may still work.
     pub fn is_ip_level(self) -> bool {
-        matches!(
-            self,
-            Self::TcpTimeout | Self::TcpUnreachable | Self::TcpRefused
-        )
-    }
-
-    /// A profile verdict describes one optional variant, so the aggregate reason prefers any other verdict.
-    pub fn is_profile_level(self) -> bool {
-        matches!(self, Self::EchProfileMismatch | Self::EchUnavailable)
+        self.class() == FailureClass::Transport
     }
 
     pub fn rank(self) -> u8 {
-        if self.is_ip_level()
-            || matches!(
-                self,
-                Self::TlsTimeout | Self::RaceDeadline | Self::TlsReset | Self::TlsError
-            )
-        {
-            3
-        } else if self.is_profile_level() {
-            1
-        } else {
-            2
+        match self.class() {
+            FailureClass::Profile => 1,
+            FailureClass::Route => 2,
+            FailureClass::Transport | FailureClass::Tls => 3,
+        }
+    }
+
+    /// The single classification every consumer derives from. Listing every
+    /// variant (no wildcard) makes a new failure a compile error until its layer
+    /// is decided.
+    pub(crate) fn class(self) -> FailureClass {
+        match self {
+            Self::EchProfileMismatch | Self::EchUnavailable => FailureClass::Profile,
+            Self::TcpTimeout | Self::TcpUnreachable | Self::TcpRefused => FailureClass::Transport,
+            Self::TlsTimeout | Self::TlsReset | Self::TlsError | Self::RaceDeadline => {
+                FailureClass::Tls
+            }
+            Self::DohFailed
+            | Self::DohFallback
+            | Self::RemoteCatalogUnavailable
+            | Self::RemoteIpRejected
+            | Self::CertInvalid
+            | Self::CertUnverifiable
+            | Self::CertIntercepted
+            | Self::SniRejected
+            | Self::CaUntrusted
+            | Self::ProxyNotApplied
+            | Self::QuicBypass
+            | Self::UnsupportedWithoutProxy
+            | Self::NoCandidate
+            | Self::ConfigInvalid
+            | Self::Internal => FailureClass::Route,
         }
     }
 }

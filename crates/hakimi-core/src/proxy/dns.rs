@@ -21,7 +21,8 @@ struct DnsCacheEntry {
 /// Resolver answers, keyed by host and then by port.
 ///
 /// Two levels so the lookup can borrow the host instead of allocating a
-/// lowercased copy of it on every call.
+/// lowercased copy of it on every call. The one accepted global; only
+/// `HakimiRuntime::on_network_change` clears it in production.
 fn dns_cache() -> &'static parking_lot::Mutex<HashMap<String, HashMap<u16, DnsCacheEntry>>> {
     static CACHE: std::sync::OnceLock<
         parking_lot::Mutex<HashMap<String, HashMap<u16, DnsCacheEntry>>>,
@@ -113,28 +114,28 @@ fn cached_addresses(host: &str, port: u16) -> Option<Arc<[SocketAddr]>> {
 mod tests {
     use super::*;
 
-        /// The cache stays bounded: the cap covers the entries of every host, not
-        /// the ports of one host.
-        #[test]
-        fn the_dns_cache_stays_bounded() {
-            let mut cache: HashMap<String, HashMap<u16, DnsCacheEntry>> = HashMap::new();
-            for index in 0..(DNS_CACHE_MAX + 64) {
-                cache
-                    .entry(format!("host{index}.invalid"))
-                    .or_default()
-                    .insert(
-                        443,
-                        DnsCacheEntry {
-                            addresses: Arc::from(Vec::<SocketAddr>::new()),
-                            fetched_at: Instant::now(),
-                        },
-                    );
-            }
-            prune_dns_cache(&mut cache);
-            let total: usize = cache.values().map(|ports| ports.len()).sum();
-            assert!(
-                total <= DNS_CACHE_MAX,
-                "the cache held {total} entries, the cap is {DNS_CACHE_MAX}"
-            );
+    /// The cache stays bounded: the cap covers the entries of every host, not
+    /// the ports of one host.
+    #[test]
+    fn the_dns_cache_stays_bounded() {
+        let mut cache: HashMap<String, HashMap<u16, DnsCacheEntry>> = HashMap::new();
+        for index in 0..(DNS_CACHE_MAX + 64) {
+            cache
+                .entry(format!("host{index}.invalid"))
+                .or_default()
+                .insert(
+                    443,
+                    DnsCacheEntry {
+                        addresses: Arc::from(Vec::<SocketAddr>::new()),
+                        fetched_at: Instant::now(),
+                    },
+                );
         }
+        prune_dns_cache(&mut cache);
+        let total: usize = cache.values().map(|ports| ports.len()).sum();
+        assert!(
+            total <= DNS_CACHE_MAX,
+            "the cache held {total} entries, the cap is {DNS_CACHE_MAX}"
+        );
+    }
 }
