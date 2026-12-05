@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use super::migrate::run_migrations;
 use super::{
-    is_builtin_group, AdvancedConfig, AppConfig, CatalogSources, DownloadConfig, DohConfig,
+    is_builtin_group, AdvancedConfig, AppConfig, CatalogSources, DohConfig, DownloadConfig,
     GroupConfig, ImageRelayRule, SCHEMA_VERSION,
 };
 use crate::util::now_rfc3339;
@@ -270,9 +270,11 @@ impl SiteBundle {
         if self.schema_version >= SCHEMA_VERSION {
             return (self.sites.clone(), self.network.clone());
         }
-        let mut config = AppConfig::default();
-        config.schema_version = self.schema_version;
-        config.groups = self.sites.clone();
+        let mut config = AppConfig {
+            schema_version: self.schema_version,
+            groups: self.sites.clone(),
+            ..AppConfig::default()
+        };
         if let Some(network) = &self.network {
             if let Some(doh) = &network.doh {
                 config.doh = doh.clone();
@@ -300,9 +302,7 @@ impl SiteBundle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{
-        DohEndpoint, DomainRule, ImageRelayRule, ProxyMode, RoutePolicy, VerifyMode,
-    };
+    use crate::config::{DohEndpoint, DomainRule, ImageRelayRule, ProxyMode, RoutePolicy};
     use crate::paths::Paths;
     use serde_json::json;
 
@@ -354,10 +354,7 @@ mod tests {
         let bundle = SiteBundle::export(&config_with_custom(), SiteScope::All, false);
         assert_eq!(custom_ids(&bundle), vec!["mine", "hidden-site"]);
         assert!(bundle.network.is_none());
-        assert!(bundle
-            .sites
-            .iter()
-            .all(|site| !is_builtin_group(&site.id)));
+        assert!(bundle.sites.iter().all(|site| !is_builtin_group(&site.id)));
     }
 
     #[test]
@@ -380,7 +377,11 @@ mod tests {
 
     #[test]
     fn selecting_one_site_excludes_the_others() {
-        let bundle = SiteBundle::export(&config_with_custom(), SiteScope::Ids(&["mine".to_string()]), false);
+        let bundle = SiteBundle::export(
+            &config_with_custom(),
+            SiteScope::Ids(&["mine".to_string()]),
+            false,
+        );
         assert_eq!(custom_ids(&bundle), vec!["mine"]);
     }
 
@@ -394,7 +395,13 @@ mod tests {
             .unwrap();
         assert!(text.contains("\"network\""));
         assert!(text.contains("\"advanced\""));
-        for local in ["\"proxy\"", "catalogVersion", "autoStart", "\"relay\"", "\"log\""] {
+        for local in [
+            "\"proxy\"",
+            "catalogVersion",
+            "autoStart",
+            "\"relay\"",
+            "\"log\"",
+        ] {
             assert!(!text.contains(local), "{local} leaked into the text");
         }
     }
@@ -420,7 +427,10 @@ mod tests {
         assert_eq!(summary.updated, 0);
         assert!(summary.network);
 
-        assert!(next.group("local-only").is_some(), "a local-only site must survive");
+        assert!(
+            next.group("local-only").is_some(),
+            "a local-only site must survive"
+        );
         assert!(next.group("mine").is_some());
         assert_eq!(next.proxy.port, 9443, "the proxy section stays local");
         assert!(
@@ -428,7 +438,10 @@ mod tests {
             "startup stays local even though the text was built from a config that had it on"
         );
         assert!(next.advanced.relay.enabled, "relay stays local");
-        assert_eq!(next.doh, source.doh, "network settings travel with the text");
+        assert_eq!(
+            next.doh, source.doh,
+            "network settings travel with the text"
+        );
         next.validate().unwrap();
     }
 
@@ -466,8 +479,7 @@ mod tests {
         source.advanced.download.min_size_bytes = 1024 * 1024;
         source.advanced.download.max_conns = 16;
         source.advanced.download.stall_timeout_secs = 10;
-        source.advanced.download.mirror_source =
-            "https://mirror.example/list.json".to_string();
+        source.advanced.download.mirror_source = "https://mirror.example/list.json".to_string();
         source.advanced.image_relays = vec![ImageRelayRule {
             id: "relay".to_string(),
             enabled: true,
@@ -488,7 +500,6 @@ mod tests {
             ],
             homepage: Some("https://custom.example/".to_string()),
             default_route: RoutePolicy::sni(vec!["front.example".to_string()]),
-            verify: VerifyMode::Sni,
             ..GroupConfig::default()
         };
         site.enabled = true;
@@ -509,10 +520,7 @@ mod tests {
         let text = SiteBundle::export(&source, SiteScope::All, true)
             .to_text()
             .unwrap();
-        let (next, summary) = SiteBundle::parse(&text)
-            .unwrap()
-            .apply(&local)
-            .unwrap();
+        let (next, summary) = SiteBundle::parse(&text).unwrap().apply(&local).unwrap();
         assert!(summary.network);
         assert_eq!(summary.added, 1);
 
@@ -540,16 +548,16 @@ mod tests {
 
         let mut local = AppConfig::default();
         local.groups.push(custom("mine", "old.example"));
-        let (next, summary) = SiteBundle::parse(&text)
-            .unwrap()
-            .apply(&local)
-            .unwrap();
+        let (next, summary) = SiteBundle::parse(&text).unwrap().apply(&local).unwrap();
         assert_eq!(summary.added, 0);
         assert_eq!(summary.updated, 1);
         let group = next.group("mine").unwrap();
         assert_eq!(group.domains[0].pattern, "new.example");
         assert_eq!(
-            next.groups.iter().filter(|group| group.id == "mine").count(),
+            next.groups
+                .iter()
+                .filter(|group| group.id == "mine")
+                .count(),
             1,
             "the upsert must not append a duplicate"
         );
@@ -639,7 +647,8 @@ mod tests {
 
     #[test]
     fn a_newer_text_version_is_rejected() {
-        let text = json!({"format": FORMAT, "version": FORMAT_VERSION + 1, "sites": []}).to_string();
+        let text =
+            json!({"format": FORMAT, "version": FORMAT_VERSION + 1, "sites": []}).to_string();
         let error = SiteBundle::parse(&text).unwrap_err();
         assert!(format!("{error:#}").contains("文本版本"), "{error:#}");
     }
@@ -754,10 +763,7 @@ mod tests {
             }
         })
         .to_string();
-        let (next, summary) = SiteBundle::parse(&text)
-            .unwrap()
-            .apply(&local)
-            .unwrap();
+        let (next, summary) = SiteBundle::parse(&text).unwrap().apply(&local).unwrap();
         assert!(summary.network);
         assert_eq!(next.doh.primary, "https://dns.example/doh");
         assert_eq!(next.catalogs, local.catalogs);
@@ -783,10 +789,7 @@ mod tests {
             "network": { "catalogs": { "ip": "https://catalog.example/ips.json" } }
         })
         .to_string();
-        let (next, summary) = SiteBundle::parse(&text)
-            .unwrap()
-            .apply(&local)
-            .unwrap();
+        let (next, summary) = SiteBundle::parse(&text).unwrap().apply(&local).unwrap();
         assert!(summary.network);
         assert_eq!(next.catalogs.ip, "https://catalog.example/ips.json");
         assert_eq!(next.doh, local.doh);
@@ -802,10 +805,7 @@ mod tests {
             "network": { "advanced": { "download": { "maxConns": 8 } } }
         })
         .to_string();
-        let (next, summary) = SiteBundle::parse(&text)
-            .unwrap()
-            .apply(&local)
-            .unwrap();
+        let (next, summary) = SiteBundle::parse(&text).unwrap().apply(&local).unwrap();
         assert!(summary.network);
         assert_eq!(next.advanced.download.max_conns, 8);
         assert_eq!(next.doh, local.doh);

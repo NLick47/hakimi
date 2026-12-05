@@ -49,7 +49,9 @@ fn inline_add_row(entry: &UserIpEntry, s: UiSignals, tx: Sender<Action>) -> Elem
     let host = entry.host.clone();
     let inline_ip = s.user_ip_inline_ip;
     let active_host = host.clone();
-    let active = s.user_ip_inline_host.map(move |current| current == &active_host);
+    let active = s
+        .user_ip_inline_host
+        .map(move |current| current == &active_host);
     let add_tx = tx.clone();
     let add_host = host.clone();
     let commit_tx = add_tx.clone();
@@ -84,22 +86,18 @@ fn inline_add_row(entry: &UserIpEntry, s: UiSignals, tx: Sender<Action>) -> Elem
                     }
                 }),
         )
-        .child(
-            action("添加", theme::ACCENT).on_click(move |_| {
-                let ip = inline_ip.get().trim().to_string();
-                if !ip.is_empty() {
-                    let _ = add_tx.send(Action::UserIpInlineAdd {
-                        host: add_host.clone(),
-                        ip,
-                    });
-                }
-            }),
-        )
-        .child(
-            action("取消", theme::TEXT_MUTED).on_click(move |_| {
-                let _ = cancel_tx.send(Action::UserIpInlineOpen(String::new()));
-            }),
-        )
+        .child(action("添加", theme::ACCENT).on_click(move |_| {
+            let ip = inline_ip.get().trim().to_string();
+            if !ip.is_empty() {
+                let _ = add_tx.send(Action::UserIpInlineAdd {
+                    host: add_host.clone(),
+                    ip,
+                });
+            }
+        }))
+        .child(action("取消", theme::TEXT_MUTED).on_click(move |_| {
+            let _ = cancel_tx.send(Action::UserIpInlineOpen(String::new()));
+        }))
 }
 
 fn entry_card(entry: UserIpEntry, s: UiSignals, tx: Sender<Action>) -> Element {
@@ -150,29 +148,27 @@ fn entry_card(entry: UserIpEntry, s: UiSignals, tx: Sender<Action>) -> Element {
                 ),
         );
     if short_warning {
-        head = head.child(Element::label(warning.clone()).font_size(10.5).fg(theme::WARN));
+        head = head.child(
+            Element::label(warning.clone())
+                .font_size(10.5)
+                .fg(theme::WARN),
+        );
     }
     head = head
-        .child(
-            action("＋ IP", theme::ACCENT).on_click(move |_| {
-                let _ = add_tx.send(Action::UserIpInlineOpen(add_host.clone()));
-            }),
-        )
-        .child(
-            action("测试", theme::TEXT_SECONDARY).on_click(move |_| {
-                let _ = test_tx.send(Action::UserIpProbeAll {
-                    host: test_host.clone(),
-                    ips: test_ips.clone(),
-                });
-            }),
-        )
-        .child(
-            action("编辑", theme::TEXT_SECONDARY).on_click(move |_| {
-                let _ = edit_action_tx.send(Action::UserIpEdit {
-                    host: edit_action_host.clone(),
-                });
-            }),
-        )
+        .child(action("＋ IP", theme::ACCENT).on_click(move |_| {
+            let _ = add_tx.send(Action::UserIpInlineOpen(add_host.clone()));
+        }))
+        .child(action("测试", theme::TEXT_SECONDARY).on_click(move |_| {
+            let _ = test_tx.send(Action::UserIpProbeAll {
+                host: test_host.clone(),
+                ips: test_ips.clone(),
+            });
+        }))
+        .child(action("编辑", theme::TEXT_SECONDARY).on_click(move |_| {
+            let _ = edit_action_tx.send(Action::UserIpEdit {
+                host: edit_action_host.clone(),
+            });
+        }))
         .child(
             action(
                 if entry.armed {
@@ -298,8 +294,22 @@ fn group_card(group: UserIpGroup, s: UiSignals, tx: Sender<Action>) -> Element {
     let site = group.site.clone();
     let domains = group.entries.len();
     let ips: usize = group.entries.iter().map(|entry| entry.ips.len()).sum();
+    let working = group.working;
+    let failed = group.failed;
+    let pending = group.pending;
+    let targets: Vec<(String, String)> = group
+        .entries
+        .iter()
+        .flat_map(|entry| {
+            entry
+                .ips
+                .iter()
+                .map(move |(ip, _)| (entry.host.clone(), ip.clone()))
+        })
+        .collect();
     let toggle_tx = tx.clone();
     let toggle_key = key.clone();
+    let probe_tx = tx.clone();
 
     let head = Element::row()
         .width_match()
@@ -337,7 +347,34 @@ fn group_card(group: UserIpGroup, s: UiSignals, tx: Sender<Action>) -> Element {
                 .font_size(11.5)
                 .fg(theme::TEXT_MUTED),
         )
-        .child(Element::flex_spacer());
+        .child(
+            Element::label(if pending > 0 {
+                format!("{pending} 测试中")
+            } else if working > 0 || failed > 0 {
+                format!("{working} 可用 · {failed} 失败")
+            } else {
+                "未测试".to_string()
+            })
+            .font_size(11.0)
+            .fg(if pending > 0 {
+                theme::ACCENT
+            } else if failed > 0 {
+                theme::DANGER
+            } else if working > 0 {
+                theme::OK
+            } else {
+                theme::TEXT_MUTED
+            }),
+        )
+        .child(Element::flex_spacer())
+        .child(
+            action("测试本组", theme::ACCENT)
+                .on_click(move |_| {
+                    let _ = probe_tx.send(Action::UserIpProbeGroup {
+                        targets: targets.clone(),
+                    });
+                }),
+        );
 
     let mut col = Element::col().width_match().child(head);
     if open {
@@ -354,6 +391,8 @@ fn section_header(s: UiSignals, tx: Sender<Action>) -> Element {
     let import_tx = tx.clone();
     let copy_tx = tx.clone();
     let add_tx = tx.clone();
+    let probe_all_tx = tx.clone();
+    let probe_progress = s.user_ip_probe_progress;
     let summary = s.user_ip_summary;
     let summary_visible = summary.map(|text| !text.is_empty());
     let toggle_tx = tx.clone();
@@ -361,6 +400,8 @@ fn section_header(s: UiSignals, tx: Sender<Action>) -> Element {
     let toggle_visible = toggle_all.map(|text| !text.is_empty());
     let hit = s.user_ips_hit;
     let hit_visible = hit.map(|text| !text.is_empty());
+    let progress = s.user_ip_probe_progress;
+    let progress_visible = progress.map(|text| !text.is_empty());
     let notice = s.user_ip_notice;
     let notice_visible = notice.map(|text| !text.is_empty());
     let notice_tone = s.user_ip_notice_tone;
@@ -399,13 +440,21 @@ fn section_header(s: UiSignals, tx: Sender<Action>) -> Element {
                 .spacing(8)
                 .cross(Align::Center)
                 .child(
-                    Element::text_input(search, "搜索域名")
+                    Element::text_input(search, "搜索域名 / 站点 / IP")
                         .weight(1.0)
                         .height(32)
                         .font_size(12.5)
                         .corner(6.0)
                         .on_commit(move |_| {
                             let _ = search_tx.send(Action::UserIpSearch(search.get()));
+                        }),
+                )
+                .child(
+                    pill_button("全部测试")
+                        .enabled_when(move || probe_progress.get().is_empty())
+                        .tooltip("并发测试全部手动 IP（最多 4 个同时）")
+                        .on_click(move |_| {
+                            let _ = probe_all_tx.send(Action::UserIpProbeAllGroups);
                         }),
                 )
                 .child(pill_button("导入").on_click(move |_| {
@@ -429,6 +478,12 @@ fn section_header(s: UiSignals, tx: Sender<Action>) -> Element {
                         .font_size(11.0)
                         .fg(theme::TEXT_MUTED)
                         .visible_signal(summary_visible),
+                )
+                .child(
+                    Element::label_signal(progress)
+                        .font_size(11.0)
+                        .fg(theme::ACCENT)
+                        .visible_signal(progress_visible),
                 )
                 .child(Element::flex_spacer())
                 .child(
@@ -502,7 +557,12 @@ pub fn section(s: UiSignals, tx: Sender<Action>) -> Element {
                 .text_align(Align::Center)
                 .visible_when(move || empty.get()),
         )
-        .child(Element::col().width_match().child(list).visible_signal(entries_present))
+        .child(
+            Element::col()
+                .width_match()
+                .child(list)
+                .visible_signal(entries_present),
+        )
 }
 
 fn quick_pick(s: UiSignals, tx: Sender<Action>) -> Element {

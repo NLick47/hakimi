@@ -125,7 +125,11 @@ pub async fn run(runtime: &HakimiRuntime, args: ConfigArgs, out: Output) -> Resu
                     "导入完成：新增 {} 个站点，覆盖 {} 个{}",
                     summary.added,
                     summary.updated,
-                    if summary.network { "，已替换网络设置" } else { "" }
+                    if summary.network {
+                        "，已替换网络设置"
+                    } else {
+                        ""
+                    }
                 );
             }
             control::note_live_instance(runtime).await;
@@ -340,7 +344,10 @@ mod tests {
         // An Option field is present in the canonical tree (as `null` or a
         // value), so setting it must not be mistaken for an unknown key.
         let mut base = serde_json::to_value(AppConfig::default()).unwrap();
-        merge(&mut base, json!({"catalogs": {"signaturePublicKey": "abc"}}));
+        merge(
+            &mut base,
+            json!({"catalogs": {"signaturePublicKey": "abc"}}),
+        );
         assert_eq!(check_unknown(&base), None);
     }
 
@@ -380,7 +387,10 @@ mod tests {
         // Arrays are replaced wholesale by `merge` and their element keys are
         // validated by serde, so `find_unknown` must not invent index keys.
         let mut base = serde_json::to_value(AppConfig::default()).unwrap();
-        merge(&mut base, json!({"groups": [{"id": "g", "name": "G", "domains": [], "enabled": true}]}));
+        merge(
+            &mut base,
+            json!({"groups": [{"id": "g", "name": "G", "domains": [], "enabled": true}]}),
+        );
         assert_eq!(check_unknown(&base), None);
     }
 
@@ -418,8 +428,10 @@ mod tests {
     }
 
     #[test]
-    fn verify_is_addressable_by_dotted_path() {
-        let mut root = serde_json::to_value(AppConfig::default()).unwrap();
+    fn the_verify_mode_is_addressable_by_dotted_path() {
+        // Verification is one mode per site, stored on the group.
+        let mut config = AppConfig::default();
+        let mut root = serde_json::to_value(&config).unwrap();
         assert_eq!(root["groups"][0]["verify"], "real");
         assign(&mut root, "groups.0.verify", json!("off")).unwrap();
         assert_eq!(root["groups"][0]["verify"], "off");

@@ -484,10 +484,7 @@ mod tests {
     #[test]
     fn cow_normalization_matches_the_previous_behaviour() {
         let long_label = "a".repeat(64);
-        let long_host = std::iter::repeat("a".repeat(63) + ".")
-            .take(4)
-            .collect::<String>()
-            + "com";
+        let long_host = ("a".repeat(63) + ".").repeat(4) + "com";
         let cases = [
             "",
             " ",

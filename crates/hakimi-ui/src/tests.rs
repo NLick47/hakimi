@@ -88,7 +88,7 @@ fn the_site_verify_mode_is_stored_on_the_group() {
 #[test]
 fn editing_a_site_keeps_its_verify_mode() {
     let mut config = AppConfig::default();
-    config.groups.push(GroupConfig {
+    let kept = GroupConfig {
         id: "kept".into(),
         name: "Kept".into(),
         domains: vec![DomainRule::new("a.example")],
@@ -97,7 +97,8 @@ fn editing_a_site_keeps_its_verify_mode() {
         default_route: RoutePolicy::auto(),
         verify: VerifyMode::Off,
         hidden: false,
-    });
+    };
+    config.groups.push(kept);
     let mut site = draft_with("kept", false, vec![row("a.example", 0)], 0);
     site.verify = 2;
     let group = build_group(&config, &site).unwrap();

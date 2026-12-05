@@ -970,7 +970,7 @@ fn transfer_row(s: UiSignals, tx: Sender<Action>) -> Element {
                 .child(
                     Element::label_signal(notice)
                         .font_size(10.5)
-                        .fg(theme::OK)
+                        .fg(theme::TEXT_SOFT)
                         .visible_signal(notice_present.map(|text| !text.is_empty()))
                         .truncate(Truncate::End),
                 ),

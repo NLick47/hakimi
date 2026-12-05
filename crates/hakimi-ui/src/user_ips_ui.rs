@@ -47,20 +47,40 @@ pub(crate) fn derive_entries(
                 None => {}
             }
         }
-        if !query.is_empty() && !host.host.to_lowercase().contains(&query) {
+        let matches_query = query.is_empty()
+            || host.host.to_lowercase().contains(&query)
+            || host
+                .site
+                .as_deref()
+                .is_some_and(|site| site.to_lowercase().contains(&query))
+            || host.ips.iter().any(|ip| ip.contains(&query));
+        if !matches_query {
             continue;
         }
         hits += 1;
+        let mut working_for_entry = 0;
+        let mut failed_for_entry = 0;
+        let mut pending_for_entry = 0;
+        let ips: Vec<(String, Option<UserIpProbe>)> = host
+            .ips
+            .iter()
+            .map(|ip| {
+                let probe = results.get(&(host.host.clone(), ip.clone())).cloned();
+                match probe.as_ref() {
+                    Some(p) if p.pending => pending_for_entry += 1,
+                    Some(p) if p.ok => working_for_entry += 1,
+                    Some(_) => failed_for_entry += 1,
+                    None => {}
+                }
+                (ip.clone(), probe)
+            })
+            .collect();
         entries.push(UserIpEntry {
             host: host.host.clone(),
-            ips: host
-                .ips
-                .iter()
-                .map(|ip| {
-                    let probe = results.get(&(host.host.clone(), ip.clone())).cloned();
-                    (ip.clone(), probe)
-                })
-                .collect(),
+            ips,
+            working: working_for_entry,
+            failed: failed_for_entry,
+            pending: pending_for_entry,
             armed_ips: armed_ips
                 .iter()
                 .filter(|(armed_host, _)| armed_host == &host.host)
@@ -80,6 +100,9 @@ pub(crate) fn derive_entries(
         let key = entry.site.clone().unwrap_or_default();
         if let Some(group) = groups.iter_mut().find(|group| group.key == key) {
             group.entries.push(entry.clone());
+            group.working += entry.working;
+            group.failed += entry.failed;
+            group.pending += entry.pending;
         } else {
             groups.push(UserIpGroup {
                 key: key.clone(),
@@ -88,7 +111,10 @@ pub(crate) fn derive_entries(
                 } else {
                     key.clone()
                 },
-                open: !collapsed.contains(&key),
+                open: !query.is_empty() || !collapsed.contains(&key),
+                working: entry.working,
+                failed: entry.failed,
+                pending: entry.pending,
                 entries: vec![entry.clone()],
             });
         }
@@ -175,7 +201,7 @@ mod tests {
                     ips: vec!["1.1.1.1".to_string()],
                     count: 1,
                     group: group.map(str::to_string),
-                    site: group.map(|_| "site".to_string()),
+                    site: group.map(str::to_string),
                     routed: *routed,
                     warn: None,
                 })
@@ -192,7 +218,14 @@ mod tests {
             ("b.example", None, false),
             ("c.example", Some("site"), true),
         ]);
-        let list = derive_entries(&view, "", &HashMap::new(), &HashSet::new(), &HashSet::new(), &HashSet::new());
+        let list = derive_entries(
+            &view,
+            "",
+            &HashMap::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+        );
         assert_eq!(list.host_count, 3);
         assert_eq!(list.ip_count, 3);
         assert_eq!(list.hits, 3);
@@ -218,7 +251,7 @@ mod tests {
     }
 
     #[test]
-    fn collapsed_sites_are_closed_but_still_searchable() {
+    fn collapsed_sites_are_closed_until_a_search_finds_them() {
         let view = view(&[
             ("a.example", Some("site"), true),
             ("b.example", Some("site"), true),
@@ -247,15 +280,46 @@ mod tests {
         );
         assert_eq!(list.entries.len(), 1);
         assert_eq!(list.groups[0].entries.len(), 1);
-        assert!(!list.groups[0].open);
+        assert!(
+            list.groups[0].open,
+            "searching a collapsed site should reveal its match"
+        );
     }
 
     #[test]
-    fn a_search_term_only_matches_domains_not_site_names() {
+    fn search_matches_site_names_and_ips() {
+        let view = view(&[
+            ("a.example", Some("github"), true),
+            ("b.example", Some("other"), true),
+        ]);
+        let by_site = derive_entries(
+            &view,
+            "GITHUB",
+            &HashMap::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        assert_eq!(by_site.hits, 1);
+        assert_eq!(by_site.entries[0].host, "a.example");
+
+        let by_ip = derive_entries(
+            &view,
+            "1.1.1.1",
+            &HashMap::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        assert_eq!(by_ip.hits, 2);
+    }
+
+    #[test]
+    fn a_search_term_only_matches_domains_sites_and_ips() {
         let view = view(&[("a.example", Some("site"), true)]);
         let list = derive_entries(
             &view,
-            "site",
+            "nomatch",
             &HashMap::new(),
             &HashSet::new(),
             &HashSet::new(),
@@ -311,7 +375,14 @@ mod tests {
         let view = view(&[("a.example", None, false), ("b.example", None, false)]);
         let mut armed = HashSet::new();
         armed.insert(("a.example".to_string(), "1.1.1.1".to_string()));
-        let list = derive_entries(&view, "", &HashMap::new(), &HashSet::new(), &armed, &HashSet::new());
+        let list = derive_entries(
+            &view,
+            "",
+            &HashMap::new(),
+            &HashSet::new(),
+            &armed,
+            &HashSet::new(),
+        );
         assert!(list.entries[0].armed_ips.contains("1.1.1.1"));
         assert!(list.entries[1].armed_ips.is_empty());
     }

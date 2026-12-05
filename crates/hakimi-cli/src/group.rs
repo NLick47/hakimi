@@ -1,8 +1,7 @@
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
 use hakimi_core::config::{
-    validate_group_id, DomainRule, EchSource, GroupConfig, RouteAttempt, RoutePolicy,
-    VerifyMode,
+    validate_group_id, DomainRule, EchSource, GroupConfig, RouteAttempt, RoutePolicy, VerifyMode,
 };
 use hakimi_core::runtime::HakimiRuntime;
 
@@ -238,8 +237,8 @@ fn route_label(policy: &RoutePolicy) -> String {
                 EchSource::Own => "ech:own".to_string(),
                 EchSource::Shared => "ech:shared".to_string(),
             },
-            RouteAttempt::Sni { sni } if sni.is_empty() => "sni".to_string(),
-            RouteAttempt::Sni { sni } => format!("sni({})", sni.join(",")),
+            RouteAttempt::Sni { sni, .. } if sni.is_empty() => "sni".to_string(),
+            RouteAttempt::Sni { sni, .. } => format!("sni({})", sni.join(",")),
         })
         .collect::<Vec<_>>()
         .join(">")

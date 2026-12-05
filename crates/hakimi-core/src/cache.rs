@@ -748,7 +748,7 @@ impl CacheManager {
             .filter(|(_, entry)| within_age(now, entry.saved_at, MAX_LAST_GOOD_AGE_DAYS))
             .map(|(domain, entry)| (entry.saved_at, domain.clone()))
             .collect();
-        hosts.sort_by(|a, b| b.0.cmp(&a.0));
+        hosts.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
         hosts.into_iter().map(|(_, host)| host).collect()
     }
 

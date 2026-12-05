@@ -1737,8 +1737,7 @@ mod tests {
         let path = target
             .upstream_uri
             .as_ref()
-            .map(|uri| uri.path_and_query().map(|value| value.as_str().to_string()))
-            .flatten()
+            .and_then(|uri| uri.path_and_query().map(|value| value.as_str().to_string()))
             .or_else(|| {
                 target
                     .path_and_query

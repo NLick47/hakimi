@@ -12,6 +12,7 @@ mod cursor;
 mod engine;
 mod plan;
 mod score;
+mod state;
 mod types;
 mod verdict;
 
@@ -21,4 +22,4 @@ mod tests;
 pub use cursor::{Route, RouteCursor};
 pub use engine::DecisionEngine;
 pub use plan::{ConnectPlan, DecisionOutcome, Prober};
-pub(crate) use verdict::{AddressVerdicts, Admission};
+pub(crate) use verdict::{cert_belongs_to_origin, AddressVerdicts, Admission};

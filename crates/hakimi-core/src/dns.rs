@@ -292,10 +292,8 @@ fn read_https(bytes: &[u8], start: usize, end: usize) -> Result<HttpsRecord> {
                 }
                 record.port = Some(u16::from_be_bytes([value[0], value[1]]));
             }
-            5 => {
-                if !value.is_empty() {
-                    record.ech = Some(value.to_vec());
-                }
+            5 if !value.is_empty() => {
+                record.ech = Some(value.to_vec());
             }
             // 4 (ipv4hint) and 6 (ipv6hint) carry addresses nothing consumes.
             // They fall through so an unused param can never fail the record

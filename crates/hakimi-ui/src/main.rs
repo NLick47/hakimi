@@ -605,8 +605,8 @@ struct SiteDraft {
 
 fn domain_sni_hosts(route: &RoutePolicy) -> Option<Vec<String>> {
     match route.attempts.as_slice() {
-        [RouteAttempt::Sni { sni }] => Some(sni.clone()),
-        [RouteAttempt::Sni { sni }, RouteAttempt::Direct] => Some(sni.clone()),
+        [RouteAttempt::Sni { sni, .. }] => Some(sni.clone()),
+        [RouteAttempt::Sni { sni, .. }, RouteAttempt::Direct] => Some(sni.clone()),
         _ => None,
     }
 }
@@ -756,6 +756,7 @@ thread_local! {
     /// from the same source.
     static USER_IPS_SEARCH: RefCell<String> = const { RefCell::new(String::new()) };
     static USER_IP_NOTICE_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static TRANSFER_NOTICE_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
 struct RefreshCache {
@@ -953,10 +954,79 @@ fn pending_user_ip_probe() -> model::UserIpProbe {
     }
 }
 
+fn spawn_user_ip_batch(ui: &Ui, tx: &Sender<Action>, targets: Vec<(String, String)>) {
+    let total = targets.len();
+    if total == 0 || ui.ctx.user_ip_bulk_active.get() {
+        return;
+    }
+    ui.ctx.user_ip_bulk_active.set(true);
+    let mut results = ui.ctx.user_ip_results.borrow_mut();
+    for (host, ip) in &targets {
+        results.insert((host.clone(), ip.clone()), pending_user_ip_probe());
+    }
+    drop(results);
+
+    let running = ui.ctx.user_ip_bulk_pending.get() + total;
+    ui.ctx.user_ip_bulk_pending.set(running);
+    ui.ctx
+        .user_ip_bulk_total
+        .set(ui.ctx.user_ip_bulk_total.get() + total);
+    ui.refresh();
+
+    let runtime = ui.ctx.runtime.clone();
+    let spawner = ui.ctx.spawner.clone();
+    let gate = Arc::new(tokio::sync::Semaphore::new(4));
+    let tx = tx.clone();
+    spawner.spawn(async move {
+        let mut tasks = Vec::with_capacity(targets.len());
+        for (host, ip) in targets {
+            let gate = gate.clone();
+            let runtime = runtime.clone();
+            let tx = tx.clone();
+            tasks.push(tokio::spawn(async move {
+                let _permit = gate.acquire_owned().await;
+                let verdict = match ip.parse::<std::net::IpAddr>() {
+                    Ok(parsed) => {
+                        let probe = runtime.probe_user_ip(&host, parsed).await;
+                        model::UserIpProbe {
+                            pending: false,
+                            ok: probe["ok"].as_bool().unwrap_or(false),
+                            latency_ms: probe["latencyMs"].as_u64(),
+                            reason: probe["reason"].as_str().map(str::to_string),
+                            strategy: probe["strategy"].as_str().map(str::to_string),
+                        }
+                    }
+                    Err(_) => model::UserIpProbe {
+                        pending: false,
+                        ok: false,
+                        latency_ms: None,
+                        reason: Some("invalid_ip".to_string()),
+                        strategy: None,
+                    },
+                };
+                let _ = tx.send(Action::UserIpProbeResult {
+                    host,
+                    ip,
+                    probe: verdict,
+                    bulk: true,
+                });
+            }));
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+    });
+}
+
 fn set_user_ip_notice(s: &app_state::UiSignals, text: impl Into<String>, tone: i32) {
     s.user_ip_notice.set(text.into());
     s.user_ip_notice_tone.set(tone);
     USER_IP_NOTICE_AT.with(|cell| cell.set(Some(Instant::now())));
+}
+
+fn set_transfer_notice(s: &app_state::UiSignals, text: impl Into<String>) {
+    s.cfg_transfer.set(text.into());
+    TRANSFER_NOTICE_AT.with(|cell| cell.set(Some(Instant::now())));
 }
 
 fn load_user_ip_draft(runtime: &HakimiRuntime, s: &app_state::UiSignals, host: &str) {
@@ -1197,6 +1267,28 @@ fn refresh_snapshot(ctx: &AppContext, include_user_ips: bool) -> app_state::UiSn
     } else {
         String::new()
     };
+    let user_ip_probe_progress = if include_user_ips {
+        let pending = ctx.user_ip_bulk_pending.get();
+        let total = ctx.user_ip_bulk_total.get();
+        if pending == 0 {
+            ctx.user_ip_bulk_active.set(false);
+            ctx.user_ip_bulk_total.set(0);
+            String::new()
+        } else {
+            let results = ctx.user_ip_results.borrow();
+            let working = results
+                .values()
+                .filter(|probe| !probe.pending && probe.ok)
+                .count();
+            let failed = results
+                .values()
+                .filter(|probe| !probe.pending && !probe.ok)
+                .count();
+            format!("测试中 {pending}/{total} · 可用 {working} · 失败 {failed}")
+        }
+    } else {
+        String::new()
+    };
     let user_ip_domains = if include_user_ips {
         existing_domains(runtime)
     } else {
@@ -1221,6 +1313,7 @@ fn refresh_snapshot(ctx: &AppContext, include_user_ips: bool) -> app_state::UiSn
         user_ip_groups,
         user_ip_empty,
         user_ip_summary,
+        user_ip_probe_progress,
         user_ip_toggle_all,
         user_ips_hit,
         user_ip_domains,
@@ -1241,14 +1334,6 @@ fn custom_site_ids(runtime: &HakimiRuntime) -> Vec<String> {
 }
 
 fn transfer_notice(summary: &hakimi_core::config::transfer::ImportSummary) -> String {
-    let total = summary.added + summary.updated;
-    if total == 0 {
-        return if summary.network {
-            "✓ 已替换网络设置".to_string()
-        } else {
-            "✓ 已导入".to_string()
-        };
-    }
     let mut details = Vec::new();
     if summary.added > 0 {
         details.push(format!("新增 {}", summary.added));
@@ -1256,19 +1341,13 @@ fn transfer_notice(summary: &hakimi_core::config::transfer::ImportSummary) -> St
     if summary.updated > 0 {
         details.push(format!("覆盖 {}", summary.updated));
     }
-    let detail = if details.is_empty() {
-        String::new()
-    } else {
-        format!("（{}）", details.join("、"))
-    };
-    format!(
-        "✓ 已导入 {total} 个站点{detail}{}",
-        if summary.network {
-            "，已替换网络设置"
-        } else {
-            ""
-        }
-    )
+    if summary.network {
+        details.push("已替换网络设置".to_string());
+    }
+    if details.is_empty() {
+        return "导入完成，没有变化".to_string();
+    }
+    format!("导入完成 · {}", details.join("、"))
 }
 
 /// The application: owns the signals and handles every Action on the UI thread.
@@ -1384,6 +1463,7 @@ impl Ui {
         }
         set_str(s.user_ip_empty, snap.user_ip_empty);
         set_str(s.user_ip_summary, snap.user_ip_summary);
+        set_str(s.user_ip_probe_progress, snap.user_ip_probe_progress);
         set_str(s.user_ip_toggle_all, snap.user_ip_toggle_all);
         set_str(s.user_ips_hit, snap.user_ips_hit);
         if s.user_ip_domains.get() != snap.user_ip_domains {
@@ -1482,6 +1562,16 @@ impl Ui {
                 s.user_ip_notice.set(String::new());
                 s.user_ip_notice_tone.set(0);
                 USER_IP_NOTICE_AT.with(|cell| cell.set(None));
+            }
+        }
+        if !s.cfg_transfer.get().is_empty() {
+            let expired = TRANSFER_NOTICE_AT.with(|cell| {
+                cell.get()
+                    .map_or(true, |at| at.elapsed() >= Duration::from_secs(4))
+            });
+            if expired {
+                s.cfg_transfer.set(String::new());
+                TRANSFER_NOTICE_AT.with(|cell| cell.set(None));
             }
         }
         let include_user_ips = s.window_open.get()
@@ -2460,6 +2550,7 @@ impl Ui {
                         host,
                         ip,
                         probe: verdict,
+                        bulk: false,
                     });
                 });
             }
@@ -2478,7 +2569,33 @@ impl Ui {
                     });
                 }
             }
-            Action::UserIpProbeResult { host, ip, probe } => {
+            Action::UserIpProbeAllGroups => {
+                let targets: Vec<(String, String)> = runtime
+                    .config()
+                    .snapshot()
+                    .user_ips
+                    .iter()
+                    .flat_map(|(host, ips)| {
+                        ips.iter().map(move |ip| (host.clone(), ip.to_string()))
+                    })
+                    .collect();
+                spawn_user_ip_batch(self, &tx, targets);
+            }
+            Action::UserIpProbeGroup { targets, .. } => {
+                spawn_user_ip_batch(self, &tx, targets);
+            }
+            Action::UserIpProbeResult {
+                host,
+                ip,
+                probe,
+                bulk,
+            } => {
+                if bulk {
+                    let pending = self.ctx.user_ip_bulk_pending.get();
+                    if pending > 0 {
+                        self.ctx.user_ip_bulk_pending.set(pending - 1);
+                    }
+                }
                 let draft_host = model::normalize_domain_host(&s.user_ip_add_host.get()).ok();
                 let mut draft = s.user_ip_draft_results.get();
                 let saved = runtime
@@ -2490,6 +2607,9 @@ impl Ui {
                 let draft_has = draft_host.as_deref() == Some(host.as_str())
                     && draft.iter().any(|(draft_ip, _)| *draft_ip == ip);
                 if !saved && !draft_has {
+                    if bulk {
+                        self.refresh();
+                    }
                     return;
                 }
                 self.ctx
@@ -2690,6 +2810,7 @@ impl Ui {
                 s.transfer_mode.set(1);
             }
             Action::OpenTransferImport => {
+                s.transfer_input.set(String::new());
                 s.transfer_error.set(String::new());
                 s.transfer_mode.set(2);
             }
@@ -2739,7 +2860,7 @@ impl Ui {
                             "site text imported"
                         );
                         s.transfer_mode.set(0);
-                        s.cfg_transfer.set(transfer_notice(&summary));
+                        set_transfer_notice(s, transfer_notice(&summary));
                         if summary.network {
                             // A new catalog source must be fetched now, not on
                             // the next launch.
@@ -2786,15 +2907,13 @@ impl Ui {
                 ctx.clipboard_set(&text);
                 self.signals.transfer_mode.set(0);
                 let notice = if ids.is_empty() {
-                    "✓ 已复制网络设置到剪贴板".to_string()
+                    "网络设置已复制".to_string()
+                } else if network {
+                    format!("已复制 {} 项 · 含网络设置", ids.len())
                 } else {
-                    format!(
-                        "✓ 已复制 {} 个站点到剪贴板{}",
-                        ids.len(),
-                        if network { "（含网络设置）" } else { "" }
-                    )
+                    format!("已复制 {} 项", ids.len())
                 };
-                self.signals.cfg_transfer.set(notice);
+                set_transfer_notice(&self.signals, notice);
             }
             Err(error) => self.signals.transfer_error.set(format!("{error:#}")),
         }
@@ -3213,6 +3332,9 @@ fn main() -> Result<()> {
         expanded: RefCell::new(expanded),
         sweep: sweep.clone(),
         user_ip_results: RefCell::new(HashMap::new()),
+        user_ip_bulk_pending: std::cell::Cell::new(0),
+        user_ip_bulk_total: std::cell::Cell::new(0),
+        user_ip_bulk_active: std::cell::Cell::new(false),
         user_ip_collapsed: RefCell::new(HashSet::new()),
         user_ip_delete_armed: RefCell::new(HashSet::new()),
         user_ip_delete_ip_armed: RefCell::new(HashSet::new()),
@@ -3252,8 +3374,6 @@ fn main() -> Result<()> {
             .settings_section
             .set(app_state::SECTION_MANUAL_IPS);
         ui.signals.user_ip_import_open.set(true);
-        let text = ui.ctx.runtime.export_user_ips_text();
-        ui.signals.user_ip_import_text.set(text);
     }
 
     // Install signal values that never come from the refresh path.
@@ -3294,7 +3414,8 @@ fn main() -> Result<()> {
     }
     let handler_ui = ui.clone();
     let tx = app.channel::<Action>(move |_ctx, action| {
-        // Clipboard access needs the dispatch context.
+        // Clipboard writes need the dispatch context; imports stay empty until
+        // the user pastes into the field themselves.
         match &action {
             Action::TransferCopy => {
                 handler_ui.copy_transfer(_ctx);
@@ -3304,12 +3425,6 @@ fn main() -> Result<()> {
             Action::UserIpCopyAll => {
                 handler_ui.copy_user_ips(_ctx);
                 return;
-            }
-            Action::OpenTransferImport => {
-                handler_ui
-                    .signals
-                    .transfer_input
-                    .set(_ctx.clipboard_get().unwrap_or_default());
             }
             _ => {}
         }

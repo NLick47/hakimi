@@ -31,6 +31,11 @@ impl IpGate {
                 None
             }
             Admission::Retired => {
+                tracing::debug!(
+                    ip = %plan.ip,
+                    mode = %plan.mode,
+                    "address retired in this race; variant not dialled"
+                );
                 self.discarded += 1;
                 None
             }
@@ -91,6 +96,7 @@ mod tests {
             sni: Some(sni.into()),
             verify: Default::default(),
             ech_config: None,
+            ech_source: None,
             tls: true,
             source: IpSource::Remote,
             rule_index: None,

@@ -176,6 +176,8 @@ class MainActivity : Activity(), Host {
     private var importingSitesNow = false
     private var autoStartPending = false
 
+    private var autoStartUserInitiated = false
+
     /** The launch-time resume runs once per Activity, not on every onResume. */
     private var autoStartAttempted = false
 
@@ -242,10 +244,18 @@ class MainActivity : Activity(), Host {
             stopAcceleration()
             return
         }
-        autoStartPending = intent?.getBooleanExtra("start", false) == true
+        val tileStart = intent?.getBooleanExtra("tile_start", false) == true
+        if (tileStart) intent.removeExtra("tile_start")
+        autoStartPending = intent?.getBooleanExtra("start", false) == true || tileStart
+        if (tileStart) autoStartUserInitiated = true
         val url = intent?.getStringExtra("url")
         if (!url.isNullOrEmpty()) {
             handler.postDelayed({ openUrl(url) }, 1200L)
+        }
+        if (tileStart && resumed) {
+            syncCaTrust {
+                if (resumed) maybeAutoStart()
+            }
         }
     }
 
@@ -369,12 +379,14 @@ class MainActivity : Activity(), Host {
 
     /** Starts whatever [Prefs.desired] says should be running, CA permitting. */
     private fun resumeDesired() {
+        val userInitiated = autoStartUserInitiated
+        autoStartUserInitiated = false
         if (!userCaTrusted) {
             startAfterCaInstall = true
             openCaSetup()
             return
         }
-        startAcceleration()
+        startAcceleration(userInitiated)
     }
 
     // -- polling -------------------------------------------------------------

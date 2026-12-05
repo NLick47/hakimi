@@ -3,7 +3,6 @@ use crate::dns::{ResolvedAnswer, TYPE_HTTPS};
 use super::endpoints::{read_limited_body, MAX_DOH_CLIENTS};
 use super::ech::SHARED_ECH_DOMAIN;
 use super::lookup::{any_family_expired, STALE_WHILE_REVALIDATE_SECS};
-use std::net::SocketAddr;
 use std::time::Duration;
     use super::*;
 
@@ -508,26 +507,6 @@ use std::time::Duration;
             })
             .unwrap();
 
-        // `shared_cloudflare_ech` tries AliDNS directly after the configured
-        // endpoints. Pin that client to a closed local port so the test never
-        // depends on the real network.
-        let timeout = Duration::from_secs(config.snapshot().catalogs.timeout_secs.max(1));
-        let key = format!("https://dns.alidns.com/dns-query||{}", timeout.as_secs());
-        let alidns = reqwest::Client::builder()
-            .no_proxy()
-            .https_only(true)
-            .resolve("dns.alidns.com", SocketAddr::from(([127, 0, 0, 1], 1)))
-            .build()
-            .unwrap();
-        resolver.clients.write().insert(
-            key,
-            CachedDohClient {
-                client: alidns,
-                source: DohSource::Custom,
-                created_at: Instant::now(),
-            },
-        );
-
         let ech_config = vec![0xfe, 0x0d, 0x00, 0x01, 0x00, 0x00];
         cache.put_ech(CachedEch {
             domain: SHARED_ECH_DOMAIN.into(),
@@ -646,4 +625,294 @@ use std::time::Duration;
             resolver.stale_ech("example.test").is_none(),
             "authoritative NODATA must suppress stale ECH"
         );
+    }
+
+    /// The host's own NODATA record says nothing about the borrowed profile,
+    /// whose record lives on `cloudflare-ech.com`. An explicit `ech: shared`
+    /// request must still reach it.
+    #[tokio::test]
+    async fn an_explicit_shared_request_survives_the_hosts_own_nodata() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, cache, resolver) = resolver(dir.path());
+        cache.put_doh_negative("pixiv.test", TYPE_HTTPS, 300, true);
+        assert!(
+            cache.doh_negative_authoritative("pixiv.test", TYPE_HTTPS),
+            "the fixture must look like an authoritative NODATA"
+        );
+
+        let shared = vec![0xfe, 0x0d, 0x00, 0x01, 0x00, 0x00];
+        cache.put_ech(CachedEch {
+            domain: SHARED_ECH_DOMAIN.into(),
+            ech_config: shared.clone(),
+            ttl_secs: 600,
+            fetched_at: now(),
+        });
+
+        let outcome = resolver
+            .ech_config("pixiv.test", true)
+            .await
+            .expect("the shared profile must still be resolved");
+        assert_eq!(outcome.config, shared);
+
+        // Without the fallback allowed, the NODATA is still the answer.
+        assert!(
+            resolver.ech_config("pixiv.test", false).await.is_err(),
+            "an own-only request must not borrow the shared profile"
+        );
+    }
+
+    /// The ECH ladder, every state, installed from the cache so no case needs the network.
+    #[tokio::test]
+    async fn ech_ladder_matrix() {
+        let shared_bytes = vec![0xfe, 0x0d, 0, 1, 0xAA];
+        let own_bytes = vec![0xfe, 0x0d, 0, 1, 0xBB];
+
+        let dir = tempfile::tempdir().unwrap();
+        let (_, cache, ech) = resolver(dir.path());
+        cache.put_ech(CachedEch {
+            domain: "own.test".into(),
+            ech_config: own_bytes.clone(),
+            ttl_secs: 300,
+            fetched_at: now(),
+        });
+        cache.put_ech(CachedEch {
+            domain: SHARED_ECH_DOMAIN.into(),
+            ech_config: shared_bytes.clone(),
+            ttl_secs: 300,
+            fetched_at: now(),
+        });
+        assert_eq!(ech.ech_config("own.test", true).await.unwrap().config, own_bytes);
+        assert_eq!(ech.ech_config("own.test", false).await.unwrap().config, own_bytes);
+        assert_eq!(
+            ech.ech_config("plain.test", true).await.unwrap().config,
+            shared_bytes
+        );
+        assert!(ech.ech_config("plain.test", false).await.is_err());
+
+        cache.put_doh_negative("gone.test", TYPE_HTTPS, 300, true);
+        assert_eq!(
+            ech.ech_config("gone.test", true).await.unwrap().config,
+            shared_bytes
+        );
+        assert!(ech.ech_config("gone.test", false).await.is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let (_, cache2, ech2) = resolver(dir.path());
+        cache2.put_ech(CachedEch {
+            domain: "stale.test".into(),
+            ech_config: own_bytes.clone(),
+            ttl_secs: 60,
+            fetched_at: now() - chrono::Duration::seconds(61),
+        });
+        let stale = ech2.ech_config("stale.test", true).await.unwrap();
+        assert_eq!(stale.config, own_bytes);
+        assert!(stale.stale);
+    }
+
+    /// `ech: shared` may resolve the host's own record; the outcome must say so,
+    /// otherwise a failure is blamed on a profile that was never dialled.
+    #[tokio::test]
+    async fn the_outcome_reports_which_record_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, cache, ech) = resolver(dir.path());
+        cache.put_ech(CachedEch {
+            domain: "own.test".into(),
+            ech_config: vec![0xfe, 0x0d, 0, 1, 0xBB],
+            ttl_secs: 300,
+            fetched_at: now(),
+        });
+        cache.put_ech(CachedEch {
+            domain: SHARED_ECH_DOMAIN.into(),
+            ech_config: vec![0xfe, 0x0d, 0, 1, 0xAA],
+            ttl_secs: 300,
+            fetched_at: now(),
+        });
+
+        assert_eq!(
+            ech.ech_config("own.test", true).await.unwrap().kind,
+            crate::config::EchSource::Own,
+            "an own record wins even when the attempt allows borrowing"
+        );
+        assert_eq!(
+            ech.ech_config("plain.test", true).await.unwrap().kind,
+            crate::config::EchSource::Shared
+        );
+    }
+
+
+    /// One-shot DoH endpoint that answers every query with an HTTPS record carrying `ech`.
+    async fn fake_doh_with_ech(
+        ech: Vec<u8>,
+    ) -> (String, tokio::task::JoinHandle<()>, tempfile::NamedTempFile) {
+        use rcgen::{
+            BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+            KeyUsagePurpose,
+        };
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::io::Write;
+        use tokio_rustls::TlsAcceptor;
+
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let mut leaf_params = CertificateParams::new(vec!["doh.test".to_string()]).unwrap();
+        leaf_params.is_ca = IsCa::NoCa;
+        leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf_key = KeyPair::generate().unwrap();
+        let leaf = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+
+        let root_file = tempfile::NamedTempFile::new().unwrap();
+        root_file.as_file().write_all(ca_cert.pem().as_bytes()).unwrap();
+        std::env::set_var("HAKIMI_EXTRA_ROOT_CA", root_file.path());
+
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let server = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf.der().clone(), ca_cert.der().clone()], key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(stream).await.unwrap();
+            let mut buf = Vec::new();
+            let mut body_start = None;
+            let mut content_length = 0usize;
+            loop {
+                let mut chunk = [0u8; 4096];
+                let read = tls.read(&mut chunk).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..read]);
+                if body_start.is_none() {
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        body_start = Some(pos + 4);
+                        for line in String::from_utf8_lossy(&buf[..pos]).lines() {
+                            if let Some(value) = line
+                                .split_once(':')
+                                .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                                .map(|(_, value)| value.trim())
+                            {
+                                content_length = value.parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+                if let Some(start) = body_start {
+                    if buf.len() >= start + content_length {
+                        break;
+                    }
+                }
+            }
+            let start = body_start.expect("the request has headers");
+            let query = &buf[start..start + content_length];
+            let answer = https_answer_with_ech(query, &ech);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                answer.len()
+            );
+            tls.write_all(header.as_bytes()).await.unwrap();
+            tls.write_all(&answer).await.unwrap();
+            tls.flush().await.unwrap();
+        });
+
+        (
+            format!("https://doh.test:{}/dns-query", addr.port()),
+            task,
+            root_file,
+        )
+    }
+
+    fn https_answer_with_ech(query: &[u8], ech: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&query[0..2]);
+        out.extend_from_slice(&0x8180u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&query[12..]);
+        let mut rdata = Vec::new();
+        rdata.extend_from_slice(&1u16.to_be_bytes());
+        rdata.push(0);
+        rdata.extend_from_slice(&5u16.to_be_bytes());
+        rdata.extend_from_slice(&(ech.len() as u16).to_be_bytes());
+        rdata.extend_from_slice(ech);
+        out.extend_from_slice(&[0xc0, 0x0c]);
+        out.extend_from_slice(&TYPE_HTTPS.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(&300u32.to_be_bytes());
+        out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        out.extend_from_slice(&rdata);
+        out
+    }
+
+    fn point_doh_at(config: &Arc<ConfigManager>, url: &str) {
+        let url = url.to_string();
+        config
+            .mutate(|config| {
+                config.doh.primary = url.clone();
+                config.doh.fallback = url.clone();
+                config.doh.custom.clear();
+                config.doh.custom.push(crate::config::DohEndpoint {
+                    name: "local".into(),
+                    url: url.clone(),
+                    bootstrap_ip: Some("127.0.0.1".parse().unwrap()),
+                    enabled: true,
+                });
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// A live answer for the borrowed name is the shared record.
+    #[tokio::test]
+    async fn a_live_shared_ech_answer_reports_the_shared_record() {
+        let _root_guard = crate::hooks::extra_root_guard().await;
+        let ech = vec![0xfe, 0x0d, 0x00, 0x01, 0x55];
+        let (url, task, _root) = fake_doh_with_ech(ech.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (config, _cache, resolver) = resolver(dir.path());
+        point_doh_at(&config, &url);
+
+        let outcome = resolver
+            .shared_cloudflare_ech()
+            .await
+            .expect("the local DoH endpoint answers");
+        std::env::remove_var("HAKIMI_EXTRA_ROOT_CA");
+        task.abort();
+
+        assert_eq!(outcome.config, ech);
+        assert_eq!(outcome.kind, crate::config::EchSource::Shared);
+        assert!(!outcome.stale);
+    }
+
+    /// The host's own live record answers an `ech:own` request; labelling it shared
+    /// would retire the borrowed profile for a failure of its own record.
+    #[tokio::test]
+    async fn a_live_own_ech_answer_reports_the_own_record() {
+        let _root_guard = crate::hooks::extra_root_guard().await;
+        let ech = vec![0xfe, 0x0d, 0x00, 0x01, 0x66];
+        let (url, task, _root) = fake_doh_with_ech(ech.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (config, _cache, resolver) = resolver(dir.path());
+        point_doh_at(&config, &url);
+
+        let outcome = resolver
+            .ech_config("doh.test", false)
+            .await
+            .expect("the local DoH endpoint answers");
+        std::env::remove_var("HAKIMI_EXTRA_ROOT_CA");
+        task.abort();
+
+        assert_eq!(outcome.config, ech);
+        assert_eq!(outcome.kind, crate::config::EchSource::Own);
     }
