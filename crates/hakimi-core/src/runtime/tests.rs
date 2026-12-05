@@ -718,14 +718,15 @@ mod route_change_tests {
         let mut group = group("custom", "custom.example");
         group.default_route = RoutePolicy::sni(vec!["fake.example".into()]);
         runtime.upsert_group(group).unwrap();
-        runtime
-            .engine
-            .note_tunnel_success(&plan_with_mode(
+        runtime.engine.note_tunnel_success(
+            &plan_with_mode(
                 "custom.example",
                 "custom",
                 TlsMode::FakeSni,
                 VerifyMode::Real,
-            ), 5);
+            ),
+            5,
+        );
         assert!(runtime
             .engine
             .cached_plan("custom.example", 443, true)
@@ -827,5 +828,48 @@ mod route_change_tests {
                 "toggling a group must forget the route it remembered: {domain}"
             );
         }
+    }
+
+    /// Checklist for `HakimiRuntime::on_network_change`: seed each path-scoped
+    /// resource, invalidate, and assert it was retired.
+    #[test]
+    fn a_network_change_retires_every_path_scoped_resource() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = HakimiRuntime::new(Some(dir.path().to_path_buf())).unwrap();
+        // The plan is only remembered for a group that exists; seeding the
+        // group is itself a route change, so it has to happen first.
+        runtime
+            .upsert_group(group("custom", "custom.example"))
+            .unwrap();
+        runtime
+            .engine
+            .note_tunnel_success(&plan("custom.example", "custom"), 5);
+        assert!(runtime
+            .engine
+            .cached_plan("custom.example", 443, true)
+            .is_some());
+        runtime
+            .warm_backoff
+            .lock()
+            .insert("custom.example".into(), (1, std::time::Instant::now()));
+        let generations = runtime.upstream.retired_generations();
+
+        runtime.on_network_change();
+
+        assert!(
+            runtime
+                .engine
+                .cached_plan("custom.example", 443, true)
+                .is_none(),
+            "a plan remembered on the old path must not survive"
+        );
+        assert!(
+            runtime.warm_backoff.lock().is_empty(),
+            "the warm-up backoff describes the old path"
+        );
+        assert!(
+            runtime.upstream.retired_generations() > generations,
+            "pooled sockets still point at the old network"
+        );
     }
 }

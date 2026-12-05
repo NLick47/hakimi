@@ -13,6 +13,18 @@ pub struct DomainPattern {
     wildcard: bool,
 }
 
+/// Case-insensitive host match for a plain or `*.` wildcard pattern.
+pub(crate) fn matches_host(pattern: &str, host: &str) -> bool {
+    match pattern.strip_prefix("*.") {
+        Some(suffix) => {
+            host.len() > suffix.len()
+                && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
+                && host[host.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+        }
+        None => host.eq_ignore_ascii_case(pattern),
+    }
+}
+
 impl DomainPattern {
     pub fn parse(input: &str) -> Result<Self> {
         let trimmed = input.trim();
@@ -626,5 +638,14 @@ mod tests {
             lookup_domain_map(&map, "api.github.com").unwrap().1,
             &vec![2]
         );
+    }
+
+    #[test]
+    fn wildcard_hosts_cover_subdomains_but_not_the_apex() {
+        assert!(matches_host("*.pximg.net", "i.pximg.net"));
+        assert!(matches_host("*.pximg.net", "a.b.pximg.net"));
+        assert!(!matches_host("*.pximg.net", "pximg.net"));
+        assert!(!matches_host("*.pximg.net", "notpximg.net"));
+        assert!(matches_host("i.pximg.net", "I.PXIMG.NET"));
     }
 }

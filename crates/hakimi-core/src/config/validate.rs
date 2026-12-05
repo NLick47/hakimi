@@ -78,7 +78,7 @@ impl AppConfig {
                 bail!("advanced.imageRelays.{id}.base has no host");
             };
             for host in &rule.hosts {
-                if crate::proxy::relay::matches_host(host, target) {
+                if crate::domain::matches_host(host, target) {
                     bail!("advanced.imageRelays.{id}.base points at a host the rule rewrites");
                 }
             }

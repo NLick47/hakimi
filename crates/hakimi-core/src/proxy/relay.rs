@@ -13,6 +13,7 @@ use http::{Method, StatusCode, Uri};
 use parking_lot::RwLock;
 
 use crate::config::{AppConfig, ImageRelayRule};
+use crate::domain::matches_host;
 
 /// A relay that fails this many times in a row is parked instead of being
 /// retried on every image, which would put the connect wait in front of the
@@ -107,20 +108,6 @@ pub(crate) fn plan(
         uri,
         headers,
     })
-}
-
-/// Same semantics as `DomainPattern`: an exact name, or `*.suffix` for
-/// subdomains only. Written out by hand so the per-image path stays
-/// allocation-free.
-pub(crate) fn matches_host(pattern: &str, host: &str) -> bool {
-    match pattern.strip_prefix("*.") {
-        Some(suffix) => {
-            host.len() > suffix.len()
-                && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
-                && host[host.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
-        }
-        None => host.eq_ignore_ascii_case(pattern),
-    }
 }
 
 /// A relay that refuses or breaks should not keep the user waiting for bytes
@@ -285,15 +272,6 @@ mod tests {
         assert!(try_plan(&config, &Method::GET, &headers, &request_uri()).is_some());
         assert!(try_plan(&config, &Method::HEAD, &headers, &request_uri()).is_some());
         assert!(try_plan(&config, &Method::POST, &headers, &request_uri()).is_none());
-    }
-
-    #[test]
-    fn wildcard_hosts_cover_subdomains_but_not_the_apex() {
-        assert!(matches_host("*.pximg.net", "i.pximg.net"));
-        assert!(matches_host("*.pximg.net", "a.b.pximg.net"));
-        assert!(!matches_host("*.pximg.net", "pximg.net"));
-        assert!(!matches_host("*.pximg.net", "notpximg.net"));
-        assert!(matches_host("i.pximg.net", "I.PXIMG.NET"));
     }
 
     #[test]

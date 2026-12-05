@@ -27,17 +27,13 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::config::RelayConfig;
+use crate::race;
 use crate::resolver::Resolver;
 use crate::util::{apply_tcp_keepalive, parse_authority};
 
 /// Per-candidate connect deadline. Bounded so one black-holed edge address
 /// cannot hold the client's own connect attempt for its full timeout.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
-/// Candidates raced at once. The first success wins and the rest are dropped.
-const RACE_SIZE: usize = 8;
-/// Delay between successive candidate starts, so the first address gets a
-/// head start instead of every socket being opened at the same instant.
-const RACE_STAGGER: Duration = Duration::from_millis(150);
 /// Copy buffer per direction. The tunnel is a single long-lived connection,
 /// so the extra memory buys throughput on high-RTT links.
 const COPY_BUFFER: usize = 64 * 1024;
@@ -276,7 +272,7 @@ async fn dial(
             "every relay candidate is cooling down; retrying the full list"
         );
     }
-    candidates.truncate(RACE_SIZE);
+    candidates.truncate(race::WINDOW);
 
     match race(&candidates, port).await {
         Some((ip, stream)) => Ok((ip, stream)),
@@ -294,7 +290,7 @@ async fn dial(
 async fn race(candidates: &[IpAddr], port: u16) -> Option<(IpAddr, TcpStream)> {
     let mut pending = FuturesUnordered::new();
     for (index, ip) in candidates.iter().copied().enumerate() {
-        let delay = RACE_STAGGER * index as u32;
+        let delay = race::STAGGER * index as u32;
         pending.push(async move {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
