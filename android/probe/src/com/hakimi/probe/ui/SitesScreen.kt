@@ -87,8 +87,8 @@ class SitesScreen(private val context: Context, private val host: Host) {
             }
             val row = SiteRowView(context, compact = false)
             row.bind(site)
-            row.onOpen = { host.openSite(site) }
-            row.onToggle = { host.setGroupEnabled(site, it) }
+            row.onOpen = { host.openSite(site.id) }
+            row.onToggle = { host.setGroupEnabled(site.id, it) }
             listRows.addView(row, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT

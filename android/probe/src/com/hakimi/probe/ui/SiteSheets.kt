@@ -712,7 +712,7 @@ class SiteDetailSheet(
         toggle.setOnCheckedChangeListener { _, checked ->
             status.text = if (checked) "已启用" else "已停用"
             status.setTextColor(if (checked) Palette.GREEN else Palette.MUTED)
-            host.setGroupEnabled(site, checked)
+            host.setGroupEnabled(site.id, checked)
             host.showSnack(if (checked) "已启用 ${site.name}" else "已停用 ${site.name}")
         }
         header.addView(toggle)
@@ -803,7 +803,7 @@ class SiteDetailSheet(
             if (site.custom) "编辑站点" else "查看配置",
             {
                 sheet.dismiss()
-                host.openEditor(site)
+                host.openEditor(site.id)
             },
             "关闭",
             { sheet.dismiss() },

@@ -35,7 +35,7 @@ interface Host {
     val updateState: UpdateState
 
     fun toggleAcceleration()
-    fun setGroupEnabled(site: SiteInfo, enabled: Boolean)
+    fun setGroupEnabled(id: String, enabled: Boolean)
     fun setDownloadMirror(enabled: Boolean)
     fun setDownloadEnabled(enabled: Boolean)
     fun setDownloadSegments(segments: Int)
@@ -73,8 +73,8 @@ interface Host {
     fun openUrl(url: String)
     fun copy(text: String, label: String)
     fun openUserIps(domain: String? = null)
-    fun openSite(site: SiteInfo)
-    fun openEditor(site: SiteInfo?)
+    fun openSite(id: String)
+    fun openEditor(id: String?)
     fun setTab(index: Int)
     fun showSnack(message: String, error: Boolean = false)
 }

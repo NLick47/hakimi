@@ -332,8 +332,8 @@ class HomeScreen(private val context: Context, private val host: Host) {
             }
             val rowView = SiteRowView(context, compact = true)
             rowView.bind(site)
-            rowView.onOpen = { host.openSite(site) }
-            rowView.onToggle = { host.setGroupEnabled(site, it) }
+            rowView.onOpen = { host.openSite(site.id) }
+            rowView.onToggle = { host.setGroupEnabled(site.id, it) }
             previewRows.addView(rowView, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT

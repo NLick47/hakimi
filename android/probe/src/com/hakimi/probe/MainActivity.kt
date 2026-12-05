@@ -100,6 +100,7 @@ class MainActivity : Activity(), Host {
     override val caExportName: String
         get() = lastCaExportName.ifEmpty { Prefs.caExportName(this) }
 
+    @Volatile
     private var data: CoreData = CoreParser.parse("{}", "{}", false)
 
     override val core: CoreData
@@ -155,7 +156,12 @@ class MainActivity : Activity(), Host {
 
     private val handler = Handler(Looper.getMainLooper())
     private val operations = Executors.newFixedThreadPool(3)
+
+    @Volatile
     private var pollInFlight = false
+
+    @Volatile
+    private var pollPending = false
     private var syncingCa = false
     private val caCallbacks = ArrayList<() -> Unit>()
     private var caSheet: CaSetupSheet? = null
@@ -392,30 +398,21 @@ class MainActivity : Activity(), Host {
     // -- polling -------------------------------------------------------------
 
     private fun pollOnce() {
-        if (pollInFlight) return
+        if (pollInFlight) {
+            // A write just finished and asked for a fresh snapshot while an
+            // older poll is still reading. Dropping it would leave the UI
+            // showing pre-save values, so replay once the current poll lands.
+            pollPending = true
+            return
+        }
         pollInFlight = true
         operations.execute {
-            val status = runCatching { Native.status() }.getOrDefault("")
-            val config = runCatching { Native.config() }.getOrDefault("")
-            val parsed = runCatching {
-                CoreParser.parse(status, config, userCaTrusted)
-            }.getOrDefault(data)
+            val snapshot = readSnapshot()
+            pollInFlight = false
             handler.post {
-                pollInFlight = false
                 if (isFinishing || isDestroyed) return@post
-                // A failed FFI read comes back empty, and an empty status
-                // parses into a blank snapshot: every derived value would
-                // flip for one tick, including the multi-line CA block, which
-                // yanks the settings scroll each second on memory-pressed
-                // 32-bit devices. Hold the last good snapshot instead.
-                if ((status.isEmpty() || config.isEmpty()) && data.siteCount > 0) {
-                    return@post
-                }
-                if (parsed.siteCount == 0 && data.siteCount > 0 &&
-                    status.contains("\"error\"")
-                ) {
-                    return@post
-                }
+                if (!shouldAdopt(snapshot)) return@post
+                val parsed = snapshot.data
                 data = parsed
                 if (parsed.running) starting = false
                 if (!staleProxyChecked) {
@@ -430,6 +427,10 @@ class MainActivity : Activity(), Host {
                 }
                 if (resumed) caSheet?.refresh()
                 render()
+            }
+            if (pollPending) {
+                pollPending = false
+                pollOnce()
             }
         }
     }
@@ -461,6 +462,30 @@ class MainActivity : Activity(), Host {
 
     private fun refreshNow() {
         pollOnce()
+    }
+
+    private data class Snapshot(val status: String, val config: String, val data: CoreData)
+
+    private fun readSnapshot(): Snapshot {
+        val status = runCatching { Native.status() }.getOrDefault("")
+        val config = runCatching { Native.config() }.getOrDefault("")
+        val parsed = runCatching { CoreParser.parse(status, config, userCaTrusted) }
+            .getOrDefault(data)
+        return Snapshot(status, config, parsed)
+    }
+
+    /** A failed FFI read must not wipe the last good snapshot. */
+    private fun shouldAdopt(snapshot: Snapshot): Boolean {
+        if (data.siteCount == 0) return true
+        if ((snapshot.status.isEmpty() || snapshot.config.isEmpty())) return false
+        if (snapshot.data.siteCount == 0 && snapshot.status.contains("\"error\"")) return false
+        return true
+    }
+
+    /** Reload the full snapshot after a write; [data] has a single parse path. */
+    private fun applySavedConfig() {
+        val snapshot = readSnapshot()
+        if (shouldAdopt(snapshot)) data = snapshot.data
     }
 
     override fun setTab(index: Int) {
@@ -848,13 +873,16 @@ class MainActivity : Activity(), Host {
 
     // -- sites ---------------------------------------------------------------
 
-    override fun setGroupEnabled(site: SiteInfo, enabled: Boolean) {
+    override fun setGroupEnabled(id: String, enabled: Boolean) {
         operations.execute {
-            val ok = runCatching { Native.setGroupEnabled(site.id, enabled) }.getOrDefault(false)
+            val ok = runCatching { Native.setGroupEnabled(id, enabled) }.getOrDefault(false)
             val error = if (ok) "" else runCatching { Native.lastError() }.getOrDefault("")
             handler.post {
                 if (!ok) {
                     showSnack(error.ifEmpty { "更新站点失败" }, error = true)
+                } else {
+                    applySavedConfig()
+                    render()
                 }
                 refreshNow()
             }
@@ -951,6 +979,8 @@ class MainActivity : Activity(), Host {
             handler.post {
                 if (ok) {
                     showSnack(if (isNew) "站点已添加" else "站点已保存")
+                    applySavedConfig()
+                    render()
                     refreshNow()
                 }
                 done(ok, error?.ifEmpty { "保存失败" })
@@ -965,6 +995,8 @@ class MainActivity : Activity(), Host {
             handler.post {
                 if (ok) {
                     showSnack("站点已删除")
+                    applySavedConfig()
+                    render()
                     refreshNow()
                 }
                 done(ok, error?.ifEmpty { "删除失败" })
@@ -976,11 +1008,17 @@ class MainActivity : Activity(), Host {
         UserIpsPage(this, this, domain).show()
     }
 
-    override fun openSite(site: SiteInfo) {
+    override fun openSite(id: String) {
+        val site = data.site(id) ?: return
         SiteDetailSheet(this, this, site).show()
     }
 
-    override fun openEditor(site: SiteInfo?) {
+    override fun openEditor(id: String?) {
+        val site = id?.let { data.site(it) }
+        showEditor(site)
+    }
+
+    private fun showEditor(site: SiteInfo?) {
         SiteEditorSheet(this, this, site).show()
     }
 
