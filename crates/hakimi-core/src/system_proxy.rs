@@ -62,6 +62,10 @@ struct SavedState {
     /// mirror, which cannot express per-connection state.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     win_connections: Vec<WinConnectionBlob>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gnome_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gnome_autoconfig_url: Option<String>,
     #[serde(default)]
     applied_at: Option<DateTime<Utc>>,
 }
@@ -1794,7 +1798,131 @@ fn platform_current(mode: Option<ProxyMode>) -> Result<CurrentProxy> {
     })
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
+const GNOME_PROXY_SCHEMA: &str = "org.gnome.system.proxy";
+#[cfg(target_os = "linux")]
+const GSETTINGS_TIMEOUT_SECS: u64 = 3;
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_gsettings_string(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        trimmed[1..trimmed.len() - 1].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn gnome_pac_current(mode: &str, autoconfig_url: &str) -> Option<String> {
+    if mode == "auto" && !autoconfig_url.is_empty() {
+        Some(autoconfig_url.to_string())
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn gnome_snapshot(mode: &str, autoconfig_url: &str) -> SavedState {
+    SavedState {
+        platform: "linux-gnome".to_string(),
+        gnome_mode: Some(mode.to_string()),
+        gnome_autoconfig_url: Some(autoconfig_url.to_string()),
+        ..Default::default()
+    }
+}
+
+// 无 GNOME 快照时不能恢复：清空 mode 会毁掉用户自己的代理设置。
+#[cfg(any(target_os = "linux", test))]
+fn gnome_restore_values(state: &SavedState) -> Option<(&str, Option<&str>)> {
+    let mode = state.gnome_mode.as_deref()?;
+    Some((mode, state.gnome_autoconfig_url.as_deref()))
+}
+
+#[cfg(target_os = "linux")]
+fn gsettings_get(key: &str) -> Result<String> {
+    let out = run_command_with_timeout(
+        "gsettings",
+        &["get", GNOME_PROXY_SCHEMA, key],
+        GSETTINGS_TIMEOUT_SECS,
+    )?;
+    Ok(parse_gsettings_string(&out))
+}
+
+#[cfg(target_os = "linux")]
+fn gsettings_set(key: &str, value: &str) -> Result<()> {
+    run_command_with_timeout(
+        "gsettings",
+        &["set", GNOME_PROXY_SCHEMA, key, value],
+        GSETTINGS_TIMEOUT_SECS,
+    )
+    .map(|_| ())
+}
+
+#[cfg(target_os = "linux")]
+fn platform_snapshot(_mode: ProxyMode) -> Result<SavedState> {
+    let mode = gsettings_get("mode")?;
+    let url = gsettings_get("autoconfig-url")?;
+    Ok(gnome_snapshot(&mode, &url))
+}
+
+#[cfg(target_os = "linux")]
+fn platform_apply_pac(_state_path: &Path, pac_url: &str) -> Result<Vec<String>> {
+    // URL 没写成就不能切 auto，否则 auto 会指向旧的甚至空的 URL。
+    gsettings_set("autoconfig-url", pac_url)
+        .map_err(|error| anyhow::anyhow!("autoconfig-url: {error:#}"))?;
+    gsettings_set("mode", "auto").map_err(|error| anyhow::anyhow!("mode: {error:#}"))?;
+    Ok(Vec::new())
+}
+
+#[cfg(target_os = "linux")]
+fn platform_apply_http(_state_path: &Path, _proxy: SocketAddr) -> Result<Vec<String>> {
+    bail!(
+        "Linux only supports PAC takeover (via GNOME); set proxy.mode to pac \
+         or point your tools at the proxy with `hakimi env`"
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn platform_restore(state: &SavedState) -> Result<()> {
+    let Some((mode, url)) = gnome_restore_values(state) else {
+        return Ok(());
+    };
+    if let Some(url) = url {
+        gsettings_set("autoconfig-url", url)?;
+    }
+    gsettings_set("mode", mode)?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn platform_pac_disable() {
+    // 只认自家脚本路径，别把用户自己的 PAC 关掉。
+    let Ok(url) = gsettings_get("autoconfig-url") else {
+        return;
+    };
+    if !url.contains("/proxy.pac") {
+        return;
+    }
+    let _ = gsettings_set("mode", "none");
+}
+
+#[cfg(target_os = "linux")]
+fn platform_legacy_pac_url() -> Option<String> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn platform_current(_mode: Option<ProxyMode>) -> Result<CurrentProxy> {
+    let mode = gsettings_get("mode")?;
+    let url = gsettings_get("autoconfig-url")?;
+    Ok(CurrentProxy {
+        supported: true,
+        current: gnome_pac_current(&mode, &url),
+    })
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn platform_snapshot(_mode: ProxyMode) -> Result<SavedState> {
     Ok(SavedState {
         platform: std::env::consts::OS.to_string(),
@@ -1802,7 +1930,7 @@ fn platform_snapshot(_mode: ProxyMode) -> Result<SavedState> {
     })
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn platform_apply_pac(_state_path: &Path, _pac_url: &str) -> Result<Vec<String>> {
     anyhow::bail!(
         "this platform has no system proxy to take over; point your own tools at the proxy \
@@ -1810,7 +1938,7 @@ fn platform_apply_pac(_state_path: &Path, _pac_url: &str) -> Result<Vec<String>>
     )
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn platform_apply_http(_state_path: &Path, _proxy: SocketAddr) -> Result<Vec<String>> {
     anyhow::bail!(
         "this platform has no system proxy to take over; point your own tools at the proxy \
@@ -1818,20 +1946,20 @@ fn platform_apply_http(_state_path: &Path, _proxy: SocketAddr) -> Result<Vec<Str
     )
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn platform_restore(_state: &SavedState) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn platform_pac_disable() {}
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn platform_legacy_pac_url() -> Option<String> {
     None
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn platform_current(_mode: Option<ProxyMode>) -> Result<CurrentProxy> {
     Ok(CurrentProxy {
         supported: false,
@@ -2118,5 +2246,78 @@ mod current_proxy_tests {
             parse_current_proxy(text, None),
             Some("http://127.0.0.1:8443/proxy.pac".to_string())
         );
+    }
+}
+
+#[cfg(test)]
+mod gnome_proxy_tests {
+    use super::*;
+
+    #[test]
+    fn gsettings_quoted_values_are_unwrapped() {
+        assert_eq!(parse_gsettings_string("'auto'\n"), "auto");
+        assert_eq!(
+            parse_gsettings_string("'http://127.0.0.1:8443/proxy.pac'\n"),
+            "http://127.0.0.1:8443/proxy.pac"
+        );
+        assert_eq!(parse_gsettings_string("''\n"), "");
+    }
+
+    #[test]
+    fn only_auto_mode_with_a_url_is_our_pac() {
+        assert_eq!(
+            gnome_pac_current("auto", "http://127.0.0.1:8443/proxy.pac").as_deref(),
+            Some("http://127.0.0.1:8443/proxy.pac")
+        );
+        assert_eq!(
+            gnome_pac_current("manual", "http://127.0.0.1:8443/proxy.pac"),
+            None
+        );
+        assert_eq!(
+            gnome_pac_current("none", "http://127.0.0.1:8443/proxy.pac"),
+            None
+        );
+        assert_eq!(gnome_pac_current("auto", ""), None);
+    }
+
+    #[test]
+    fn a_snapshot_without_gnome_state_restores_nothing() {
+        let foreign = SavedState {
+            platform: "macos".into(),
+            ..Default::default()
+        };
+        assert!(gnome_restore_values(&foreign).is_none());
+
+        let ours = gnome_snapshot("manual", "http://old/pac");
+        assert_eq!(
+            gnome_restore_values(&ours),
+            Some(("manual", Some("http://old/pac")))
+        );
+    }
+
+    #[test]
+    fn a_snapshot_with_empty_gnome_url_still_restores_the_mode() {
+        let ours = gnome_snapshot("none", "");
+        assert_eq!(gnome_restore_values(&ours), Some(("none", Some(""))));
+    }
+
+    #[test]
+    fn gnome_fields_round_trip_through_json() {
+        let state = gnome_snapshot("auto", "http://127.0.0.1:8443/proxy.pac");
+        let json = serde_json::to_string(&state).unwrap();
+        let back: SavedState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.gnome_mode.as_deref(), Some("auto"));
+        assert_eq!(
+            back.gnome_autoconfig_url.as_deref(),
+            Some("http://127.0.0.1:8443/proxy.pac")
+        );
+    }
+
+    #[test]
+    fn a_legacy_snapshot_without_gnome_fields_still_deserializes() {
+        let old = r#"{"platform":"macos","proxyEnable":1,"appliedAt":null}"#;
+        let state: SavedState = serde_json::from_str(old).unwrap();
+        assert!(state.gnome_mode.is_none());
+        assert!(gnome_restore_values(&state).is_none());
     }
 }

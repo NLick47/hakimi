@@ -1,5 +1,6 @@
 //! View modules: the four pages plus the modal editor, assembled in `view()`.
 
+pub mod ca_sudo;
 pub mod common;
 pub mod editor;
 pub mod fix;
@@ -67,6 +68,7 @@ pub fn view(s: UiSignals, tx: Sender<Action>) -> Element {
     let fix_tx = tx.clone();
     let editor_tx = tx.clone();
     let user_ips_tx = tx.clone();
+    let tx_clone_for_sudo = tx.clone();
     let transfer_tx = tx;
 
     let pages = Element::switcher(s.root, move |root| {
@@ -91,4 +93,5 @@ pub fn view(s: UiSignals, tx: Sender<Action>) -> Element {
         .child(editor::view(s, editor_tx))
         .child(user_ips::editor_overlay(s, user_ips_tx))
         .child(transfer::view(s, transfer_tx))
+        .child(ca_sudo::ca_sudo_overlay(s, tx_clone_for_sudo))
 }

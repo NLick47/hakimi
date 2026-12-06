@@ -109,6 +109,11 @@ impl Paths {
         self.state_dir().join("system-proxy.json")
     }
 
+    /// `hakimi stop` must not undo an explicit `system-proxy apply`.
+    pub fn system_proxy_manual_state_file(&self) -> PathBuf {
+        self.state_dir().join("system-proxy-manual.json")
+    }
+
     pub fn logs_dir(&self) -> PathBuf {
         self.root.join("logs")
     }

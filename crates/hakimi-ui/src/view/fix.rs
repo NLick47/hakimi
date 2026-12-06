@@ -91,7 +91,12 @@ fn ca_row(s: UiSignals, tx: Sender<Action>) -> Element {
             .corner(5.0)
             .font_size(12.5)
             .on_click(move |_| {
-                let _ = install_tx.send(Action::CaAction(1));
+                let action = if cfg!(target_os = "linux") {
+                    Action::OpenCaSudo(1)
+                } else {
+                    Action::CaAction(1)
+                };
+                let _ = install_tx.send(action);
             }),
         );
     status_row(

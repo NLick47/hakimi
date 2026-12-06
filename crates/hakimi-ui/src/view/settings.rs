@@ -404,7 +404,12 @@ fn local_ca_card(s: UiSignals, tx: Sender<Action>) -> Element {
                                 pill_button_danger("移除")
                                     .visible_when(move || installed_for_remove.get())
                                     .on_click(move |_| {
-                                        let _ = remove_tx.send(Action::CaAction(2));
+                                        let action = if cfg!(target_os = "linux") {
+                                            Action::OpenCaSudo(2)
+                                        } else {
+                                            Action::CaAction(2)
+                                        };
+                                        let _ = remove_tx.send(action);
                                     }),
                             )
                             .child(
@@ -416,11 +421,13 @@ fn local_ca_card(s: UiSignals, tx: Sender<Action>) -> Element {
                                     .outline()
                                     .on_click(move |_| {
                                         let install = installed_for_click.get();
-                                        let _ = main_tx.send(Action::CaAction(if install {
-                                            3
+                                        let kind = if install { 3 } else { 1 };
+                                        let action = if cfg!(target_os = "linux") {
+                                            Action::OpenCaSudo(kind)
                                         } else {
-                                            1
-                                        }));
+                                            Action::CaAction(kind)
+                                        };
+                                        let _ = main_tx.send(action);
                                     }),
                             ),
                     ),

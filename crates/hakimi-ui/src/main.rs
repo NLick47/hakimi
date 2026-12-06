@@ -25,6 +25,7 @@ use windui::prelude::*;
 mod app_state;
 mod assets;
 mod autostart;
+mod ca_elevate;
 // Only the macOS windowed lifecycle installs the reopen hook; keep the module
 // compiled on Windows so its off-macOS test still runs.
 #[cfg_attr(windows, allow(dead_code))]
@@ -54,6 +55,40 @@ pub(crate) use ui_state::SettlePhase;
 
 pub(crate) fn data_dir() -> Option<PathBuf> {
     std::env::var_os("HAKIMI_DATA_DIR").map(PathBuf::from)
+}
+
+pub(crate) fn resolved_data_dir() -> Result<PathBuf> {
+    data_dir()
+        .or_else(|| {
+            hakimi_core::paths::Paths::default_location()
+                .ok()
+                .map(|paths| paths.root().to_path_buf())
+        })
+        .context("无法定位数据目录")
+}
+
+fn ca_elevated_action(args: &[String], kind: i32) -> Result<()> {
+    let dir = ca_elevate::data_dir_from_args(args)
+        .map(PathBuf::from)
+        .or_else(|| resolved_data_dir().ok())
+        .context("提权操作需要 --data-dir 指向用户数据目录")?;
+    let paths = hakimi_core::paths::Paths::new(dir);
+    if !paths.ca_cert_file().exists() || !paths.ca_key_file().exists() {
+        bail!("本地 CA 尚未创建，请先在界面中初始化");
+    }
+    hakimi_core::util::install_crypto_provider();
+    let ca = hakimi_core::ca::CertificateAuthority::load_or_create(&paths)?;
+    let status = match kind {
+        1 => ca.install()?,
+        2 => ca.uninstall()?,
+        _ => ca.repair()?,
+    };
+    let want_installed = kind != 2;
+    if status.installed == want_installed {
+        Ok(())
+    } else {
+        bail!("CA 操作后状态不符合预期")
+    }
 }
 
 // -- native-window helpers (framework-agnostic; kept from the Slint build) ----
@@ -1834,7 +1869,74 @@ impl Ui {
                     });
                 });
             }
+            Action::OpenCaSudo(kind) => {
+                s.ca_sudo_kind.set(kind);
+                s.ca_sudo_error.set(String::new());
+                s.ca_sudo_password.set(String::new());
+                s.ca_sudo_open.set(true);
+                s.ca_sudo_focus.update(|n| *n += 1);
+                self.refresh();
+            }
+            Action::CloseCaSudo => {
+                s.ca_sudo_open.set(false);
+                s.ca_sudo_password.set(String::new());
+                self.refresh();
+            }
+            Action::SubmitCaSudo => {
+                if s.ca_busy.get() {
+                    return;
+                }
+                let password = s.ca_sudo_password.get();
+                if password.trim().is_empty() {
+                    s.ca_sudo_error.set("请输入管理员密码".to_string());
+                    self.refresh();
+                    return;
+                }
+                let flag = match ca_elevate::elevated_flag(s.ca_sudo_kind.get()) {
+                    Some(flag) => flag,
+                    None => return,
+                };
+                s.ca_busy.set(true);
+                s.ca_sudo_error.set(String::new());
+                ui_state::sync_ca_status(s);
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let result = (|| -> Result<()> {
+                        let exe = std::env::current_exe().context("无法定位当前可执行文件")?;
+                        let data = crate::resolved_data_dir()?;
+                        let (program, args) = ca_elevate::command(
+                            &exe.display().to_string(),
+                            &data.display().to_string(),
+                            flag,
+                        );
+                        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                        ca_elevate::run_elevated(&program, &arg_refs, &password)
+                    })();
+                    let outcome = match result {
+                        Ok(()) => Some(CaOutcome::Done),
+                        Err(error) => {
+                            let text = format!("{error:#}");
+                            tracing::warn!(error = %text, "ca elevation failed");
+                            let _ = tx.send(Action::CaSudoFailed(text));
+                            None
+                        }
+                    };
+                    if let Some(outcome) = outcome {
+                        let _ = tx.send(Action::CaOutcome {
+                            message: outcome.message().map(str::to_string),
+                        });
+                    }
+                });
+            }
+            Action::CaSudoFailed(message) => {
+                s.ca_busy.set(false);
+                s.ca_sudo_error.set(message);
+                s.ca_sudo_focus.update(|n| *n += 1);
+                self.refresh();
+            }
             Action::CaOutcome { message } => {
+                s.ca_sudo_open.set(false);
+                s.ca_sudo_password.set(String::new());
                 s.ca_busy.set(false);
                 if let Some(message) = message {
                     s.ca_action_error.set(message);
@@ -3259,6 +3361,11 @@ fn main() -> Result<()> {
     windui::theme::set_current(std::rc::Rc::new(theme::app_theme()));
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(kind) = [1, 2, 3].into_iter().find(|kind| {
+        ca_elevate::elevated_flag(*kind).is_some_and(|flag| args.iter().any(|arg| arg == flag))
+    }) {
+        return ca_elevated_action(&args, kind);
+    }
     let options = launch_options(&args);
 
     // Single instance: a second long-running app would fight over the proxy port.

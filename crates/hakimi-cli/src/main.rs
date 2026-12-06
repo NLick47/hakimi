@@ -12,6 +12,7 @@ mod output;
 mod pac;
 mod serve;
 mod status;
+mod system_proxy;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -80,6 +81,11 @@ enum Command {
     Env(env::EnvArgs),
     /// Print the PAC script.
     Pac,
+    /// Take over or restore the GNOME PAC setting (Linux only, opt-in).
+    SystemProxy {
+        #[command(subcommand)]
+        command: system_proxy::SystemProxyArgs,
+    },
     /// Export a sanitized diagnostics bundle.
     Export(export::ExportArgs),
     /// Restore the OS proxy settings saved by a previous `serve` run.
@@ -120,6 +126,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Command::Mirror(args) => return mirror::run(&runtime, args, out).await,
         Command::Env(args) => env::run(&runtime, args, out)?,
         Command::Pac => pac::run(&runtime).await?,
+        Command::SystemProxy { command } => system_proxy::run(&runtime, command, out).await?,
         Command::Export(args) => export::run(&runtime, args)?,
         Command::RestoreProxy => {
             let restored = runtime.restore_system_proxy()?;
