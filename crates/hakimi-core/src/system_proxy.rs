@@ -220,10 +220,9 @@ fn blob_text(bytes: &[u8]) -> Option<String> {
 }
 
 /// Whether this platform has a system-wide proxy setting this process can
-/// change. Linux has no single one: callers point tools at the proxy through
-/// environment variables instead.
+/// change. Linux exposes GNOME's PAC setting through gsettings.
 pub fn takeover_supported() -> bool {
-    cfg!(any(windows, target_os = "macos"))
+    cfg!(any(windows, target_os = "macos", target_os = "linux"))
 }
 
 /// Applies/restores the OS proxy setting. The original state is persisted before the first
