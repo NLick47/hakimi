@@ -15,16 +15,16 @@ on:
         default: false
         type: boolean
       release_tag:
-        description: "正式发布标签，例如 release-2026.10.23；dry_run 时可留空"
+        description: "留空则用当天日期"
         required: false
         type: string
       desktop_version:
-        description: "桌面端版本，例如 0.4.0"
-        required: true
+        description: "留空则 +0.0.1"
+        required: false
         type: string
       android_version:
-        description: "Android 版本，例如 0.3.3"
-        required: true
+        description: "留空则 +0.0.1"
+        required: false
         type: string
 
 permissions:
@@ -51,6 +51,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Fetch previous manifest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/prev"
+          gh release download --pattern latest.json --dir "$RUNNER_TEMP/prev" --clobber \
+            || echo "no previous manifest"
+
       - name: Validate versions
         id: meta
         shell: bash
@@ -66,6 +75,21 @@ jobs:
           # 分支推送只用于 CI 测试，永远不创建 Release。
           if [[ "$EVENT_NAME" != "workflow_dispatch" ]]; then
             DRY_RUN=true
+            DESKTOP_VERSION="0.1.0-ci.${GITHUB_RUN_NUMBER:-0}"
+            ANDROID_VERSION="0.1.0-ci.${GITHUB_RUN_NUMBER:-0}"
+          fi
+
+          # 留空 = +0.0.1。
+          PREV="$RUNNER_TEMP/prev/latest.json"
+          if [[ -z "$DESKTOP_VERSION" ]]; then
+            DESKTOP_VERSION="$(python3 scripts/ci/next_version.py --latest "$PREV" --kind desktop 2>/dev/null || true)"
+          fi
+          if [[ -z "$ANDROID_VERSION" ]]; then
+            ANDROID_VERSION="$(python3 scripts/ci/next_version.py --latest "$PREV" --kind android 2>/dev/null || true)"
+          fi
+
+          # dry_run 且无上一次发布时给个一次性版本。
+          if [[ "$DRY_RUN" == "true" ]]; then
             DESKTOP_VERSION="${DESKTOP_VERSION:-0.1.0-ci.${GITHUB_RUN_NUMBER:-0}}"
             ANDROID_VERSION="${ANDROID_VERSION:-0.1.0-ci.${GITHUB_RUN_NUMBER:-0}}"
           fi
@@ -74,7 +98,7 @@ jobs:
           ANDROID_VERSION="${ANDROID_VERSION#v}"
 
           if [[ -z "$DESKTOP_VERSION" || -z "$ANDROID_VERSION" ]]; then
-            echo "::error::桌面端和 Android 版本都必须填写。"
+            echo "::error::读不到上一次的 latest.json，请手填版本号。"
             exit 1
           fi
 
@@ -86,10 +110,9 @@ jobs:
             RELEASE_TAG="dry-run"
           else
             IS_RELEASE=true
-            RELEASE_TAG="$RELEASE_TAG_INPUT"
+            RELEASE_TAG="${RELEASE_TAG_INPUT:-}"
             if [[ -z "$RELEASE_TAG" ]]; then
-              echo "::error::正式发布需要填写 release_tag，例如 release-2026.10.23。"
-              exit 1
+              RELEASE_TAG="release-$(TZ=Asia/Shanghai date +%Y.%m.%d)"
             fi
             if [[ ! "$RELEASE_TAG" =~ ^release-[0-9A-Za-z._-]+$ ]]; then
               echo "::error::release_tag 必须以 release- 开头，且只能包含字母、数字、点、下划线和连字符。"
@@ -161,6 +184,58 @@ jobs:
         with:
           name: hakimi-${{ needs.prepare.outputs.desktop_version }}-windows-x64
           path: dist/hakimi-*-windows-x64.zip
+          if-no-files-found: error
+
+  linux:
+    name: Linux x64
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-desktop
+
+      - name: Set desktop version
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.desktop_version }}
+        run: python3 scripts/ci/version.py --apply "$VERSION"
+
+      - name: Build desktop UI
+        shell: bash
+        run: bash ./scripts/build-desktop.sh
+
+      # The CLI is shipped alongside the UI so `ca install` is available when
+      # the GUI's password dialog is not usable (no sudo group, headless host).
+      - name: Build CLI
+        shell: bash
+        run: cargo build --release -p hakimi-cli --locked
+
+      - name: Package tar.gz
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.desktop_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/hakimi-linux-x64
+          cp target/desktop/hakimi-ui dist/hakimi-linux-x64/hakimi-ui
+          cp target/release/hakimi dist/hakimi-linux-x64/hakimi
+          cp packaging/hakimi.service dist/hakimi-linux-x64/hakimi.service
+          chmod +x dist/hakimi-linux-x64/hakimi-ui dist/hakimi-linux-x64/hakimi
+          tar czf "dist/hakimi-${VERSION}-linux-x64.tar.gz" -C dist hakimi-linux-x64
+          rm -rf dist/hakimi-linux-x64
+          ls -lh dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: hakimi-${{ needs.prepare.outputs.desktop_version }}-linux-x64
+          path: dist/hakimi-*-linux-x64.tar.gz
           if-no-files-found: error
 
   macos:
@@ -451,7 +526,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [prepare, windows, macos, macos-intel, android]
+    needs: [prepare, windows, linux, macos, macos-intel, android]
     if: needs.prepare.outputs.is_release == 'true'
     runs-on: ubuntu-24.04
     permissions:
@@ -484,6 +559,7 @@ jobs:
           set -euo pipefail
           for file in \
             "dist/hakimi-${DESKTOP_VERSION}-windows-x64.zip" \
+            "dist/hakimi-${DESKTOP_VERSION}-linux-x64.tar.gz" \
             "dist/hakimi-${DESKTOP_VERSION}-macos-arm64.dmg" \
             "dist/hakimi-${DESKTOP_VERSION}-macos-x64.dmg" \
             "dist/hakimi-${ANDROID_VERSION}-android.apk" \
@@ -523,7 +599,7 @@ jobs:
           set -euo pipefail
           cd dist
           rm -f SHA256SUMS.txt
-          sha256sum ./*.zip ./*.dmg ./*.apk ./latest.json > SHA256SUMS.txt
+          sha256sum ./*.zip ./*.tar.gz ./*.dmg ./*.apk ./latest.json > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create or update release

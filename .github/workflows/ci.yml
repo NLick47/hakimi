@@ -22,10 +22,13 @@ jobs:
         with:
           shared-key: linux-core
 
-      # Only the CLI and the core: hakimi-ui needs webkit2gtk, and Linux ships
-      # the CLI without a desktop shell.
+      # The CLI, the core and the desktop UI. The UI is pure Rust + X11/Wayland
+      # protocol bindings, so it needs no webkit/GTK dev packages.
       - name: Build the CLI
         run: cargo build -p hakimi-cli --locked
+
+      - name: Build the desktop UI
+        run: cargo build -p hakimi-ui --locked
 
       - name: Test the core
         run: cargo test -p hakimi-core --lib --locked
