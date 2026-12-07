@@ -211,12 +211,6 @@ jobs:
         shell: bash
         run: bash ./scripts/build-desktop.sh
 
-      # The CLI is shipped alongside the UI so `ca install` is available when
-      # the GUI's password dialog is not usable (no sudo group, headless host).
-      - name: Build CLI
-        shell: bash
-        run: cargo build --release -p hakimi-cli --locked
-
       - name: Package tar.gz
         shell: bash
         env:
@@ -225,9 +219,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist/hakimi-linux-x64
           cp target/desktop/hakimi-ui dist/hakimi-linux-x64/hakimi-ui
-          cp target/release/hakimi dist/hakimi-linux-x64/hakimi
-          cp packaging/hakimi.service dist/hakimi-linux-x64/hakimi.service
-          chmod +x dist/hakimi-linux-x64/hakimi-ui dist/hakimi-linux-x64/hakimi
+          chmod +x dist/hakimi-linux-x64/hakimi-ui
           tar czf "dist/hakimi-${VERSION}-linux-x64.tar.gz" -C dist hakimi-linux-x64
           rm -rf dist/hakimi-linux-x64
           ls -lh dist
