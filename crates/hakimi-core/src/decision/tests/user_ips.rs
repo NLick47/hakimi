@@ -55,6 +55,82 @@ async fn default_order_tries_the_last_good_cache_before_the_catalog() {
         "only the cache and the catalog address exist before the DoH expansion"
     );
 }
+/// An unowned remembered route is dropped once the catalog loads without it.
+#[tokio::test]
+async fn a_last_good_with_no_user_or_remote_source_is_not_a_candidate() {
+    let h = harness(&["example.com"], RoutePolicy::direct());
+    *h.remote.catalog.lock() = true;
+    *h.remote.ips.lock() = None;
+    let stale_ip: IpAddr = "1.1.1.1".parse().unwrap();
+    let doh_ip: IpAddr = "140.82.113.21".parse().unwrap();
+    for source in [IpSource::Cache, IpSource::Doh, IpSource::DohCache] {
+        h.cache.put_last_good(LastGoodEntry {
+            domain: "example.com".into(),
+            ip: stale_ip,
+            source,
+            saved_at: now(),
+            catalog_version: 0,
+            mode: None,
+        });
+        h.resolver.answers.lock().push_back(Ok(DohResolution {
+            ips: vec![doh_ip],
+            source: DohSource::Primary,
+            endpoint: "primary".into(),
+            stale: false,
+            ttl: 60,
+            fallback_used: false,
+        }));
+        let mut cursor = match h.engine.route("example.com", 443, true) {
+            Route::Group(cursor) => cursor,
+            _ => panic!("expected a group route"),
+        };
+        let first = cursor
+            .next_plan()
+            .await
+            .expect("the resolver must still offer an address");
+        assert_eq!(
+            (first.ip, first.source),
+            (doh_ip, IpSource::Doh),
+            "a remembered {source} route with no user/catalog entry must be dropped"
+        );
+        assert!(
+            cursor.next_plan().await.is_none(),
+            "the stale remembered address must not reappear as a candidate"
+        );
+    }
+}
+
+/// Before the catalog loads, a DoH-only domain keeps its remembered route.
+#[tokio::test]
+async fn a_last_good_survives_when_the_catalog_never_loaded() {
+    let h = harness(&["example.com"], RoutePolicy::direct());
+    *h.remote.catalog.lock() = false;
+    *h.remote.ips.lock() = None;
+    let cache_ip: IpAddr = "1.1.1.1".parse().unwrap();
+    h.cache.put_last_good(LastGoodEntry {
+        domain: "example.com".into(),
+        ip: cache_ip,
+        source: IpSource::Cache,
+        saved_at: now(),
+        catalog_version: 0,
+        mode: None,
+    });
+
+    let mut cursor = match h.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    let first = cursor
+        .next_plan()
+        .await
+        .expect("the remembered route must still be planned");
+    assert_eq!(
+        (first.ip, first.source),
+        (cache_ip, IpSource::Cache),
+        "a DoH-only domain keeps its remembered route before the catalog loads"
+    );
+}
+
 /// A remembered route older than `last_good_days` is a hint that expired: it
 /// must not become a candidate, while the catalog still does.
 #[tokio::test]
@@ -171,6 +247,42 @@ fn a_cached_plan_the_catalog_no_longer_serves_is_forgotten() {
         "the forgotten plan must be removed from the cache"
     );
 }
+/// With no user or catalog address, an unowned cached plan is forgotten too.
+#[test]
+fn an_unowned_cached_plan_is_forgotten_once_the_catalog_loads_without_it() {
+    let h = harness(&["example.com"], RoutePolicy::direct());
+    *h.remote.catalog.lock() = true;
+    *h.remote.ips.lock() = None;
+    for source in [IpSource::Cache, IpSource::Doh, IpSource::DohCache] {
+        let mut plan = test_plan(TlsMode::Direct, None);
+        plan.source = source;
+        h.engine.remember_plan_arc(Arc::new(plan));
+        assert!(
+            h.engine.cached_plan("example.com", 443, true).is_none(),
+            "a {source} plan with no user/catalog entry must be forgotten"
+        );
+        assert_eq!(
+            h.engine.plan_cache_len(),
+            0,
+            "the unowned plan must be removed from the cache"
+        );
+    }
+}
+
+/// Before the catalog loads, an unowned cached plan is still served.
+#[test]
+fn an_unowned_cached_plan_survives_before_the_catalog_loads() {
+    let h = harness(&["example.com"], RoutePolicy::direct());
+    *h.remote.catalog.lock() = false;
+    let mut plan = test_plan(TlsMode::Direct, None);
+    plan.source = IpSource::Cache;
+    h.engine.remember_plan_arc(Arc::new(plan));
+    assert!(
+        h.engine.cached_plan("example.com", 443, true).is_some(),
+        "a DoH-only plan must survive before the catalog loads"
+    );
+}
+
 /// `ip_rejected` is the same verdict for every source: a black-listed address
 /// is out whether the cache, the catalog or DoH offered it.
 #[tokio::test]

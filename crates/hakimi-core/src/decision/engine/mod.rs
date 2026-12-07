@@ -513,12 +513,14 @@ impl DecisionEngine {
     /// - `User` — valid only while the user's table still lists it: removing
     ///   the entry must retire the remembered address at once, the same way a
     ///   catalog rule retiring does.
-    /// - `Cache`/`Doh`/`DohCache` — neither the catalog nor the user table was
-    ///   ever theirs to revoke, so they pass unchecked.
+    /// - `Cache`/`Doh`/`DohCache` — valid only while the discovered source
+    ///   still speaks for the domain: once a loaded catalog has no address and
+    ///   the user table lists none either, the remembered address has no owner
+    ///   to vouch for it. Before the catalog loads, DoH-only domains keep it.
     ///
     /// `user` is the domain's list from the snapshot the caller already read;
-    /// the catalog lookup happens here because only the `Remote` branch needs
-    /// it.
+    /// the catalog is always looked up here so every source sees the same
+    /// "catalog loaded, domain absent" verdict.
     pub(super) fn route_still_serves(
         &self,
         domain: &str,
@@ -526,11 +528,7 @@ impl DecisionEngine {
         source: IpSource,
         user: Option<&[IpAddr]>,
     ) -> bool {
-        let (remote, available) = if source == IpSource::Remote {
-            self.remote.remote_ips_with_catalog(domain)
-        } else {
-            (None, false)
-        };
+        let (remote, available) = self.remote.remote_ips_with_catalog(domain);
         self.route_still_serves_in(user, remote.as_deref(), available, ip, source)
     }
 
@@ -548,7 +546,10 @@ impl DecisionEngine {
         match source {
             IpSource::Remote => !remote_available || remote.is_some_and(|ips| ips.contains(&ip)),
             IpSource::User => user.is_some_and(|ips| ips.contains(&ip)),
-            IpSource::Cache | IpSource::Doh | IpSource::DohCache => true,
+            // A loaded catalog with no address for this domain leaves the cache unowned.
+            IpSource::Cache | IpSource::Doh | IpSource::DohCache => {
+                !remote_available || user.is_some() || remote.is_some()
+            }
         }
     }
 }
