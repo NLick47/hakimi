@@ -449,6 +449,26 @@ pub fn default_groups() -> Vec<GroupConfig> {
             "https://translate.google.com/",
         ),
     ];
+
+    #[cfg(target_os = "android")]
+    groups.push(group(
+        "google-play",
+        "Google Play",
+        vec![
+            plain("play.googleapis.com"),
+            plain("play-fe.googleapis.com"),
+            plain("play.google.com"),
+            plain("android.clients.google.com"),
+            plain("www.googleapis.com"),
+            plain("android.googleapis.com"),
+            plain("xn--ngstr-lra8j.com"),
+            plain("*.xn--ngstr-lra8j.com"),
+        ],
+        RoutePolicy::direct(),
+        true,
+        "https://play.google.com/",
+    ));
+
     // The SNI is a real name for the site, so verification follows it.
     for id in ["gmail", "chrome-web-store"] {
         if let Some(group) = groups.iter_mut().find(|group| group.id == id) {
