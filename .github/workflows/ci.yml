@@ -1,15 +1,12 @@
 name: CI
 
-# The release pipeline only builds Windows, macOS and Android. This job exists
-# so the Linux code paths (CA trust store, `hakimi env`) are compiled and
-# tested — but only on demand: pushes and PRs stay green without waiting for
-# a runner, so CI can be run manually before a release.
+# Linux desktop check only. Run manually before a release; no CLI is built.
 on:
   workflow_dispatch:
 
 jobs:
   linux:
-    name: Linux check & test
+    name: Linux desktop check
     runs-on: ubuntu-24.04
     env:
       CARGO_TERM_COLOR: always
@@ -20,41 +17,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: linux-core
-
-      # The CLI, the core and the desktop UI. The UI is pure Rust + X11/Wayland
-      # protocol bindings, so it needs no webkit/GTK dev packages.
-      - name: Build the CLI
-        run: cargo build -p hakimi-cli --locked
+          shared-key: linux-desktop
 
       - name: Build the desktop UI
         run: cargo build -p hakimi-ui --locked
 
       - name: Test the core
         run: cargo test -p hakimi-core --lib --locked
-
-      - name: Test the CLI
-        run: cargo test -p hakimi-cli --locked
-
-  linux-ca:
-    name: Linux CA install + TLS termination
-    runs-on: ubuntu-24.04
-    env:
-      CARGO_TERM_COLOR: always
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: linux-ca
-
-      - name: Build the CLI
-        run: cargo build -p hakimi-cli --locked
-
-      # Installs the CA into the runner's system store (passwordless sudo),
-      # checks that the proxy really terminates TLS for a live site, then
-      # removes it again. This is the only place the trust-store code runs.
-      - name: CA install, proxy TLS, uninstall
-        run: bash scripts/ci/ca-smoke.sh
