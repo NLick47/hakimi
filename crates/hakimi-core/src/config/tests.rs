@@ -258,8 +258,42 @@ fn defaults_validate_and_match_document() {
     }
     let eh = config.group("eh").unwrap();
     assert!(eh.enabled);
-    assert!(config.groups.iter().all(|group| group.enabled));
+    assert!(
+        config.groups.iter().all(|group| group.enabled),
+        "every shipped group starts enabled"
+    );
     assert!(config.group("poipiku").is_none());
+    let google = config.group("google").unwrap();
+    assert_eq!(
+        config.matcher().unwrap().match_host("myaccount.google.com"),
+        Some("google")
+    );
+    assert_eq!(
+        google.route_for("myaccount.google.com"),
+        &RoutePolicy::sni(vec!["accounts.google.com.".to_string()]),
+        "account pages share the accounts.google.com SNI route"
+    );
+    assert_eq!(
+        config.matcher().unwrap().match_host("waa-pa.clients6.google.com"),
+        Some("google")
+    );
+    assert_eq!(
+        google.route_for("waa-pa.clients6.google.com"),
+        &RoutePolicy::sni(vec!["waa-pa.clients6.google.com.".to_string()]),
+        "the WAA endpoint needs its own SNI for the matching certificate"
+    );
+    let gmail = config.group("gmail").unwrap();
+    assert_eq!(
+        config.matcher().unwrap().match_host("lh3.google.com"),
+        Some("gmail")
+    );
+    assert_eq!(
+        gmail.route_for("lh3.google.com"),
+        &RoutePolicy::sni(vec!["g.cn".to_string()]),
+        "Google Photos image host inherits Gmail's SNI route"
+    );
+    let reddit = config.group("reddit");
+    assert!(reddit.is_none(), "reddit is no longer shipped");
     // The adult sites ship enabled with their own CDN domains.
     let hitomi = config.group("hitomi").unwrap();
     assert!(hitomi.enabled);

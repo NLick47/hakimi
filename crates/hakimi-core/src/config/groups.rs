@@ -387,6 +387,14 @@ pub fn default_groups() -> Vec<GroupConfig> {
                     RoutePolicy::sni(vec!["accounts.google.com.".to_string()]),
                 ),
                 plain("accounts.google.com.hk"),
+                DomainRule::routed(
+                    "myaccount.google.com",
+                    RoutePolicy::sni(vec!["accounts.google.com.".to_string()]),
+                ),
+                DomainRule::routed(
+                    "waa-pa.clients6.google.com",
+                    RoutePolicy::sni(vec!["waa-pa.clients6.google.com.".to_string()]),
+                ),
             ],
             RoutePolicy::sni(vec![
                 "www.google.com.".to_string(),
@@ -403,6 +411,7 @@ pub fn default_groups() -> Vec<GroupConfig> {
                     "mail.google.com",
                     RoutePolicy::sni(vec!["mail.google.com.".to_string()]),
                 ),
+                plain("lh3.google.com"),
                 plain("*.gstatic.com"),
                 plain("*.googleusercontent.com"),
                 plain("workspace.google.com"),
@@ -440,7 +449,7 @@ pub fn default_groups() -> Vec<GroupConfig> {
             "https://translate.google.com/",
         ),
     ];
-    // Fake SNI, so verification follows the SNI.
+    // The SNI is a real name for the site, so verification follows it.
     for id in ["gmail", "chrome-web-store"] {
         if let Some(group) = groups.iter_mut().find(|group| group.id == id) {
             group.verify = VerifyMode::Sni;

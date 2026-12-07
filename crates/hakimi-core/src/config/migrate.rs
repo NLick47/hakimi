@@ -3,11 +3,11 @@
 //! Field renames live in serde (`alias`), not here — migrations only upgrade
 //! shapes. Every `apply` is idempotent and leaves user-customized values alone.
 
-use super::{AdvancedConfig, AppConfig, DownloadConfig, ImageRelayRule};
+use super::{AdvancedConfig, AppConfig, DohConfig, DownloadConfig, ImageRelayRule};
 
 /// Shape version this build writes. Bump when adding a migration; files
 /// without the field deserialize as 0 and catch up in one load.
-pub const SCHEMA_VERSION: u32 = 7;
+pub const SCHEMA_VERSION: u32 = 8;
 
 type MigrationFn = fn(&mut AppConfig) -> bool;
 
@@ -58,6 +58,12 @@ static MIGRATIONS: &[Migration] = &[
         applies_below: Some(7),
         apply: migrate_download_min_size_default,
     },
+    Migration {
+        version: "0.1.14",
+        describe: "an untouched DoH primary/fallback adopts the new endpoints",
+        applies_below: Some(8),
+        apply: migrate_doh_endpoints,
+    },
 ];
 
 /// Run every applicable migration in order, then stamp the schema version.
@@ -94,6 +100,21 @@ fn fold_default<T: PartialEq + Clone>(field: &mut T, old_default: &T, current_de
     } else {
         false
     }
+}
+
+fn migrate_doh_endpoints(config: &mut AppConfig) -> bool {
+    let current = DohConfig::default();
+    let primary = fold_default(
+        &mut config.doh.primary,
+        &"https://doh.cleanbrowsing.org/doh/security-filter/".to_string(),
+        &current.primary,
+    );
+    let fallback = fold_default(
+        &mut config.doh.fallback,
+        &"https://doh.applied-privacy.net/query".to_string(),
+        &current.fallback,
+    );
+    primary || fallback
 }
 
 fn migrate_http1_hosts(config: &mut AppConfig) -> bool {
@@ -285,6 +306,18 @@ mod tests {
         custom.advanced.download.min_size_bytes = 4 * 1024 * 1024;
         run_migrations(&mut custom);
         assert_eq!(custom.advanced.download.min_size_bytes, 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn old_doh_defaults_fold_onto_the_new_endpoints() {
+        let mut config = AppConfig::default();
+        config.schema_version = 7;
+        config.doh.primary = "https://doh.cleanbrowsing.org/doh/security-filter/".into();
+        config.doh.fallback = "https://doh.applied-privacy.net/query".into();
+        run_migrations(&mut config);
+        let shipped = DohConfig::default();
+        assert_eq!(config.doh.primary, shipped.primary);
+        assert_eq!(config.doh.fallback, shipped.fallback);
     }
 
     /// The first version of the settings card created the rule on the first

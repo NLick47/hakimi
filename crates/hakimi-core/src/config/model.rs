@@ -73,8 +73,8 @@ pub struct DohConfig {
 impl Default for DohConfig {
     fn default() -> Self {
         Self {
-            primary: "https://doh.cleanbrowsing.org/doh/security-filter/".to_string(),
-            fallback: "https://doh.applied-privacy.net/query".to_string(),
+            primary: "https://edge.1molchuan.top/linuxdo".to_string(),
+            fallback: "https://doh.cleanbrowsing.org/doh/security-filter/".to_string(),
             custom: Vec::new(),
         }
     }
