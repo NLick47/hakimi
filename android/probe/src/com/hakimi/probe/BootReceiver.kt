@@ -20,9 +20,13 @@ class BootReceiver : BroadcastReceiver() {
         }
         if (!Prefs.desired(context)) return
 
-        val vpn = Prefs.mode(context) == Prefs.MODE_VPN
-        val target = if (vpn) HakimiVpnService::class.java else ProxyService::class.java
-        val action = if (vpn) HakimiVpnService.ACTION_START else ProxyService.ACTION_START
+        val target: Class<*>
+        val action: String
+        when (Prefs.mode(context)) {
+            Prefs.MODE_VPN -> { target = HakimiVpnService::class.java; action = HakimiVpnService.ACTION_START }
+            Prefs.MODE_TUN -> { target = TunService::class.java; action = TunService.ACTION_START }
+            else -> { target = ProxyService::class.java; action = ProxyService.ACTION_START }
+        }
         try {
             val serviceIntent = Intent(context, target).setAction(action)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -30,7 +34,7 @@ class BootReceiver : BroadcastReceiver() {
             } else {
                 context.startService(serviceIntent)
             }
-            Log.i(TAG, "restored ${if (vpn) "VPN" else "proxy"} mode after system event")
+            Log.i(TAG, "restored ${target.simpleName} after system event")
         } catch (error: Throwable) {
             Log.w(TAG, "restore after boot failed", error)
         }

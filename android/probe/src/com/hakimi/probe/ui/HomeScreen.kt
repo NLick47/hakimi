@@ -9,6 +9,7 @@ import android.widget.TextView
 import com.hakimi.probe.HakimiVpnService
 import com.hakimi.probe.Prefs
 import com.hakimi.probe.R
+import com.hakimi.probe.TunService
 
 class HomeScreen(private val context: Context, private val host: Host) {
     val view: ScrollView = ScrollView(context).apply {
@@ -80,22 +81,25 @@ class HomeScreen(private val context: Context, private val host: Host) {
     }
 
     fun refresh(data: CoreData) {
-        val vpnMode = Prefs.mode(context) == Prefs.MODE_VPN
-        val vpnActive = vpnMode && HakimiVpnService.active
+        val mode = Prefs.mode(context)
+        val vpnMode = mode == Prefs.MODE_VPN || mode == Prefs.MODE_TUN
+        val needsCa = mode != Prefs.MODE_TUN
+        val vpnActive = vpnMode && (mode == Prefs.MODE_TUN && TunService.active ||
+            mode == Prefs.MODE_VPN && HakimiVpnService.active)
         ring.setActive(data.running || vpnActive)
-        heroAction.visibility = if (!host.caReady) View.GONE else View.VISIBLE
+        heroAction.visibility = if (!host.caReady && needsCa) View.GONE else View.VISIBLE
 
         when {
-            !host.caReady -> {
+            needsCa && !host.caReady -> {
                 heroTitle.text = "正在检查环境"
                 heroSubtitle.text = "读取证书与核心状态"
                 heroAction.text = ""
                 heroAction.isEnabled = false
             }
-            !data.userCaTrusted -> {
+            needsCa && !data.userCaTrusted -> {
                 if (!host.caLockReady) {
                     heroTitle.text = "需要设置锁屏"
-                    heroSubtitle.text = "Android 11 及以上安装 CA 需要锁屏"
+                    heroSubtitle.text = "安装 CA 需要先设置锁屏"
                     bindAction("设置") { host.openCaSetup() }
                 } else {
                     heroTitle.text = "需要安装证书"
@@ -104,11 +108,12 @@ class HomeScreen(private val context: Context, private val host: Host) {
                 }
             }
             vpnMode && vpnActive -> {
-                heroTitle.text = "VPN 已开启"
-                heroSubtitle.text = if (data.running) {
-                    captureSummary()
-                } else {
-                    "核心重连中"
+                val tun = mode == Prefs.MODE_TUN
+                heroTitle.text = if (tun) "TUN 已开启" else "VPN 已开启"
+                heroSubtitle.text = when {
+                    tun -> "透明分片 · 无需证书"
+                    data.running -> captureSummary()
+                    else -> "核心重连中"
                 }
                 bindAction("暂停") { host.toggleAcceleration() }
             }
@@ -232,13 +237,7 @@ class HomeScreen(private val context: Context, private val host: Host) {
     }
 
     private fun updateWarning(data: CoreData) {
-        val vpnMode = Prefs.mode(context) == Prefs.MODE_VPN
-        val vpnActive = vpnMode && HakimiVpnService.active
-        if (vpnMode && vpnActive && !data.running) {
-            warningTitle.text = "核心未运行"
-            warningSubtitle.text = "目标站点暂时直连，正在重试"
-            warning.visibility = View.VISIBLE
-        } else if (data.proxyError.isNotEmpty()) {
+        if (data.proxyError.isNotEmpty()) {
             warningTitle.text = "核心服务异常"
             warningSubtitle.text = data.proxyError
             warning.visibility = View.VISIBLE

@@ -42,10 +42,11 @@ class Sheet(
     // The dialog window spans the whole screen so an outside tap is consumed
     // by this scrim instead of falling through to the activity and re-opening
     // the sheet that was just dismissed.
+    private var dismissOnOutside = true
     private val overlay = FrameLayout(context).apply {
         isClickable = true
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        setOnClickListener { dismiss() }
+        setOnClickListener { if (dismissOnOutside) dismiss() }
     }
 
     // Sticky action bar. It lives outside the scroll view so save/cancel stays
@@ -127,6 +128,11 @@ class Sheet(
             setDimAmount(0.30f)
             setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
         }
+    }
+
+    fun setDismissOnOutside(allow: Boolean) {
+        dismissOnOutside = allow
+        setCanceledOnTouchOutside(allow)
     }
 
     fun add(view: View, params: LinearLayout.LayoutParams? = null): Sheet {

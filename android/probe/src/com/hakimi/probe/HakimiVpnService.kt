@@ -228,7 +228,7 @@ class HakimiVpnService : VpnService() {
 
     private fun establishVpn(port: Int) {
         if (!Prefs.vpnSupported()) {
-            lastError = "VPN 模式需要 Android 10 及以上"
+            lastError = "当前系统不支持 VPN 模式"
             notice("hakimi VPN", lastError)
             return
         }
@@ -271,8 +271,8 @@ class HakimiVpnService : VpnService() {
         // A builder without an allowlist captures everything, so an empty
         // allowlist has to abort instead of quietly widening the scope.
         if (scopeOnly && allowed.isEmpty()) {
-            lastError = "接管范围内还没有应用"
-            notice("hakimi VPN", "请在「接管范围」里至少选择一个应用")
+            lastError = "还没有选择应用"
+            notice("hakimi VPN", "请先选择至少一个应用")
             return
         }
         if (scopeOnly) {

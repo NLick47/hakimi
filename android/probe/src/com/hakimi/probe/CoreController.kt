@@ -54,6 +54,17 @@ object CoreController {
         }
     }
 
+    /** Initialize the native core without the HTTP proxy; TUN only needs the tokio runtime. */
+    fun initOnly(context: Context, ownerToken: String, callback: (Boolean, String) -> Unit) {
+        executor.execute {
+            val app = context.applicationContext
+            val initialized = runCatching { Bootstrap.init(app) }.getOrDefault(false)
+            val error = if (initialized) "" else runCatching { Native.lastError() }.getOrDefault("")
+            if (initialized) owner = ownerToken
+            main.post { callback(initialized, error) }
+        }
+    }
+
     /**
      * Stops the core only when [ownerToken] is still the active owner. A stop
      * left over from an old service therefore cannot tear down a new one.

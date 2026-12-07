@@ -1,0 +1,27 @@
+[package]
+name = "hakimi-tun"
+# Independent from the client release tag; bump when the TUN path changes.
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Android TUN transparent proxy with TLS ClientHello SNI fragmentation"
+
+[dependencies]
+hakimi-core = { path = "../hakimi-core" }
+libc = "0.2"
+smoltcp = { version = "0.14", default-features = false, features = [
+    "std",
+    "medium-ip",
+    "proto-ipv4",
+    "socket-tcp",
+    "phy-tuntap_interface",
+    "log",
+] }
+tokio = { workspace = true }
+tracing.workspace = true
+
+[dev-dependencies]
+rustls.workspace = true
+rustls-pki-types.workspace = true
+webpki-roots.workspace = true

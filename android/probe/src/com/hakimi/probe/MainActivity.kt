@@ -56,6 +56,7 @@ import com.hakimi.probe.ui.monospace
 import com.hakimi.probe.ui.padBottomForSystemBars
 import com.hakimi.probe.ui.padTopForSystemBars
 import com.hakimi.probe.ui.rounded
+import com.hakimi.probe.ui.row
 import com.hakimi.probe.ui.selectableBackground
 import com.hakimi.probe.ui.text
 import org.json.JSONArray
@@ -186,6 +187,7 @@ class MainActivity : Activity(), Host {
 
     /** The launch-time resume runs once per Activity, not on every onResume. */
     private var autoStartAttempted = false
+    private var guideShown = false
 
     /** The revoked-grant prompt is offered once per process. */
     private var consentPrompted = false
@@ -337,7 +339,9 @@ class MainActivity : Activity(), Host {
         handler.removeCallbacks(pollTask)
         handler.post(pollTask)
         handler.post {
-            if (resumed) maybeAutoCheckUpdate()
+            if (!resumed) return@post
+            maybeShowGuide()
+            maybeAutoCheckUpdate()
         }
     }
 
@@ -362,6 +366,14 @@ class MainActivity : Activity(), Host {
         }
     }
 
+    private fun maybeShowGuide() {
+        if (guideShown || Prefs.guideDone(this) || isFinishing || isDestroyed) return
+        if (autoStartPending) return
+        if (caSheet?.isShowing() == true) return
+        guideShown = true
+        showModeSheet(guide = true)
+    }
+
     private fun maybeAutoStart() {
         // An explicit "start" request always wins, even from a warm Activity.
         if (autoStartPending) {
@@ -378,7 +390,7 @@ class MainActivity : Activity(), Host {
         // A refused consent dialog must not reopen on the next resume.
         if (consentPrompted) return
         // The CA sheet is pushed once; the home screen already explains the rest.
-        if (!userCaTrusted && autoStartAttempted) return
+        if (Prefs.mode(this) != Prefs.MODE_TUN && !userCaTrusted && autoStartAttempted) return
         autoStartAttempted = true
         resumeDesired()
     }
@@ -387,7 +399,7 @@ class MainActivity : Activity(), Host {
     private fun resumeDesired() {
         val userInitiated = autoStartUserInitiated
         autoStartUserInitiated = false
-        if (!userCaTrusted) {
+        if (Prefs.mode(this) != Prefs.MODE_TUN && !userCaTrusted) {
             startAfterCaInstall = true
             openCaSetup()
             return
@@ -527,23 +539,28 @@ class MainActivity : Activity(), Host {
         val now = SystemClock.elapsedRealtime()
         if (now - lastAccelToggle < 800L) return
         lastAccelToggle = now
-        if (data.running || HakimiVpnService.active) stopAcceleration() else startAcceleration(true)
+        if (data.running || vpnActive()) stopAcceleration() else startAcceleration(true)
     }
+
+    private fun isVpnMode(mode: String = Prefs.mode(this)): Boolean =
+        mode == Prefs.MODE_VPN || mode == Prefs.MODE_TUN
+
+    private fun vpnServiceClass(): Class<*> =
+        if (Prefs.mode(this) == Prefs.MODE_TUN) TunService::class.java else HakimiVpnService::class.java
+
+    private fun vpnActive(): Boolean =
+        if (Prefs.mode(this) == Prefs.MODE_TUN) TunService.active else HakimiVpnService.active
 
     /**
      * @param userInitiated a tap on 开启, which may always reopen the consent
      * dialog; an automatic resume defers to [consentPrompted] instead.
      */
     private fun startAcceleration(userInitiated: Boolean = false) {
-        // In VPN mode a running core is not the goal: the tunnel is. A core
-        // without a tunnel is exactly the broken state a start must repair.
-        val alreadyRunning = if (Prefs.mode(this) == Prefs.MODE_VPN) {
-            HakimiVpnService.active
-        } else {
-            data.running
-        }
+        // In VPN mode the tunnel is the goal, not a running core.
+        val alreadyRunning = if (isVpnMode()) vpnActive() else data.running
         if (alreadyRunning || starting) return
-        if (!userCaTrusted) {
+        // TUN mode does not terminate TLS, so no CA installation is needed.
+        if (Prefs.mode(this) != Prefs.MODE_TUN && !userCaTrusted) {
             startAfterCaInstall = true
             openCaSetup()
             return
@@ -551,9 +568,14 @@ class MainActivity : Activity(), Host {
         startAfterCaInstall = false
         requestNotificationPermission()
 
-        if (Prefs.mode(this) == Prefs.MODE_VPN) {
-            if (!Prefs.vpnSupported()) {
-                showSnack("VPN 模式需要 Android 10 及以上", error = true)
+        if (isVpnMode()) {
+            val tun = Prefs.mode(this) == Prefs.MODE_TUN
+            if (tun && !Prefs.tunSupported()) {
+                showSnack("当前系统不支持 TUN 模式", error = true)
+                return
+            }
+            if (!tun && !Prefs.vpnSupported()) {
+                showSnack("当前系统不支持 VPN 模式", error = true)
                 return
             }
             val consent = VpnService.prepare(this)
@@ -595,9 +617,12 @@ class MainActivity : Activity(), Host {
         render()
         try {
             startServiceCompat(
-                Intent(this, HakimiVpnService::class.java).setAction(HakimiVpnService.ACTION_START)
+                Intent(this, vpnServiceClass()).setAction(
+                    if (Prefs.mode(this) == Prefs.MODE_TUN) TunService.ACTION_START
+                    else HakimiVpnService.ACTION_START
+                )
             )
-            showSnack("正在建立 VPN…")
+            showSnack(if (Prefs.mode(this) == Prefs.MODE_TUN) "正在建立 TUN 透明代理…" else "正在建立 VPN…")
         } catch (error: Throwable) {
             starting = false
             render()
@@ -620,7 +645,7 @@ class MainActivity : Activity(), Host {
     private fun watchdogStart() {
         handler.postDelayed({
             if (isFinishing) return@postDelayed
-            if (starting && !data.running && !HakimiVpnService.active) {
+            if (starting && !data.running && !vpnActive()) {
                 val message = runCatching { Native.lastError() }.getOrDefault("")
                 showSnack(message.ifEmpty { "启动超时，请查看运行日志" }, error = true)
             }
@@ -632,17 +657,19 @@ class MainActivity : Activity(), Host {
     private fun stopAcceleration() {
         starting = false
         startAfterCaInstall = false
-        if (Prefs.mode(this) == Prefs.MODE_VPN) {
-            if (Prefs.systemAlwaysOn(this)) {
+        if (isVpnMode()) {
+            if (Prefs.mode(this) == Prefs.MODE_VPN && Prefs.systemAlwaysOn(this)) {
                 showAlwaysOnStop()
                 return
             }
             try {
                 startService(
-                    Intent(this, HakimiVpnService::class.java)
-                        .setAction(HakimiVpnService.ACTION_STOP)
+                    Intent(this, vpnServiceClass()).setAction(
+                        if (Prefs.mode(this) == Prefs.MODE_TUN) TunService.ACTION_STOP
+                        else HakimiVpnService.ACTION_STOP
+                    )
                 )
-                showSnack("正在停止 VPN…")
+                showSnack(if (Prefs.mode(this) == Prefs.MODE_TUN) "正在停止 TUN…" else "正在停止 VPN…")
             } catch (error: Throwable) {
                 showSnack("停止失败：${error.message}", error = true)
             }
@@ -676,34 +703,73 @@ class MainActivity : Activity(), Host {
     }
 
     override fun chooseMode() {
+        showModeSheet(guide = false)
+    }
+
+    private fun showModeSheet(guide: Boolean) {
         val current = Prefs.mode(this)
-        val sheet = Sheet(this, "运行模式", "浏览器流量进入核心的方式")
+        val sheet = Sheet(
+            this,
+            if (guide) "选择接管模式" else "运行模式",
+            if (guide) "先选一个适合你的方式" else "选择加速方式"
+        )
+        if (guide) {
+            sheet.setDismissOnOutside(false)
+            sheet.setCancelable(false)
+            sheet.add(text(
+                "TUN 可能影响其他应用，建议设置接管范围。",
+                12f,
+                Palette.TEXT_2
+            ).apply { setLineSpacing(dp(4f).toFloat(), 1f) })
+            sheet.space(8f)
+            sheet.setOnDismissListener { Prefs.setGuideDone(this, true) }
+        }
         sheet.add(modeOption(
-            "本地代理",
-            "浏览器手动配置代理地址",
+            "浏览器 · 本地代理",
+            "手动配置代理地址",
+            null,
             current == Prefs.MODE_PROXY
         ) {
             sheet.dismiss()
             applyMode(Prefs.MODE_PROXY)
         })
-        sheet.add(divider(), LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            dp(1f)
-        ))
-        sheet.add(modeOption(
-            "VPN · 全部应用",
-            "HTTP(S) 走加速 · Android 10+",
-            current == Prefs.MODE_VPN
-        ) {
-            sheet.dismiss()
-            applyMode(Prefs.MODE_VPN)
-        })
+        if (Prefs.vpnSupported()) {
+            sheet.add(divider(), LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(1f)
+            ))
+            sheet.add(modeOption(
+                "浏览器 · VPN",
+                "系统代理 · 需证书",
+                "10+",
+                current == Prefs.MODE_VPN
+            ) {
+                sheet.dismiss()
+                applyMode(Prefs.MODE_VPN)
+            })
+        }
+        if (Prefs.tunSupported()) {
+            sheet.add(divider(), LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(1f)
+            ))
+            sheet.add(modeOption(
+                "应用 · TUN",
+                "透明接管 · 无需证书",
+                "8+ · 测试",
+                current == Prefs.MODE_TUN
+            ) {
+                sheet.dismiss()
+                applyMode(Prefs.MODE_TUN)
+            })
+        }
         sheet.show()
     }
 
     private fun modeOption(
         title: String,
         subtitle: String,
+        badge: String?,
         selected: Boolean,
         action: () -> Unit,
     ): View {
@@ -714,7 +780,14 @@ class MainActivity : Activity(), Host {
             background = selectableBackground()
         }
         val texts = column()
-        texts.addView(text(title, 14.5f, Palette.TEXT, medium = true))
+        val titleRow = row()
+        titleRow.addView(text(title, 14.5f, Palette.TEXT, medium = true))
+        if (badge != null) {
+            titleRow.addView(text(badge, 9f, Palette.MUTED).apply {
+                setPadding(dp(5f), 0, 0, 0)
+            })
+        }
+        texts.addView(titleRow)
         texts.addView(text(subtitle, 11.5f, Palette.MUTED).apply {
             setPadding(0, dp(3f), 0, 0)
         })
@@ -742,11 +815,16 @@ class MainActivity : Activity(), Host {
         }
         if (mode == Prefs.MODE_VPN) {
             if (!Prefs.vpnSupported()) {
-                Sheets.info(this, "VPN 模式", "VPN 模式需要 Android 10 及以上。")
+                Sheets.info(this, "VPN 模式", "当前系统不支持 VPN 模式。")
                 return
             }
             if (!userCaTrusted) {
                 openCaSetup()
+                return
+            }
+        } else if (mode == Prefs.MODE_TUN) {
+            if (!Prefs.tunSupported()) {
+                Sheets.info(this, "TUN 模式", "当前系统不支持 TUN 模式。")
                 return
             }
         } else if (Prefs.systemAlwaysOn(this)) {
@@ -761,7 +839,7 @@ class MainActivity : Activity(), Host {
             return
         }
 
-        if (data.running || HakimiVpnService.active) {
+        if (data.running || vpnActive()) {
             Sheets.confirm(
                 this,
                 "切换运行模式",
@@ -774,19 +852,24 @@ class MainActivity : Activity(), Host {
         }
 
         Prefs.setMode(this, mode)
-        showSnack(if (mode == Prefs.MODE_VPN) "已切换到 VPN 模式" else "已切换到本地代理")
+        showSnack(when (mode) {
+            Prefs.MODE_VPN -> "已切换到 VPN 模式"
+            Prefs.MODE_TUN -> "已切换到 TUN 透明模式"
+            else -> "已切换到本地代理"
+        })
         render()
     }
 
     private fun switchMode(mode: String) {
         val old = Prefs.mode(this)
-        if (old == Prefs.MODE_VPN) {
-            startService(
-                Intent(this, HakimiVpnService::class.java)
-                    .setAction(HakimiVpnService.ACTION_STOP)
+        when (old) {
+            Prefs.MODE_VPN -> startService(
+                Intent(this, HakimiVpnService::class.java).setAction(HakimiVpnService.ACTION_STOP)
             )
-        } else {
-            startService(
+            Prefs.MODE_TUN -> startService(
+                Intent(this, TunService::class.java).setAction(TunService.ACTION_STOP)
+            )
+            else -> startService(
                 Intent(this, ProxyService::class.java).setAction(ProxyService.ACTION_STOP)
             )
         }
@@ -801,7 +884,7 @@ class MainActivity : Activity(), Host {
 
     private fun waitForStop(attempt: Int, then: () -> Unit) {
         val busy = runCatching { Native.isProxyRunning() }.getOrDefault(false) ||
-            HakimiVpnService.active
+            HakimiVpnService.active || TunService.active
         if (busy && attempt < 30) {
             handler.postDelayed({ waitForStop(attempt + 1, then) }, 150L)
         } else {
@@ -814,13 +897,13 @@ class MainActivity : Activity(), Host {
     }
 
     override fun onAppScopeChanged() {
-        if (Prefs.mode(this) == Prefs.MODE_VPN &&
-            (HakimiVpnService.active || data.running)
-        ) {
-            showSnack("正在应用接管范围…")
+        if (isVpnMode() && (vpnActive() || data.running)) {
+            showSnack("正在应用设置…")
             startService(
-                Intent(this, HakimiVpnService::class.java)
-                    .setAction(HakimiVpnService.ACTION_STOP)
+                Intent(this, vpnServiceClass()).setAction(
+                    if (Prefs.mode(this) == Prefs.MODE_TUN) TunService.ACTION_STOP
+                    else HakimiVpnService.ACTION_STOP
+                )
             )
             waitForStop(0) {
                 data = data.copy(running = false, listen = "")
@@ -1113,7 +1196,7 @@ class MainActivity : Activity(), Host {
             showSnack("正在保存设置，请稍候")
             return
         }
-        if (key == "proxy.port" && (data.running || HakimiVpnService.active)) {
+        if (key == "proxy.port" && (data.running || vpnActive())) {
             showSnack("请先停止加速，再修改本地端口", error = true)
             return
         }

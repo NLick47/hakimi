@@ -971,7 +971,7 @@ class CaSetupSheet(
         } else {
             "已保存到 $saved；设置锁屏后再回来安装"
         }
-        val sheet = Sheet(context, "先设置锁屏", "Android 11 及以上安装 CA 证书需要锁屏")
+        val sheet = Sheet(context, "先设置锁屏", "安装 CA 证书需要先设置锁屏")
         addStatus(
             sheet,
             "需要锁屏密码",
@@ -997,7 +997,7 @@ class CaSetupSheet(
             CA_AMBER_FILL,
             CA_AMBER_STROKE,
         )
-        step(sheet, 1, "保存证书", "点下方按钮保存；Android 10+ 会直接存到下载")
+        step(sheet, 1, "保存证书", "点下方按钮保存证书")
         step(
             sheet,
             2,

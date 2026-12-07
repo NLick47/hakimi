@@ -16,6 +16,13 @@ object Native {
 
     @JvmStatic external fun stopProxy()
 
+    // ---- TUN transparent forwarding (no CA required) ----
+    @JvmStatic external fun startTun(fd: Int): Boolean
+
+    @JvmStatic external fun stopTun()
+
+    @JvmStatic external fun isTunRunning(): Boolean
+
     /** Lock-free core listener health, safe to call from the main thread. */
     @JvmStatic external fun isProxyRunning(): Boolean
 

@@ -22,6 +22,9 @@ struct Host {
     tokio: tokio::runtime::Runtime,
 }
 
+/// At most one TUN session per process; it only borrows a tokio Handle.
+static TUN: Mutex<Option<hakimi_tun::TunSession>> = Mutex::new(None);
+
 /// Kept behind an `Arc` so long-running operations (probe sweeps, catalog
 /// refreshes) can release the mutex before blocking on the runtime. Holding
 /// the global lock across a sweep would stall every status poll in the UI.
@@ -829,4 +832,72 @@ pub extern "system" fn Java_com_hakimi_probe_Native_lastError(
 ) -> jstring {
     let value = LAST_ERROR.lock().clone().unwrap_or_default();
     new_string(&mut env, value)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hakimi_probe_Native_startTun(
+    _env: JNIEnv,
+    _class: JClass,
+    fd: jint,
+) -> jboolean {
+    clear_error();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if fd < 0 {
+            anyhow::bail!("invalid TUN fd");
+        }
+        let host = host()?;
+        let stale = {
+            let mut tun = TUN.lock();
+            match tun.as_ref() {
+                Some(session) if session.running() => {
+                    anyhow::bail!("TUN session already running")
+                }
+                Some(_) => tun.take(),
+                None => None,
+            }
+        };
+        drop(stale);
+        let handle = host.tokio.handle().clone();
+        let engine = host.runtime.engine();
+        let session =
+            hakimi_tun::TunSession::start(fd, handle, engine).context("starting TUN forwarding")?;
+        *TUN.lock() = Some(session);
+        Ok::<_, anyhow::Error>(())
+    }));
+    match result {
+        Ok(Ok(())) => JNI_TRUE,
+        Ok(Err(error)) => {
+            set_error(format!("{error:#}"));
+            JNI_FALSE
+        }
+        Err(_) => {
+            set_error("native panic");
+            JNI_FALSE
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hakimi_probe_Native_stopTun(_env: JNIEnv, _class: JClass) {
+    clear_error();
+    // Drop joins the TUN thread; keep it off the UI thread to avoid an ANR.
+    let session = TUN.lock().take();
+    if let Some(session) = session {
+        std::thread::spawn(move || {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(session);
+            }));
+        });
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_hakimi_probe_Native_isTunRunning(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jboolean {
+    match TUN.lock().as_ref().map(|session| session.running()) {
+        Some(true) => JNI_TRUE,
+        _ => JNI_FALSE,
+    }
 }

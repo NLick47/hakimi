@@ -21,10 +21,10 @@ object AccelerationControl {
 
     /** True when the user-visible acceleration is actually running. */
     fun isRunning(context: Context): Boolean =
-        if (Prefs.mode(context) == Prefs.MODE_VPN) {
-            HakimiVpnService.active
-        } else {
-            CoreController.isRunning()
+        when (Prefs.mode(context)) {
+            Prefs.MODE_VPN -> HakimiVpnService.active
+            Prefs.MODE_TUN -> TunService.active
+            else -> CoreController.isRunning()
         }
 
     /** Always-on VPN makes an in-app stop impossible; the Activity explains it. */
@@ -39,21 +39,32 @@ object AccelerationControl {
 
     fun start(context: Context, caTrusted: Boolean): StartResult {
         val app = context.applicationContext
-        if (!caTrusted) return StartResult.NEEDS_APP
-        if (Prefs.mode(app) == Prefs.MODE_VPN) {
-            if (!Prefs.vpnSupported()) return StartResult.NEEDS_APP
-            // Only an Activity may show the VPN consent dialog.
-            if (VpnService.prepare(app) != null) return StartResult.NEEDS_APP
-            return startService(app, HakimiVpnService::class.java, HakimiVpnService.ACTION_START)
+        when (Prefs.mode(app)) {
+            Prefs.MODE_VPN -> {
+                if (!caTrusted) return StartResult.NEEDS_APP
+                if (!Prefs.vpnSupported()) return StartResult.NEEDS_APP
+                if (VpnService.prepare(app) != null) return StartResult.NEEDS_APP
+                return startService(app, HakimiVpnService::class.java, HakimiVpnService.ACTION_START)
+            }
+            Prefs.MODE_TUN -> {
+                // TUN mode needs no CA; only the VPN consent dialog.
+                if (!Prefs.tunSupported()) return StartResult.NEEDS_APP
+                if (VpnService.prepare(app) != null) return StartResult.NEEDS_APP
+                return startService(app, TunService::class.java, TunService.ACTION_START)
+            }
+            else -> return startService(app, ProxyService::class.java, ProxyService.ACTION_START)
         }
-        return startService(app, ProxyService::class.java, ProxyService.ACTION_START)
     }
 
     fun stop(context: Context) {
         val app = context.applicationContext
-        val vpn = Prefs.mode(app) == Prefs.MODE_VPN
-        val target = if (vpn) HakimiVpnService::class.java else ProxyService::class.java
-        val action = if (vpn) HakimiVpnService.ACTION_STOP else ProxyService.ACTION_STOP
+        val target: Class<*>
+        val action: String
+        when (Prefs.mode(app)) {
+            Prefs.MODE_VPN -> { target = HakimiVpnService::class.java; action = HakimiVpnService.ACTION_STOP }
+            Prefs.MODE_TUN -> { target = TunService::class.java; action = TunService.ACTION_STOP }
+            else -> { target = ProxyService::class.java; action = ProxyService.ACTION_STOP }
+        }
         try {
             app.startService(Intent(app, target).setAction(action))
         } catch (error: Throwable) {

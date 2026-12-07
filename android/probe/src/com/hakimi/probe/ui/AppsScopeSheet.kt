@@ -54,7 +54,7 @@ class AppsScopeSheet(
             scope = Prefs.scope(context)
             allowed = Prefs.allowedApps(context).toMutableSet()
 
-            val sheet = Sheet(context, "接管范围", "哪些应用走加速", scrollable = false)
+            val sheet = Sheet(context, "接管范围", "", scrollable = false)
             this.sheet = sheet
             sheet.setOnDismissListener {
                 if (this.sheet === sheet) this.sheet = null
@@ -104,7 +104,7 @@ class AppsScopeSheet(
             sheet.show()
         } catch (error: Throwable) {
             this.sheet = null
-            host.showSnack("无法打开接管范围：${error.message}", error = true)
+            host.showSnack("无法打开应用范围：${error.message}", error = true)
         } finally {
             opening = false
         }

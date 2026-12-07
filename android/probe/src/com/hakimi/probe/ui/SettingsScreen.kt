@@ -70,9 +70,9 @@ class SettingsScreen(private val context: Context, private val host: Host) {
             LinearLayout.LayoutParams.WRAP_CONTENT
         ))
         content.addView(section("连接"))
-        modeRow = SettingRow(context, "运行模式", "本地代理 / VPN")
+        modeRow = SettingRow(context, "运行模式", "本地代理 / VPN / TUN")
         modeRow.clickOnce { host.chooseMode() }
-        scopeRow = SettingRow(context, "接管范围", "哪些应用走加速")
+        scopeRow = SettingRow(context, "接管范围", "")
         scopeRow.clickOnce { host.chooseAppScope() }
         envRow = SettingRow(context, "环境状态", "证书安装状态")
         envRow.hideChevron()
@@ -314,13 +314,19 @@ class SettingsScreen(private val context: Context, private val host: Host) {
 
     fun refresh(data: CoreData) {
         val trusted = data.userCaTrusted
-        val vpn = Prefs.mode(context) == Prefs.MODE_VPN
+        val mode = Prefs.mode(context)
+        val vpn = mode == Prefs.MODE_VPN || mode == Prefs.MODE_TUN
+        val modeLabel = when (mode) {
+            Prefs.MODE_VPN -> "VPN"
+            Prefs.MODE_TUN -> "TUN"
+            else -> "本地代理"
+        }
         val scope = Prefs.scope(context)
         modeRow.setValue(
-            if (vpn) "VPN" else "本地代理",
+            modeLabel,
             if (vpn) Palette.ACCENT else Palette.TEXT_2
         )
-        scopeRow.setSubtitle(if (vpn) "哪些应用走加速" else "仅 VPN 模式生效")
+        scopeRow.setSubtitle(if (vpn) "" else "当前模式不生效")
         scopeRow.setValue(
             scopeSummary(scope),
             when {

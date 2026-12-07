@@ -371,6 +371,11 @@ impl HakimiRuntime {
         self.config.clone()
     }
 
+    /// Shared decision engine, used by the Android TUN path to pick a Direct IP.
+    pub fn engine(&self) -> Arc<crate::decision::DecisionEngine> {
+        self.engine.clone()
+    }
+
     pub fn cache(&self) -> Arc<CacheManager> {
         self.cache.clone()
     }

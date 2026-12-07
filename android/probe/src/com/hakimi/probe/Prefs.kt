@@ -10,8 +10,10 @@ import java.util.UUID
 object Prefs {
     const val MODE_PROXY = "proxy"
     const val MODE_VPN = "vpn"
+    const val MODE_TUN = "tun"
 
     const val VPN_MIN_SDK = Build.VERSION_CODES.Q
+    const val TUN_MIN_SDK = Build.VERSION_CODES.O
 
     const val SCOPE_ALL = "all"
     const val SCOPE_EXCLUDE = "exclude"
@@ -19,6 +21,8 @@ object Prefs {
 
     private const val FILE = "hakimi"
     private const val DESIRED = "desired_running"
+    private const val GUIDE_VERSION = "guide_version"
+    private const val GUIDE_CURRENT = 3
     private const val MODE = "run_mode"
     private const val SCOPE = "vpn_scope"
     private const val EXCLUDED_APPS = "vpn_excluded_apps"
@@ -34,12 +38,23 @@ object Prefs {
 
     fun desired(context: Context): Boolean = get(context).getBoolean(DESIRED, false)
 
+    fun guideDone(context: Context): Boolean =
+        get(context).getInt(GUIDE_VERSION, 0) >= GUIDE_CURRENT
+
+    fun setGuideDone(context: Context, done: Boolean) {
+        val edit = get(context).edit()
+        if (done) edit.putInt(GUIDE_VERSION, GUIDE_CURRENT) else edit.remove(GUIDE_VERSION)
+        edit.commit()
+    }
+
     /** Control flags are written synchronously: a sticky restart may read them immediately. */
     fun setDesired(context: Context, desired: Boolean) {
         get(context).edit().putBoolean(DESIRED, desired).commit()
     }
 
     fun vpnSupported(): Boolean = Build.VERSION.SDK_INT >= VPN_MIN_SDK
+
+    fun tunSupported(): Boolean = Build.VERSION.SDK_INT >= TUN_MIN_SDK
 
     fun mode(context: Context): String {
         val saved = get(context).getString(MODE, null)
@@ -48,11 +63,20 @@ object Prefs {
             } else {
                 MODE_PROXY
             }
-        return if (saved == MODE_VPN) MODE_VPN else MODE_PROXY
+        return when (saved) {
+            MODE_VPN -> MODE_VPN
+            MODE_TUN -> MODE_TUN
+            else -> MODE_PROXY
+        }
     }
 
     fun setMode(context: Context, mode: String) {
-        get(context).edit().putString(MODE, if (mode == MODE_VPN) MODE_VPN else MODE_PROXY).commit()
+        val valid = when (mode) {
+            MODE_VPN -> MODE_VPN
+            MODE_TUN -> MODE_TUN
+            else -> MODE_PROXY
+        }
+        get(context).edit().putString(MODE, valid).commit()
     }
 
     /** Packages whose traffic bypasses the VPN entirely. Empty means none. */

@@ -13,6 +13,7 @@ crate-type = ["cdylib"]
 [dependencies]
 anyhow.workspace = true
 hakimi-core = { path = "../hakimi-core" }
+hakimi-tun = { path = "../hakimi-tun" }
 jni = "0.21"
 parking_lot.workspace = true
 serde_json.workspace = true
