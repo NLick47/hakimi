@@ -273,6 +273,27 @@ fn run(tun_fd: RawFd, stop: Arc<AtomicBool>, handle: Handle, engine: Arc<Decisio
     }
 }
 
+/// Move to the next candidate after a failed dial or a failed ClientHello.
+/// A transport failure (RST / ACK timeout) does NOT retire the address: the
+/// cursor still advances to the next candidate, but the score is untouched.
+async fn retry_target(
+    state: &mut Option<planner::Target>,
+    connect_candidates: &mut Vec<SocketAddr>,
+) -> bool {
+    let Some(t) = state.as_mut() else {
+        return false;
+    };
+    let Some(plan) = t.cursor.next_plan().await else {
+        return false;
+    };
+    let next = SocketAddr::new(plan.ip, plan.port);
+    tracing::info!(%next, "tun route fallback");
+    t.plan = Arc::new(plan);
+    t.connect_to = next;
+    *connect_candidates = vec![next];
+    true
+}
+
 async fn connect_first(
     candidates: &[SocketAddr],
 ) -> Result<(tokio::net::TcpStream, SocketAddr, u64), (String, FailureReason)> {
@@ -296,6 +317,66 @@ async fn connect_first(
     Err(last)
 }
 
+/// Dial a candidate, send the fragmented ClientHello, and retry on any dial or
+/// handshake failure. Transport failures (RST / ACK timeout) skip the current
+/// candidate without retiring its address; dial failures retire it as before.
+async fn forward_first(
+    target_state: &mut Option<planner::Target>,
+    connect_candidates: &mut Vec<SocketAddr>,
+    first_outgoing: &[Vec<u8>],
+) -> Result<(tokio::net::TcpStream, SocketAddr), String> {
+    let total_first: usize = first_outgoing.iter().map(Vec::len).sum();
+    let chunks: Vec<&Vec<u8>> = first_outgoing.iter().filter(|c| !c.is_empty()).collect();
+
+    loop {
+        let (mut stream, addr, elapsed) = match connect_first(connect_candidates).await {
+            Ok(ok) => ok,
+            Err((message, reason)) => {
+                if let Some(t) = target_state.as_mut() {
+                    planner::note_failure(&mut t.cursor, &t.plan, reason);
+                }
+                if retry_target(target_state, connect_candidates).await {
+                    continue;
+                }
+                return Err(message);
+            }
+        };
+        let _ = stream.set_nodelay(true);
+
+        let fd = stream.as_raw_fd();
+        let mut handshake_error: Option<String> = None;
+        for (index, chunk) in chunks.iter().enumerate() {
+            if let Err(error) = stream.write_all(chunk).await {
+                tracing::warn!(%addr, bytes = total_first, %error, "tun first ClientHello write failed");
+                handshake_error = Some("first ClientHello write failed".into());
+                break;
+            }
+            if index + 1 < chunks.len() {
+                // lumine's wait_for_ack: next record only after this one is ACKed.
+                if let Err(error) = tokio::task::block_in_place(|| wait_ack::wait_for_ack(fd)) {
+                    tracing::warn!(%addr, %error, "tun wait_for_ack failed");
+                    handshake_error = Some("wait_for_ack failed".into());
+                    break;
+                }
+            }
+        }
+        if let Some(reason) = handshake_error {
+            // RST/ACK timeouts are transport-level: skip this candidate without
+            // retiring the address, then dial the next one and resend the hello.
+            if retry_target(target_state, connect_candidates).await {
+                continue;
+            }
+            return Err(reason);
+        }
+
+        if let Some(t) = target_state.as_mut() {
+            t.cursor.note_tunnel_success(t.plan.clone(), elapsed);
+        }
+        tracing::info!(%addr, bytes = total_first, pieces = chunks.len(), "tun ClientHello forwarded");
+        return Ok((stream, addr));
+    }
+}
+
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 async fn bridge(
     target: IpAddress,
@@ -312,7 +393,6 @@ async fn bridge(
 
     let mut gate = ClientHelloGate::new(FRAGMENT_RECORDS);
     let mut first_outgoing: Vec<Vec<u8>> = Vec::new();
-    let target_addr;
     let mut target_state: Option<planner::Target> = None;
     let mut connect_candidates = vec![original];
 
@@ -359,48 +439,19 @@ async fn bridge(
         }
     }
 
-    let mut stream = match connect_first(&connect_candidates).await {
-        Ok((stream, addr, elapsed)) => {
-            target_addr = addr;
-            if let Some(mut t) = target_state.take() {
-                t.cursor.note_tunnel_success(t.plan, elapsed);
-            }
-            tracing::info!(%target_addr, "tun upstream connected");
-            stream
-        }
-        Err((message, reason)) => {
-            if let Some(mut t) = target_state.take() {
-                planner::note_failure(&mut t.cursor, &t.plan, reason);
-            }
-            let _ = to_poll.send(FromBridge::Failed(message)).await;
+    let (mut stream, target_addr) = match forward_first(
+        &mut target_state,
+        &mut connect_candidates,
+        &first_outgoing,
+    )
+    .await
+    {
+        Ok(ok) => ok,
+        Err(reason) => {
+            let _ = to_poll.send(FromBridge::Failed(reason)).await;
             return;
         }
     };
-    let _ = stream.set_nodelay(true);
-
-    let total_first: usize = first_outgoing.iter().map(Vec::len).sum();
-    let chunks: Vec<&Vec<u8>> = first_outgoing.iter().filter(|c| !c.is_empty()).collect();
-    let fd = stream.as_raw_fd();
-    for (index, chunk) in chunks.iter().enumerate() {
-        if let Err(error) = stream.write_all(chunk).await {
-            tracing::warn!(%target_addr, bytes = total_first, %error, "tun first ClientHello write failed");
-            let _ = to_poll
-                .send(FromBridge::Failed("first ClientHello write failed".into()))
-                .await;
-            return;
-        }
-        if index + 1 < chunks.len() {
-            // lumine's wait_for_ack: next record only after this one is ACKed.
-            if let Err(error) = tokio::task::block_in_place(|| wait_ack::wait_for_ack(fd)) {
-                tracing::warn!(%target_addr, %error, "tun wait_for_ack failed");
-                let _ = to_poll
-                    .send(FromBridge::Failed("wait_for_ack failed".into()))
-                    .await;
-                return;
-            }
-        }
-    }
-    tracing::info!(%target_addr, bytes = total_first, pieces = chunks.len(), "tun ClientHello forwarded");
 
     let mut from_app = 0usize;
     let mut to_app = 0usize;
