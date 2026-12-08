@@ -983,8 +983,8 @@ async fn doh_fallback_works_for_every_catalog_and_cap_combination() {
             let calls = harness.prober.calls.lock();
             assert_eq!(
                 calls.len(),
-                catalog_len.min(max) + 1,
-                "max={max} catalog_len={catalog_len}: every initial candidate and \
+                catalog_len + 1,
+                "max={max} catalog_len={catalog_len}: every catalog candidate and \
                  then the DoH address must be probed: {calls:?}"
             );
             assert_eq!(
@@ -995,6 +995,33 @@ async fn doh_fallback_works_for_every_catalog_and_cap_combination() {
         }
     }
 }
+#[tokio::test]
+async fn a_failed_initial_catalog_tries_the_remaining_catalog() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    harness
+        .engine
+        .config
+        .mutate(|config| {
+            config.advanced.max_candidates_per_domain = 8;
+            Ok(())
+        })
+        .unwrap();
+    *harness.remote.catalog.lock() = true;
+    let ips: Vec<IpAddr> = (1..=12)
+        .map(|last| format!("203.0.113.{last}").parse().unwrap())
+        .collect();
+    let working = ips[8];
+    *harness.remote.ips.lock() = Some(ips);
+    harness.prober.working.lock().insert(working);
+
+    let outcome = harness.engine.decide_https("example.com").await;
+
+    assert_eq!(outcome.plan.unwrap().ip, working);
+    let calls = harness.prober.calls.lock();
+    assert_eq!(calls.len(), 9);
+    assert_eq!(calls[8].0, working);
+}
+
 /// DoH is a fallback, not an unconditional second source: a healthy catalog
 /// address must satisfy the route without a lookup, even when the list is full.
 #[tokio::test]

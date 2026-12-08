@@ -276,6 +276,24 @@ impl RouteCursor {
             candidates.retain(|candidate| candidate.ip.is_ipv4());
         }
 
+        if let Some(ips) = &remote {
+            for &ip in ips.iter() {
+                if contains_ip(&candidates, ip) || engine.ip_rejected(&domain, ip) {
+                    continue;
+                }
+                if engine.ipv6_dead()
+                    && ip.is_ipv6()
+                    && candidates.iter().any(|candidate| candidate.ip.is_ipv4())
+                {
+                    continue;
+                }
+                candidates.push(Candidate {
+                    ip,
+                    source: IpSource::Remote,
+                });
+            }
+        }
+
         let mut skips: Vec<String> = Vec::new();
         let known = user
             .iter()
