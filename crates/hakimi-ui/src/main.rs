@@ -268,6 +268,7 @@ pub(crate) struct SettingsValues {
     pub catalog_ip: String,
     pub catalog_doh: String,
     pub mirror_source: String,
+    pub prewarm_enabled: bool,
     pub download_mirror: bool,
     pub download_enabled: bool,
     pub download_segments: String,
@@ -350,6 +351,11 @@ pub(crate) fn settings_values(config: &Value) -> SettingsValues {
         doh_fallback: field("doh", "fallback"),
         catalog_ip: catalog("ip"),
         catalog_doh: catalog("doh"),
+        prewarm_enabled: config
+            .get("advanced")
+            .and_then(|advanced| advanced.get("prewarmEnabled"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         download_mirror: !mirror_source.trim().is_empty(),
         mirror_source,
         download_enabled,
@@ -530,6 +536,9 @@ fn apply_setting_string(runtime: &HakimiRuntime, key: &str, value: &str) -> Opti
 fn apply_setting_bool(runtime: &HakimiRuntime, key: &str, value: bool) -> Option<String> {
     let result = runtime.config().mutate(|config| {
         match key {
+            "advanced.prewarmEnabled" => {
+                config.advanced.prewarm_enabled = value;
+            }
             "advanced.download.mirrorSource" => {
                 config.advanced.download.mirror_source = if value {
                     DEFAULT_MIRROR_SOURCE.to_string()
@@ -1523,6 +1532,9 @@ impl Ui {
         assign_str(s.cfg_catalog_ip, &st.catalog_ip);
         assign_str(s.cfg_catalog_doh, &st.catalog_doh);
         assign_str(s.cfg_mirror_source, &st.mirror_source);
+        if s.cfg_prewarm_enabled.get() != st.prewarm_enabled {
+            s.cfg_prewarm_enabled.set(st.prewarm_enabled);
+        }
         let segments: i32 = st.download_segments.parse().unwrap_or(2);
         if config_changed && s.cfg_download_segments.get() != segments {
             s.cfg_download_segments.set(segments);

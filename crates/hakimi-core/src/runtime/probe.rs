@@ -163,6 +163,9 @@ impl HakimiRuntime {
             return;
         }
         let config = self.config.snapshot();
+        if !config.advanced.prewarm_enabled {
+            return;
+        }
         let limit = config.advanced.prewarm_concurrency.clamp(1, 32);
         let semaphore = Arc::new(Semaphore::new(limit));
         let mut seen = HashSet::new();

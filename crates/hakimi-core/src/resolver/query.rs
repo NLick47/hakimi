@@ -673,13 +673,10 @@ impl Resolver {
             .send()
             .await
             .map_err(|error| {
-                // reqwest's Display repeats the request URL, including a token
-                // in the path. Keep only our already-redacted endpoint in the
-                // error that is stored in health/status and shown in exports.
                 anyhow::anyhow!(
-                    "POST {} failed: {}",
+                    "POST {} failed: {:#}",
                     redact_url(&endpoint.url),
-                    error.without_url()
+                    anyhow::Error::new(error.without_url())
                 )
             })?;
         let status = response.status();

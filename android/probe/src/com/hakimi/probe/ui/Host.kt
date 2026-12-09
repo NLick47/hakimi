@@ -38,6 +38,7 @@ interface Host {
     fun setGroupEnabled(id: String, enabled: Boolean)
     fun setDownloadMirror(enabled: Boolean)
     fun setDownloadEnabled(enabled: Boolean)
+    fun setPrewarmEnabled(enabled: Boolean)
     fun setDownloadSegments(segments: Int)
     fun setImageRelayFlag(field: String, value: Boolean)
     fun saveGroup(group: JSONObject, isNew: Boolean, done: (Boolean, String?) -> Unit)

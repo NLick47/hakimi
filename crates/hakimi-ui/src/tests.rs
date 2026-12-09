@@ -1146,6 +1146,16 @@ fn the_mirror_source_falls_back_to_the_default_only_when_absent() {
 }
 
 #[test]
+fn prewarm_is_off_unless_the_setting_is_explicitly_on() {
+    let base = serde_json::to_value(AppConfig::default()).unwrap();
+    assert!(!settings_values(&base).prewarm_enabled);
+
+    let mut on = base;
+    on["advanced"]["prewarmEnabled"] = serde_json::json!(true);
+    assert!(settings_values(&on).prewarm_enabled);
+}
+
+#[test]
 fn the_catalog_urls_fall_back_to_the_default_only_when_absent() {
     let base = serde_json::to_value(AppConfig::default()).unwrap();
     let defaults = hakimi_core::config::CatalogSources::default();

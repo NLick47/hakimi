@@ -1019,6 +1019,25 @@ class MainActivity : Activity(), Host {
         }
     }
 
+    override fun setPrewarmEnabled(enabled: Boolean) {
+        if (configSaving) {
+            showSnack("正在保存设置，请稍候")
+            return
+        }
+        val next = runCatching { JSONObject(data.configJson.toString()) }.getOrNull()
+        if (next == null) {
+            showSnack("配置尚未就绪", error = true)
+            return
+        }
+        val advanced = next.optJSONObject("advanced") ?: JSONObject().also {
+            next.put("advanced", it)
+        }
+        advanced.put("prewarmEnabled", enabled)
+        applyConfig(next) { ok, error ->
+            showSnack(if (ok) "设置已保存" else (error ?: "保存失败"), error = !ok)
+        }
+    }
+
     override fun setDownloadSegments(segments: Int) {
         if (segments !in 2..8) {
             showSnack("下载线程需在 2–8 之间", error = true)

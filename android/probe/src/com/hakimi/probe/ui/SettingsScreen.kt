@@ -40,6 +40,7 @@ class SettingsScreen(private val context: Context, private val host: Host) {
     private lateinit var dohFallbackRow: SettingRow
     private lateinit var ipCatalogRow: SettingRow
     private lateinit var dohCatalogRow: SettingRow
+    private lateinit var prewarmRow: SwitchRow
     private lateinit var userIpRow: SettingRow
     private lateinit var resetCatalogRow: SettingRow
     private lateinit var mirrorRow: SwitchRow
@@ -161,8 +162,10 @@ class SettingsScreen(private val context: Context, private val host: Host) {
         userIpRow.clickOnce { host.openUserIps() }
         resetCatalogRow = SettingRow(context, "恢复默认目录", "把 IP/DoH 目录恢复为内置地址")
         resetCatalogRow.clickOnce { host.resetCatalogs() }
+        prewarmRow = SwitchRow(context, "启动预热")
+        prewarmRow.onCheckedChange = { host.setPrewarmEnabled(it) }
         content.addView(rowsCard(
-            portRow, dohPrimaryRow, dohFallbackRow,
+            portRow, dohPrimaryRow, dohFallbackRow, prewarmRow,
             ipCatalogRow, dohCatalogRow, userIpRow, resetCatalogRow
         ))
         content.addView(space(10f))
@@ -433,6 +436,8 @@ class SettingsScreen(private val context: Context, private val host: Host) {
             if (mirrorEnabled) Palette.TEXT_2 else Palette.MUTED
         )
 
+        if (!host.savingConfig) prewarmRow.setChecked(prewarmEnabled())
+
         val download = downloadConfig()
         val downloadEnabled = download?.optBoolean("enabled", true) != false
         // Keep the tap the user just made visible until the save settles.
@@ -466,6 +471,7 @@ class SettingsScreen(private val context: Context, private val host: Host) {
         mirrorRow.setBusy(host.savingConfig)
         mirrorSourceRow.setBusy(host.savingConfig)
         downloadEnabledRow.setBusy(host.savingConfig)
+        prewarmRow.setBusy(host.savingConfig)
         // The thread count has no effect while segmentation is off; a row that
         // still opens a picker would imply otherwise.
         downloadSegmentsRow.setBusy(host.savingConfig || !downloadEnabled)
@@ -612,6 +618,11 @@ class SettingsScreen(private val context: Context, private val host: Host) {
     private fun downloadConfig(): JSONObject? = host.core.configJson
         .optJSONObject("advanced")
         ?.optJSONObject("download")
+
+    private fun prewarmEnabled(): Boolean = host.core.configJson
+        .optJSONObject("advanced")
+        ?.optBoolean("prewarmEnabled", false)
+        ?: false
 
     /// A config written while every download field still matched the defaults
     /// has no `download` object at all, so the shipped value is the fallback.

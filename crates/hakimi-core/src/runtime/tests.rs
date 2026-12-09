@@ -301,6 +301,7 @@ mod status_snapshot_tests {
                     hidden: false,
                 });
                 config.advanced.ip_timeout_ms = 500;
+                config.advanced.prewarm_enabled = true;
                 Ok(())
             })
             .unwrap();
@@ -380,6 +381,7 @@ mod status_snapshot_tests {
                     });
                 }
                 config.advanced.ip_timeout_ms = 500;
+                config.advanced.prewarm_enabled = true;
                 Ok(())
             })
             .unwrap();

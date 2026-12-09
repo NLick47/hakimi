@@ -72,7 +72,12 @@ pub(super) async fn read_limited_body(mut response: reqwest::Response) -> Result
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|error| anyhow::anyhow!("reading DoH response: {}", error.without_url()))?
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "reading DoH response: {:#}",
+                anyhow::Error::new(error.without_url())
+            )
+        })?
     {
         if body.len().saturating_add(chunk.len()) > MAX_DOH_RESPONSE_BYTES {
             bail!("DoH response is larger than {MAX_DOH_RESPONSE_BYTES} bytes");

@@ -501,6 +501,22 @@ fn startup_card(s: UiSignals, tx: Sender<Action>) -> Element {
     )
 }
 
+fn prewarm_card(s: UiSignals, tx: Sender<Action>) -> Element {
+    card(toggle_row(
+        "启动预热",
+        "",
+        signal(String::new()),
+        s.cfg_prewarm_enabled,
+        move |_, value| {
+            let _ = tx.send(Action::SaveBool(
+                "advanced.prewarmEnabled".into(),
+                value,
+            ));
+        },
+    ))
+    .width_match()
+}
+
 fn section_general(s: UiSignals, tx: Sender<Action>) -> Element {
     Element::col()
         .width_match()
@@ -522,8 +538,7 @@ fn subhead(title: &'static str) -> Element {
 fn section_network(s: UiSignals, tx: Sender<Action>) -> Element {
     let ip_tx = tx.clone();
     let doh_tx = tx.clone();
-    let reset_tx = tx.clone();
-    Element::col()
+    let reset_tx = tx.clone();    Element::col()
         .width_match()
         .spacing(12)
         .child(subhead("加密连接"))
@@ -561,6 +576,7 @@ fn section_network(s: UiSignals, tx: Sender<Action>) -> Element {
             )
             .width_match(),
         )
+        .child(prewarm_card(s, tx.clone()))
         .child(subhead("连接复用"))
         .child(
             card(field_row_fill(

@@ -81,6 +81,7 @@ pub struct PortableAdvanced {
     pub max_candidates_per_domain: usize,
     pub ip_timeout_ms: u64,
     pub last_good_days: i64,
+    pub prewarm_enabled: bool,
     pub prewarm_concurrency: usize,
     pub plan_cache_secs: u64,
     pub upstream_idle_secs: u64,
@@ -105,6 +106,7 @@ impl PortableAdvanced {
             max_candidates_per_domain: config.max_candidates_per_domain,
             ip_timeout_ms: config.ip_timeout_ms,
             last_good_days: config.last_good_days,
+            prewarm_enabled: config.prewarm_enabled,
             prewarm_concurrency: config.prewarm_concurrency,
             plan_cache_secs: config.plan_cache_secs,
             upstream_idle_secs: config.upstream_idle_secs,
@@ -122,6 +124,7 @@ impl PortableAdvanced {
         config.max_candidates_per_domain = self.max_candidates_per_domain;
         config.ip_timeout_ms = self.ip_timeout_ms;
         config.last_good_days = self.last_good_days;
+        config.prewarm_enabled = self.prewarm_enabled;
         config.prewarm_concurrency = self.prewarm_concurrency;
         config.plan_cache_secs = self.plan_cache_secs;
         config.upstream_idle_secs = self.upstream_idle_secs;

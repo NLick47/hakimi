@@ -184,6 +184,7 @@ pub struct AdvancedConfig {
     pub max_candidates_per_domain: usize,
     pub ip_timeout_ms: u64,
     pub last_good_days: i64,
+    pub prewarm_enabled: bool,
     /// Concurrent startup warm-up connections. Higher values shorten cold start but generate
     /// more simultaneous DNS/TLS traffic.
     pub prewarm_concurrency: usize,
@@ -402,6 +403,7 @@ impl Default for AdvancedConfig {
             max_candidates_per_domain: 8,
             ip_timeout_ms: 2_000,
             last_good_days: 7,
+            prewarm_enabled: false,
             prewarm_concurrency: 8,
             plan_cache_secs: 600,
             // A lean background profile: idle connections are the biggest
