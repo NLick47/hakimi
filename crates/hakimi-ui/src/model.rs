@@ -281,9 +281,6 @@ pub(crate) const TONE_OK: i32 = 1;
 pub(crate) const TONE_DEGRADED: i32 = 2;
 pub(crate) const TONE_BROKEN: i32 = 3;
 
-/// One address row in the expanded status card: a short name, a detail line
-/// (host or the last error) and the tone-coloured verdict. `key` identifies
-/// the row to the keyed list; labels can repeat (two same-named endpoints).
 #[derive(Clone, PartialEq)]
 pub(crate) struct NetEntry {
     pub(crate) key: String,
@@ -312,15 +309,11 @@ fn short(text: String) -> String {
 pub(crate) struct DohObservation {
     pub(crate) url: String,
     pub(crate) healthy: bool,
-    /// False for a synthesized entry: the endpoint is configured but nothing
-    /// has observed it yet, which reads "未检测" instead of a fake verdict.
     pub(crate) observed: bool,
     pub(crate) latency_ms: Option<u64>,
     pub(crate) last_error: Option<String>,
 }
 
-/// An endpoint with no observation yet is "未检测", not a failure. A failed
-/// one shows the error instead of its URL.
 pub(crate) fn doh_entries(
     endpoints: &[EffectiveEndpoint],
     health: &[DohObservation],
@@ -345,25 +338,20 @@ pub(crate) fn doh_entries(
             let host = host_from_url(&endpoint.url)
                 .unwrap_or(&endpoint.url)
                 .to_string();
-            let (detail, value, tone) = match health.iter().find(|row| row.url == endpoint.url) {
-                None => (host.clone(), "未检测".to_string(), TONE_NEUTRAL),
-                Some(row) if !row.observed => (host.clone(), "未检测".to_string(), TONE_NEUTRAL),
+            let (value, tone) = match health.iter().find(|row| row.url == endpoint.url) {
+                None => ("未检测".to_string(), TONE_NEUTRAL),
+                Some(row) if !row.observed => ("未检测".to_string(), TONE_NEUTRAL),
                 Some(row) if row.healthy => (
-                    host.clone(),
                     row.latency_ms
                         .map_or_else(|| "正常".to_string(), |ms| format!("{ms} ms")),
                     TONE_OK,
                 ),
-                Some(row) => (
-                    row.last_error.clone().unwrap_or(host),
-                    "失败".to_string(),
-                    TONE_BROKEN,
-                ),
+                Some(_) => ("失败".to_string(), TONE_BROKEN),
             };
             NetEntry {
                 key: endpoint.url.clone(),
                 label,
-                detail: short(detail),
+                detail: short(host),
                 value,
                 tone,
             }

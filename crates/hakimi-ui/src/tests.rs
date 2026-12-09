@@ -970,12 +970,8 @@ fn doh_endpoint(name: &str, url: &str) -> EffectiveEndpoint {
     }
 }
 
-/// A health record is keyed by URL. Matching by name would leave the failed
-/// endpoint reading "未检测" forever, which is exactly what a half-configured
-/// fallback looks like in the panel. A synthesized entry (observed=false)
-/// reads the same neutral "未检测" as a missing one.
 #[test]
-fn doh_rows_keep_unprobed_neutral_and_show_the_failure_detail() {
+fn doh_rows_keep_unprobed_neutral_and_show_the_host_on_failure() {
     let endpoints = vec![
         doh_endpoint(
             "cleanbrowsing",
@@ -997,7 +993,7 @@ fn doh_rows_keep_unprobed_neutral_and_show_the_failure_detail() {
         healthy: false,
         observed: true,
         latency_ms: None,
-        last_error: Some("TCP 超时".into()),
+        last_error: Some("POST https://doh.example/query failed: Connection reset by peer".into()),
     }];
     let rows = doh_entries(&endpoints, &observed);
     assert_eq!(
@@ -1008,7 +1004,7 @@ fn doh_rows_keep_unprobed_neutral_and_show_the_failure_detail() {
         (rows[1].value.as_str(), rows[1].tone),
         ("失败", TONE_BROKEN)
     );
-    assert_eq!(rows[1].detail, "TCP 超时");
+    assert_eq!(rows[1].detail, "doh.example");
 }
 
 #[test]
