@@ -142,23 +142,52 @@ val ndkHome = System.getenv("ANDROID_NDK_HOME")
         "no NDK found under ${File(sdkDir, "ndk").path}; " +
             "install one with sdkmanager or set ANDROID_NDK_HOME"
     )
-val rustJniDir = File(repoRoot, "target/android-jni")
+val requestedTasks = gradle.startParameter.taskNames
+val shippingBuild = requestedTasks.isEmpty() ||
+    !requestedTasks.all { it.contains("Debug", ignoreCase = true) }
+val requestedAbis = (findProperty("abis") as? String)
+    ?.split(',', ' ')
+    ?.map { it.trim() }
+    ?.filter { it.isNotEmpty() }
+    ?.takeIf { it.isNotEmpty() }
+val rustProfile = if (shippingBuild) "android-release" else "android-dev"
+val rustTargets = when {
+    requestedAbis != null -> requestedAbis
+    shippingBuild -> listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+    else -> listOf("arm64-v8a")
+}
+val rustJniDir = File(
+    repoRoot,
+    "target/android-jni-$rustProfile-" + rustTargets.joinToString("-")
+)
 
 val buildRustJni = tasks.register<Exec>("buildRustJni") {
     workingDir = repoRoot
     environment("ANDROID_NDK_HOME", ndkHome)
     environment("PATH", cargoBin.absolutePath + File.pathSeparator + (System.getenv("PATH") ?: ""))
     commandLine(
-        cargo, "ndk",
-        "-t", "arm64-v8a",
-        "-t", "armeabi-v7a",
-        "-t", "x86_64",
-        "-o", rustJniDir.absolutePath,
-        "build", "-p", "hakimi-android", "--profile", "android-release", "--offline"
+        listOf(cargo, "ndk") +
+            rustTargets.flatMap { listOf("-t", it) } +
+            listOf(
+                "-o", rustJniDir.absolutePath,
+                "build", "-p", "hakimi-android", "--profile", rustProfile, "--offline"
+            )
     )
+    inputs.files(
+        fileTree(repoRoot) {
+            include("Cargo.toml", "Cargo.lock")
+            include("crates/**/*.rs", "crates/**/Cargo.toml", "crates/**/build.rs")
+            exclude("target/**")
+        }
+    )
+    inputs.property("ndkHome", ndkHome)
+    inputs.property("cargo", cargo)
+    inputs.property("profile", rustProfile)
+    inputs.property("targets", rustTargets.joinToString(","))
+    outputs.dir(rustJniDir).withPropertyName("rustJniDir")
 }
 
-val copyRustJni = tasks.register<Copy>("copyRustJni") {
+val copyRustJni = tasks.register<Sync>("copyRustJni") {
     dependsOn(buildRustJni)
     from(rustJniDir) {
         include("**/libhakimi_android.so")

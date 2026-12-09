@@ -116,6 +116,10 @@ codegen-units = 1
 [profile.android-release.package."*"]
 opt-level = "z"
 
+[profile.android-dev]
+inherits = "dev"
+incremental = true
+
 [profile.dev]
 # Large debug-info rlibs exhaust the Windows page file on constrained machines.
 debug = 0
