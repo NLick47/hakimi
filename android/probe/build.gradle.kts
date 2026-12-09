@@ -52,7 +52,7 @@ android {
     sourceSets {
         getByName("main") {
             // The probe keeps the custom build.sh layout instead of src/main/.
-            manifest.srcFile("gradle/AndroidManifest.xml")
+            manifest.srcFile("AndroidManifest.xml")
             java.srcDirs("src")
             kotlin.srcDirs("src")
             res.srcDirs("res")

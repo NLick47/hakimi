@@ -306,6 +306,17 @@ PY
   echo "debuggable: true"
 fi
 
+# The manifest now uses ${appLabel} (filled by Gradle's manifestPlaceholders).
+# build.sh has no placeholders, so bake the release label into a local copy.
+"$PYTHON" - "$MANIFEST" "$BUILD/manifest-link.xml" <<'PY'
+import sys
+from pathlib import Path
+source, target = map(Path, sys.argv[1:3])
+text = source.read_text(encoding="utf-8").replace("${appLabel}", "Hakimi")
+target.write_text(text, encoding="utf-8")
+PY
+MANIFEST="$BUILD/manifest-link.xml"
+
 "$AAPT2" compile --dir "$ROOT/res" -o "$BUILD/res.zip"
 "$AAPT2" link \
   -o "$BUILD/app-unsigned.apk" \

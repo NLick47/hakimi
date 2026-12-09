@@ -26,7 +26,6 @@ class SettingsScreen(private val context: Context, private val host: Host) {
     }
 
     private lateinit var envRow: SettingRow
-    private lateinit var serviceRow: SettingRow
     private lateinit var modeRow: SettingRow
     private lateinit var scopeRow: SettingRow
     private var scopeCacheKey = ""
@@ -77,9 +76,7 @@ class SettingsScreen(private val context: Context, private val host: Host) {
         scopeRow.clickOnce { host.chooseAppScope() }
         envRow = SettingRow(context, "环境状态", "证书安装状态")
         envRow.hideChevron()
-        serviceRow = SettingRow(context, "核心服务", "本地加速核心的运行状态")
-        serviceRow.hideChevron()
-        content.addView(rowsCard(modeRow, scopeRow, envRow, serviceRow))
+        content.addView(rowsCard(modeRow, scopeRow, envRow))
         content.addView(space(10f))
 
         content.addView(section("证书"))
@@ -352,10 +349,6 @@ class SettingsScreen(private val context: Context, private val host: Host) {
                 data.running -> Palette.GREEN
                 else -> Palette.MUTED
             }
-        )
-        serviceRow.setValue(
-            if (data.running) "运行中" else "已停止",
-            if (data.running) Palette.GREEN else Palette.MUTED
         )
         certRow.setValue(
             when {
