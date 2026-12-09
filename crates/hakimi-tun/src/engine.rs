@@ -48,6 +48,8 @@ const MAX_PENDING_OUT: usize = 64 * 1024;
 const QUEUE: usize = 4;
 /// Number of TLS records a ClientHello is split into (lumine default).
 const FRAGMENT_RECORDS: usize = 4;
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+const DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(15);
 
 enum FromBridge {
     Data(Vec<u8>),
@@ -324,7 +326,7 @@ async fn forward_first(
     target_state: &mut Option<planner::Target>,
     connect_candidates: &mut Vec<SocketAddr>,
     first_outgoing: &[Vec<u8>],
-) -> Result<(tokio::net::TcpStream, SocketAddr), String> {
+) -> Result<(tokio::net::TcpStream, SocketAddr, u64), String> {
     let total_first: usize = first_outgoing.iter().map(Vec::len).sum();
     let chunks: Vec<&Vec<u8>> = first_outgoing.iter().filter(|c| !c.is_empty()).collect();
 
@@ -369,11 +371,8 @@ async fn forward_first(
             return Err(reason);
         }
 
-        if let Some(t) = target_state.as_mut() {
-            t.cursor.note_tunnel_success(t.plan.clone(), elapsed);
-        }
         tracing::info!(%addr, bytes = total_first, pieces = chunks.len(), "tun ClientHello forwarded");
-        return Ok((stream, addr));
+        return Ok((stream, addr, elapsed));
     }
 }
 
@@ -439,7 +438,7 @@ async fn bridge(
         }
     }
 
-    let (mut stream, target_addr) = match forward_first(
+    let (mut stream, mut target_addr, mut dial_ms) = match forward_first(
         &mut target_state,
         &mut connect_candidates,
         &first_outgoing,
@@ -453,70 +452,103 @@ async fn bridge(
         }
     };
 
-    let mut from_app = 0usize;
-    let mut to_app = 0usize;
     let mut buf = [0u8; BUFFER];
-    let mut app_closed = false;
-    let drain_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
-    loop {
-        // Keep draining upstream after the app's FIN; breaking here drops the response tail.
-        let recv_from_app = async {
-            if app_closed {
-                std::future::pending::<Option<Vec<u8>>>().await
-            } else {
-                from_poll.recv().await
-            }
-        };
-        tokio::select! {
-            incoming = recv_from_app => {
-                let Some(data) = incoming else {
-                    tracing::info!(%target_addr, from_app, to_app, "tun app half closed; draining upstream");
-                    let _ = stream.shutdown().await;
-                    app_closed = true;
-                    continue;
-                };
-                from_app += data.len();
-                if let Err(error) = stream.write_all(&data).await {
-                    tracing::warn!(%target_addr, from_app, to_app, %error, "tun upstream write failed");
-                    let _ = to_poll
-                        .send(FromBridge::Failed("upstream write failed".into()))
-                        .await;
-                    break;
+    // A silent candidate is transport-level: swap instead of holding the app.
+    'respond: loop {
+        let mut from_app = 0usize;
+        let mut to_app = 0usize;
+        let mut app_closed = false;
+        let mut drain_deadline = tokio::time::Instant::now() + DRAIN_GRACE;
+        let silence_deadline = tokio::time::Instant::now() + HANDSHAKE_TIMEOUT;
+        loop {
+            // Keep draining upstream after the app's FIN; breaking here drops the response tail.
+            let recv_from_app = async {
+                if app_closed {
+                    std::future::pending::<Option<Vec<u8>>>().await
+                } else {
+                    from_poll.recv().await
                 }
-            }
-            // Don't hold a keep-alive upstream forever after the app's FIN.
-            _ = tokio::time::sleep_until(drain_deadline), if app_closed => {
-                tracing::info!(%target_addr, from_app, to_app, "tun drain deadline reached");
-                break;
-            }
-            read = stream.read(&mut buf) => {
-                match read {
-                    Ok(0) => {
-                        tracing::info!(%target_addr, from_app, to_app, "tun upstream closed");
-                        let _ = to_poll.send(FromBridge::Eof).await;
-                        break;
-                    }
-                    Ok(n) => {
-                        to_app += n;
-                        if to_poll
-                            .send(FromBridge::Data(buf[..n].to_vec()))
-                            .await
-                            .is_err()
-                        {
-                            tracing::warn!(%target_addr, from_app, to_app, "tun poll receiver gone");
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        tracing::warn!(%target_addr, from_app, to_app, %error, "tun upstream read failed");
+            };
+            tokio::select! {
+                incoming = recv_from_app => {
+                    let Some(data) = incoming else {
+                        tracing::info!(%target_addr, from_app, to_app, "tun app half closed; draining upstream");
+                        let _ = stream.shutdown().await;
+                        app_closed = true;
+                        drain_deadline = tokio::time::Instant::now() + DRAIN_GRACE;
+                        continue;
+                    };
+                    from_app += data.len();
+                    if let Err(error) = stream.write_all(&data).await {
+                        tracing::warn!(%target_addr, from_app, to_app, %error, "tun upstream write failed");
                         let _ = to_poll
-                            .send(FromBridge::Failed("upstream read failed".into()))
+                            .send(FromBridge::Failed("upstream write failed".into()))
                             .await;
                         break;
                     }
                 }
+                // Don't hold a keep-alive upstream forever after the app's FIN.
+                _ = tokio::time::sleep_until(drain_deadline), if app_closed => {
+                    tracing::info!(%target_addr, from_app, to_app, "tun drain deadline reached");
+                    break;
+                }
+                _ = tokio::time::sleep_until(silence_deadline), if to_app == 0 && !app_closed => {
+                    if retry_target(&mut target_state, &mut connect_candidates).await {
+                        match forward_first(&mut target_state, &mut connect_candidates, &first_outgoing).await {
+                            Ok((next_stream, next_addr, next_ms)) => {
+                                tracing::warn!(%target_addr, next = %next_addr, "tun upstream silent, switching candidate");
+                                stream = next_stream;
+                                target_addr = next_addr;
+                                dial_ms = next_ms;
+                                continue 'respond;
+                            }
+                            Err(reason) => {
+                                let _ = to_poll.send(FromBridge::Failed(reason)).await;
+                                return;
+                            }
+                        }
+                    }
+                    let _ = to_poll
+                        .send(FromBridge::Failed("no upstream response".into()))
+                        .await;
+                    return;
+                }
+                read = stream.read(&mut buf) => {
+                    match read {
+                        Ok(0) => {
+                            tracing::info!(%target_addr, from_app, to_app, "tun upstream closed");
+                            let _ = to_poll.send(FromBridge::Eof).await;
+                            break;
+                        }
+                        Ok(n) => {
+                            // Only bytes from upstream prove the route actually works.
+                            if to_app == 0 {
+                                if let Some(t) = target_state.as_mut() {
+                                    t.cursor.note_tunnel_success(t.plan.clone(), dial_ms);
+                                }
+                            }
+                            to_app += n;
+                            if to_poll
+                                .send(FromBridge::Data(buf[..n].to_vec()))
+                                .await
+                                .is_err()
+                            {
+                                tracing::warn!(%target_addr, from_app, to_app, "tun poll receiver gone");
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(%target_addr, from_app, to_app, %error, "tun upstream read failed");
+                            let _ = to_poll
+                                .send(FromBridge::Failed("upstream read failed".into()))
+                                .await;
+                            break;
+                        }
+                    }
+                }
             }
         }
+        break;
     }
 }
 
