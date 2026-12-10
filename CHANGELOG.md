@@ -1,24 +1,16 @@
 # 更新日志
 
-## 2026-12-08
+## 2026-12-11
 
-Android 新增 TUN 透明代理模式：最低 Android 8.0，无需安装证书，仅接管 TCP 流量，测试项可能不稳定
+优化 Android TUN 的 IP 回退；TUN 仍作为测试项
 
-Android 内置 Google Play 站点，补充 Play 服务和下载 CDN 的内置 IP，仅 Android 端生效（只能下载无法安装）
+上游连接超时缩短到 3 秒；连接失败或不回数据时补试更多候选
 
-内置目录新增 myaccount.google.com、waa-pa.clients6.google.com、lh3.google.com
+默认关闭启动域名预热
 
-更新默认 DoH 
+DoH 展开面板优化
 
-用户 IP 与远程目录都没有地址时，不再复用旧缓存
-
-首个 Linux 版本支持 GNOME 桌面端版本
-
-修复 h2 连接回收在 UI 线程崩溃
-
-修复android避免编辑旧快照
-
-路线选择层优化
+统一 Android manifest，移除核心服务栏状
 
 升级提示：仅对升级前访问过某些仓库 `releases/latest` 页面的人有影响——旧版本可能把这个地址缓存成一条指向镜像首页的跳转，再访问时直接被重定向到镜像首页。遇到这种情况清一下浏览器缓存即可（不删 Cookie，登录不受影响，缓存会自动重建）；没访问过这些页面的人不受影响，无需处理
 
