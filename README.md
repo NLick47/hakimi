@@ -4,28 +4,21 @@
 
 <h1 align="center">hakimi</h1>
 
+## 前言
+
+hakimi 是做 [Piku](https://github.com/NLick47/Piku) 时顺带做的，为 Piku 的使用者提供无障碍的登录注册，尤其Pixiv
+
 ## 这是什么
 
-hakimi 运行在本机，优化已启用站点的连接，让它们在国内不需要中转服务器的情况下直连
+hakimi 运行在本机，优化已启用站点的连接，让它们在国内不依赖中转服务器的情况下直连
 
 它的工作前提是信任一个本地证书：站点在 TLS 层被识别和干扰时，只有本地终结 TLS 才能改写握手参数；证书装一次长期有效，不用了可以随时卸载并撤销信任
 
-```
-浏览器 / 应用
-   │  PAC、固定代理或 VPN
-   ▼
- hakimi
-   ├─ 已启用站点 ──> 本地终结 TLS
-   │                   └─ 选路：直连 / ECH / 伪装 SNI ──> 上游连接池 ──> 真实站点
-   └─ 其他站点 ──> 原样转发，不碰 TLS（用 PAC 时直接直连，不经过 hakimi）
-```
-
 ## 功能
 
-- 内置了一部分站点（GitHub、Pixiv、Hugging Face、E-Hentai、Hitomi、Hanime、Steam、Poipiku），也可以自己添加，域名和线路都能改
+- 内置了一部分站点（GitHub、Pixiv、AO3、E-Hentai、Hitomi、Hanime、Steam、Hugging Face、X、谷歌系等），也可以自己添加
 - 线路默认自动，直连、ECH、伪装 SNI 同时试，哪个先通就用哪个
 - IP 选择：按实测延迟排序，快的优先、失败的降权，记忆上次可用的地址
-- 在用的线路定期与备选地址复测，保持最优 IP 连接
 - DoH、IP 目录、镜像列表都已内置，到手即用
 - DoH 端点自动排序，慢就并行补一个，多端点答案合并，过期答案先用后刷新
 - GitHub 下载：release 文件走镜像，并按分块并行下载
@@ -40,7 +33,7 @@ hakimi 运行在本机，优化已启用站点的连接，让它们在国内不�
 
 ### 桌面
 
-启动后按引导走完，之后正常访问已启用站点即可，证书安装和系统代理会在引导里完成
+启动后按引导走完，之后正常访问已启用站点即可，证书安装会在引导里完成
 
 Linux：GNOME 支持自动完成证书安装和自动设置代理；KDE 等桌面需要自己处理 CA 信任并配置浏览器代理；CA 位于 `~/.local/share/hakimi/ca/ca.pem`
 
@@ -54,23 +47,7 @@ Android 8.0 及以上可以用 TUN；Android 10.0 及以上另有 VPN 模式（�
 
 ### TUN 模式（Android）
 
-TUN 通过 Android VpnService 接管「接管范围」里应用的全部 TCP 流量，不经过 HTTP 代理，也不需要证书；没有匹配内置站点的域名先走 DoH 回退，再回退原地址；建议只选需要的应用；限制：只处理 TCP，UDP/QUIC 不接管；不走本地 TLS 终结，因此 Pixiv 图片中转和 GitHub 下载加速不可用
-
-## 配置
-
-配置文件是数据目录下的 `config.json`，只保存改动过的值，未改动的项跟随程序默认值：
-
-| 段          | 说明                                           |
-| ---------- | -------------------------------------------- |
-| `doh`      | DoH 主/备端点与自定义端点                              |
-| `catalogs` | IP 目录与 DoH 目录的远程源、镜像、超时                      |
-| `proxy`    | 接管方式（PAC、本地 HTTP 代理或关闭）、端口、绑定地址、是否写入系统代理     |
-| `groups`   | 各站点的域名与线路，可在界面中增删                            |
-| `advanced` | 调优项：下载分块、独立连接的站点、TCP 中继、图片中转、候选超时、plan 缓存时长等 |
-
-每个域名都可以单独设线路，默认自动：直连、ECH、伪装 SNI 同时尝试，哪个先通就用哪个，成功的线路会被记住
-
-图片中转的参数与匹配规则见 [docs/image-relay.md](docs/image-relay.md)，自己部署 Worker 见 [docs/self-hosted-relay.md](docs/self-hosted-relay.md)
+TUN 不需要证书，能加速所选应用和流量，不依赖内置规则，规则外的域名走 DoH 回退；只处理 TCP，不走本地 TLS 终结，因此 Pixiv 图片中转和 GitHub 下载加速不可用
 
 ## 已知限制
 
