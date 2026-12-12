@@ -159,9 +159,10 @@ pub fn connect_reason(error: &std::io::Error) -> FailureReason {
     match error.kind() {
         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => FailureReason::TcpTimeout,
         std::io::ErrorKind::ConnectionRefused => FailureReason::TcpRefused,
-        std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::HostUnreachable => {
-            FailureReason::TcpUnreachable
+        std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::AddrNotAvailable => {
+            FailureReason::TcpNoRoute
         }
+        std::io::ErrorKind::HostUnreachable => FailureReason::TcpUnreachable,
         _ => FailureReason::TcpTimeout,
     }
 }

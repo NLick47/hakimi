@@ -741,6 +741,9 @@ pub enum ConnectError {
     TlsTimeout,
     #[error("TCP connection refused")]
     TcpRefused,
+    /// The local machine has no route or address for this family.
+    #[error("no local route: {0}")]
+    TcpNoRoute(String),
     #[error("TCP connection failed: {0}")]
     Tcp(String),
     #[error("TLS connection reset: {0}")]
@@ -772,6 +775,7 @@ impl ConnectError {
             Self::ProbeTimeout => FailureReason::TcpTimeout,
             Self::TcpTimeout => FailureReason::TcpTimeout,
             Self::TcpRefused => FailureReason::TcpRefused,
+            Self::TcpNoRoute(_) => FailureReason::TcpNoRoute,
             Self::Tcp(_) => FailureReason::TcpUnreachable,
             Self::TlsTimeout => FailureReason::TlsTimeout,
             Self::TlsReset(_) => FailureReason::TlsReset,
@@ -840,6 +844,9 @@ impl ConnectError {
         match error.kind() {
             io::ErrorKind::ConnectionRefused => Self::TcpRefused,
             io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Self::TcpTimeout,
+            io::ErrorKind::NetworkUnreachable | io::ErrorKind::AddrNotAvailable => {
+                Self::TcpNoRoute(error.to_string())
+            }
             _ => Self::Tcp(error.to_string()),
         }
     }
@@ -930,6 +937,20 @@ mod tests {
             error.reason_for("zh.wikipedia.org", TlsMode::Ech),
             FailureReason::EchConfigRejected
         );
+    }
+
+    /// No route to the family is a verdict about the local path; a specific
+    /// host being unreachable is a verdict about that destination.
+    #[test]
+    fn only_a_local_no_route_error_condemns_the_stack() {
+        let no_route = ConnectError::from_io(io::Error::from(io::ErrorKind::NetworkUnreachable));
+        assert_eq!(no_route.reason(), FailureReason::TcpNoRoute);
+
+        let no_address = ConnectError::from_io(io::Error::from(io::ErrorKind::AddrNotAvailable));
+        assert_eq!(no_address.reason(), FailureReason::TcpNoRoute);
+
+        let host = ConnectError::from_io(io::Error::from(io::ErrorKind::HostUnreachable));
+        assert_eq!(host.reason(), FailureReason::TcpUnreachable);
     }
 
     fn cert_error(names: &[&str]) -> ConnectError {

@@ -2580,9 +2580,8 @@ async fn a_network_change_revives_retired_profiles() {
     );
 }
 
-/// A host without a working IPv6 path must stop paying a probe timeout per v6 candidate.
 #[tokio::test]
-async fn a_dead_ipv6_stack_drops_v6_candidates() {
+async fn a_dead_ipv6_stack_dials_v6_only_after_every_v4() {
     let harness = harness(&["example.com"], RoutePolicy::direct());
     *harness.remote.catalog.lock() = true;
     let v6: IpAddr = "2607:f8b0:4005:16::a".parse().unwrap();
@@ -2607,12 +2606,48 @@ async fn a_dead_ipv6_stack_drops_v6_candidates() {
         Route::Group(cursor) => cursor,
         _ => panic!("expected a group route"),
     };
+    let mut planned = Vec::new();
     while let Some(plan) = cursor.next_plan().await {
-        assert!(
-            plan.ip.is_ipv4(),
-            "a dead stack must not cost a probe timeout per v6 candidate"
-        );
+        planned.push(plan.ip);
     }
+    assert_eq!(
+        planned,
+        vec![v4, v6],
+        "the v4 must lead and the v6 must stay as the single last resort"
+    );
+}
+
+#[tokio::test]
+async fn a_dead_stack_demotes_a_proven_v6_behind_an_untested_v4() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    *harness.remote.catalog.lock() = true;
+    let v6: IpAddr = "2607:f8b0:4005:16::a".parse().unwrap();
+    let v4: IpAddr = "1.1.1.1".parse().unwrap();
+    *harness.remote.ips.lock() = Some(vec![v6, v4]);
+    harness.engine.record_ip(
+        "example.com",
+        v6,
+        Some(10),
+        crate::decision::score::IpOutcome::Connected,
+    );
+    harness.engine.note_v6_timeout();
+    harness.engine.note_v6_timeout();
+    assert!(harness.engine.ipv6_dead());
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    let first = cursor.next_plan().await.expect("a plan");
+    assert_eq!(
+        first.ip, v4,
+        "the dead verdict must outrank a proven v6's score"
+    );
+    let second = cursor
+        .next_plan()
+        .await
+        .expect("the demoted v6 last resort");
+    assert_eq!(second.ip, v6, "the v6 must stay behind, not disappear");
 }
 
 /// Filtering must never empty the list: an IPv6-only host keeps its candidates.
@@ -2636,7 +2671,6 @@ async fn a_dead_v6_stack_keeps_ipv6_only_candidates() {
     assert_eq!(plan.ip, v6);
 }
 
-/// A refused or unreachable address says nothing about the local IPv6 path.
 #[tokio::test]
 async fn a_refused_v6_address_does_not_kill_the_stack_verdict() {
     let harness = harness(&["example.com"], RoutePolicy::direct());
@@ -2814,4 +2848,524 @@ async fn a_forced_v6_diagnostic_does_not_kill_the_stack_verdict() {
         !harness.engine.ipv6_dead(),
         "one forced address must not condemn IPv6 for every domain"
     );
+}
+
+/// A network without a v6 exit fails the dial immediately with TcpNoRoute,
+/// never a timeout, so the timeout-only counter never fired at all.
+#[tokio::test]
+async fn v6_no_route_samples_condemn_the_stack() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    *harness.remote.catalog.lock() = true;
+    let first: IpAddr = "2606:4700::1".parse().unwrap();
+    let second: IpAddr = "2606:4700::2".parse().unwrap();
+    *harness.remote.ips.lock() = Some(vec![first, second]);
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+
+    let plan = cursor.next_plan().await.expect("a v6 plan");
+    assert!(plan.ip.is_ipv6());
+    cursor.note_failure(&plan, FailureReason::TcpNoRoute, "no route".into(), Some(0));
+    assert!(
+        !harness.engine.ipv6_dead(),
+        "one sample is not proof about the whole stack"
+    );
+
+    let plan = cursor.next_plan().await.expect("the second v6 plan");
+    cursor.note_failure(&plan, FailureReason::TcpNoRoute, "no route".into(), Some(0));
+    assert!(harness.engine.ipv6_dead());
+}
+
+/// A host being unreachable is evidence about that destination, not about the
+/// local v6 path: two such samples must not condemn the whole stack.
+#[tokio::test]
+async fn host_unreachable_samples_do_not_condemn_the_stack() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    *harness.remote.catalog.lock() = true;
+    let first: IpAddr = "2606:4700::1".parse().unwrap();
+    let second: IpAddr = "2606:4700::2".parse().unwrap();
+    *harness.remote.ips.lock() = Some(vec![first, second]);
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+
+    for expected in [first, second] {
+        let plan = cursor.next_plan().await.expect("a v6 plan");
+        assert_eq!(plan.ip, expected);
+        cursor.note_failure(
+            &plan,
+            FailureReason::TcpUnreachable,
+            "host unreachable".into(),
+            Some(0),
+        );
+    }
+    assert!(
+        !harness.engine.ipv6_dead(),
+        "a destination-level verdict must not close the local v6 path"
+    );
+}
+
+/// A v6 timeout can be a slow path, so one sample is not proof.
+#[tokio::test]
+async fn a_single_v6_timeout_does_not_condemn_the_stack() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    *harness.remote.catalog.lock() = true;
+    let ip: IpAddr = "2606:4700::3".parse().unwrap();
+    *harness.remote.ips.lock() = Some(vec![ip]);
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+
+    let plan = cursor.next_plan().await.expect("a v6 plan");
+    cursor.note_failure(&plan, FailureReason::TcpTimeout, "slow".into(), Some(1001));
+    assert!(
+        !harness.engine.ipv6_dead(),
+        "a slow v6 path must not be condemned by one sample"
+    );
+}
+
+#[tokio::test]
+async fn a_dead_v6_stack_does_not_take_the_candidate_slots() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    let mut ips: Vec<IpAddr> = (1..=8)
+        .map(|index| format!("2606:4700::{index}").parse().unwrap())
+        .collect();
+    ips.push("20.205.243.166".parse().unwrap());
+    harness
+        .config
+        .mutate(|config| {
+            config.user_ips.insert("example.com".into(), ips);
+            Ok(())
+        })
+        .unwrap();
+    harness.engine.note_v6_timeout();
+    harness.engine.note_v6_timeout();
+    assert!(harness.engine.ipv6_dead());
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    let plan = cursor.next_plan().await.expect("the v4 entry must survive");
+    assert!(
+        !plan.ip.is_ipv6(),
+        "a dead stack must not spend the cap on addresses that cannot answer"
+    );
+}
+
+#[tokio::test]
+async fn a_dead_v6_stack_keeps_every_v6_plan_behind_the_v4() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    let cached: IpAddr = "2606:4700::11".parse().unwrap();
+    let user_v6: IpAddr = "2606:4700::12".parse().unwrap();
+    let user_v4: IpAddr = "20.205.243.166".parse().unwrap();
+    let remote_v6: IpAddr = "2606:4700::13".parse().unwrap();
+    let remote_v4: IpAddr = "140.82.116.3".parse().unwrap();
+
+    harness.cache.put_last_good(LastGoodEntry {
+        domain: "example.com".into(),
+        ip: cached,
+        source: IpSource::Remote,
+        saved_at: now(),
+        catalog_version: 1,
+        mode: Some(TlsMode::Direct),
+    });
+    harness
+        .config
+        .mutate(|config| {
+            config
+                .user_ips
+                .insert("example.com".into(), vec![user_v6, user_v4]);
+            Ok(())
+        })
+        .unwrap();
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(vec![cached, remote_v6, remote_v4]);
+    harness.engine.note_v6_timeout();
+    harness.engine.note_v6_timeout();
+    assert!(harness.engine.ipv6_dead());
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    let mut planned = Vec::new();
+    while let Some(plan) = cursor.next_plan().await {
+        planned.push(plan.ip);
+    }
+
+    assert!(
+        !planned.is_empty(),
+        "the v4 entries must still reach the race"
+    );
+    let first_v6 = planned
+        .iter()
+        .position(|ip| ip.is_ipv6())
+        .unwrap_or(planned.len());
+    assert!(
+        first_v6 < planned.len(),
+        "every v6 plan must be kept behind the v4, got {planned:?}"
+    );
+    for ip in [cached, user_v6, remote_v6] {
+        assert!(
+            planned[first_v6..].contains(&ip),
+            "the v6 {ip} must be kept behind the v4, got {planned:?}"
+        );
+    }
+    assert!(
+        planned[first_v6..].iter().all(|ip| ip.is_ipv6()),
+        "a dead v6 stack must keep every v6 plan behind the v4, got {planned:?}"
+    );
+    for source in [user_v4, remote_v4] {
+        assert!(
+            planned[..first_v6].contains(&source),
+            "the v4 {source} must still be dialled first, got {planned:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn doh_answers_are_v4_first_while_the_stack_is_dead() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    let v6: IpAddr = "2606:4700::14".parse().unwrap();
+    let v4: IpAddr = "1.1.1.1".parse().unwrap();
+    harness.resolver.answers.lock().push_back(Ok(DohResolution {
+        ips: vec![v6, v4],
+        source: DohSource::Primary,
+        endpoint: "primary".into(),
+        stale: false,
+        ttl: 60,
+        fallback_used: false,
+    }));
+    harness.engine.note_v6_timeout();
+    harness.engine.note_v6_timeout();
+    assert!(harness.engine.ipv6_dead());
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    let first = cursor.next_plan().await.expect("a DoH plan");
+    assert_eq!(first.ip, v4, "a dead stack must lead with the DoH v4");
+    let second = cursor.next_plan().await.expect("the v6 last resort");
+    assert_eq!(second.ip, v6);
+}
+
+#[tokio::test]
+async fn doh_answers_keep_the_resolver_order_while_the_stack_is_alive() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    let v6: IpAddr = "2606:4700::14".parse().unwrap();
+    let v4: IpAddr = "1.1.1.1".parse().unwrap();
+    harness.resolver.answers.lock().push_back(Ok(DohResolution {
+        ips: vec![v6, v4],
+        source: DohSource::Primary,
+        endpoint: "primary".into(),
+        stale: false,
+        ttl: 60,
+        fallback_used: false,
+    }));
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    let first = cursor.next_plan().await.expect("a DoH plan");
+    assert_eq!(first.ip, v6, "a healthy stack keeps the resolver order");
+}
+
+#[tokio::test]
+async fn a_dead_stack_unblocks_when_the_last_resort_answers() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    let v4: IpAddr = "20.205.243.166".parse().unwrap();
+    let v6: IpAddr = "2606:4700::15".parse().unwrap();
+    harness
+        .config
+        .mutate(|config| {
+            config.user_ips.insert("example.com".into(), vec![v4, v6]);
+            Ok(())
+        })
+        .unwrap();
+    harness.engine.observations.note_v6_timeout();
+    harness.engine.observations.note_v6_timeout();
+    assert!(harness.engine.ipv6_dead());
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    let plan = cursor.next_plan().await.expect("the v4 first");
+    assert_eq!(plan.ip, v4);
+    cursor.note_failure(&plan, FailureReason::TcpTimeout, "slow".into(), Some(2001));
+
+    let plan = cursor.next_plan().await.expect("the v6 last resort");
+    assert_eq!(plan.ip, v6);
+    cursor.note_success(Arc::new(plan), 10);
+    assert!(
+        !harness.engine.ipv6_dead(),
+        "a v6 dial that answered must lift the verdict"
+    );
+}
+
+/// A rejected v4 is not a fallback: the v6 entry must survive when every v4
+/// address is inside a rejection window.
+#[tokio::test]
+async fn a_rejected_v4_does_not_hide_the_v6_fallback() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    let v4: IpAddr = "20.205.243.166".parse().unwrap();
+    let v6: IpAddr = "2606:4700::21".parse().unwrap();
+    harness
+        .config
+        .mutate(|config| {
+            config.user_ips.insert("example.com".into(), vec![v4, v6]);
+            Ok(())
+        })
+        .unwrap();
+    harness
+        .engine
+        .observations
+        .note_ip_rejection("example.com", v4);
+    harness.engine.note_v6_timeout();
+    harness.engine.note_v6_timeout();
+    assert!(harness.engine.ipv6_dead());
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    let plan = cursor
+        .next_plan()
+        .await
+        .expect("the v6 fallback must survive a rejected v4");
+    assert_eq!(plan.ip, v6);
+}
+
+#[tokio::test]
+async fn a_full_remote_v6_list_does_not_bury_the_v4() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    let mut ips: Vec<IpAddr> = (1..=8)
+        .map(|index| format!("2606:4700::4{index}").parse().unwrap())
+        .collect();
+    let v4: IpAddr = "20.205.243.166".parse().unwrap();
+    ips.push(v4);
+    *harness.remote.catalog.lock() = true;
+    *harness.remote.ips.lock() = Some(ips);
+    harness.engine.note_v6_timeout();
+    harness.engine.note_v6_timeout();
+    assert!(harness.engine.ipv6_dead());
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    let mut planned = Vec::new();
+    while let Some(plan) = cursor.next_plan().await {
+        planned.push(plan.ip);
+    }
+    assert!(!planned.is_empty(), "the v4 entry must reach the race");
+    let first_v6 = planned
+        .iter()
+        .position(|ip| ip.is_ipv6())
+        .unwrap_or(planned.len());
+    assert!(
+        first_v6 < planned.len(),
+        "the v6 entries must stay as the last resort, got {planned:?}"
+    );
+    assert!(
+        first_v6 > 0 && planned[..first_v6].contains(&v4),
+        "the v4 entry must lead every v6, got {planned:?}"
+    );
+}
+
+/// The dead verdict can flip while a cursor is already walking its list; the
+/// remaining v6 entries must not each pay a timeout before the v4 fallback.
+#[tokio::test]
+async fn a_mid_cursor_v6_death_stops_dialling_v6() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    let v6: Vec<IpAddr> = (1..=3)
+        .map(|index| format!("2606:4700::3{index}").parse().unwrap())
+        .collect();
+    let v4: IpAddr = "20.205.243.166".parse().unwrap();
+    let mut ips = v6.clone();
+    ips.push(v4);
+    harness
+        .config
+        .mutate(|config| {
+            config.user_ips.insert("example.com".into(), ips);
+            Ok(())
+        })
+        .unwrap();
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    for expected in &v6[..2] {
+        let plan = cursor.next_plan().await.expect("a v6 plan");
+        assert_eq!(plan.ip, *expected);
+        cursor.note_failure(
+            &plan,
+            FailureReason::TcpTimeout,
+            "timeout".into(),
+            Some(1001),
+        );
+    }
+    assert!(harness.engine.ipv6_dead());
+
+    let plan = cursor.next_plan().await.expect("the v4 fallback");
+    assert_eq!(plan.ip, v4, "a dead v6 stack must keep dialling v4");
+}
+
+/// The first wave is quality-ranked; a manual IP that ranks below the cap must
+/// still get its extra wave before the catalog's remaining addresses.
+#[tokio::test]
+async fn a_manual_ip_still_gets_a_turn_after_a_full_first_wave() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    let user: Vec<IpAddr> = (1..=8)
+        .map(|last| format!("20.205.243.{last}").parse().unwrap())
+        .collect();
+    harness
+        .config
+        .mutate(|config| {
+            config.user_ips.insert("example.com".into(), user.clone());
+            Ok(())
+        })
+        .unwrap();
+    for ip in &user {
+        harness.engine.record_ip(
+            "example.com",
+            *ip,
+            None,
+            crate::decision::score::IpOutcome::AddressFailed,
+        );
+    }
+    *harness.remote.catalog.lock() = true;
+    let remote: Vec<IpAddr> = (1..=8)
+        .map(|last| format!("140.82.116.{last}").parse().unwrap())
+        .collect();
+    *harness.remote.ips.lock() = Some(remote.clone());
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    let mut planned = Vec::new();
+    while let Some(plan) = cursor.next_plan().await {
+        planned.push(plan.ip);
+    }
+
+    assert_eq!(planned.len(), 16, "8 first-wave + 8 manual: {planned:?}");
+    assert!(
+        planned[..8].iter().all(|ip| remote.contains(ip)),
+        "the first wave must be the quality-ranked catalog: {planned:?}"
+    );
+    assert!(
+        planned[8..].iter().all(|ip| user.contains(ip)),
+        "manual addresses must fill the extra wave: {planned:?}"
+    );
+}
+
+/// A rejection that lands after the list was built must drop the address before
+/// the next plan instead of dialling it once more.
+#[tokio::test]
+async fn a_mid_race_ip_rejection_skips_the_next_plan() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    let first: IpAddr = "20.205.243.166".parse().unwrap();
+    let second: IpAddr = "140.82.116.3".parse().unwrap();
+    harness
+        .config
+        .mutate(|config| {
+            config
+                .user_ips
+                .insert("example.com".into(), vec![first, second]);
+            Ok(())
+        })
+        .unwrap();
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    harness
+        .engine
+        .observations
+        .note_ip_rejection("example.com", first);
+    let plan = cursor.next_plan().await.expect("the surviving v4");
+    assert_eq!(plan.ip, second);
+}
+
+/// The DoH count must include a v4 that replaced the v6 address removed by the
+/// dead-stack filter, not just grow the length.
+#[tokio::test]
+async fn doh_added_counts_the_v4_that_replaced_the_removed_v6() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    *harness.remote.catalog.lock() = true;
+    let v6: IpAddr = "2606:4700::1".parse().unwrap();
+    let v4: IpAddr = "1.1.1.1".parse().unwrap();
+    *harness.remote.ips.lock() = Some(vec![v6]);
+    harness.resolver.answers.lock().push_back(Ok(DohResolution {
+        ips: vec![v4],
+        source: DohSource::Primary,
+        endpoint: "primary".into(),
+        stale: false,
+        ttl: 60,
+        fallback_used: false,
+    }));
+    harness.prober.dead_tcp.lock().insert(v6);
+    harness.engine.note_v6_timeout();
+    harness.engine.note_v6_timeout();
+    assert!(harness.engine.ipv6_dead());
+
+    let outcome = harness.engine.decide_https("example.com").await;
+    assert!(outcome.plan.is_none());
+    assert!(
+        outcome
+            .diagnostics
+            .suggestions
+            .iter()
+            .any(|suggestion| suggestion.contains("DoH found 1 new candidate")),
+        "suggestions: {:?}",
+        outcome.diagnostics.suggestions
+    );
+}
+
+/// A cached route of unknown provenance is not in the user/catalog lists, so
+/// the first wave can push it below the cap; it must still get its extra wave.
+#[tokio::test]
+async fn a_cached_route_still_gets_a_turn_after_a_full_first_wave() {
+    let harness = harness(&["example.com"], RoutePolicy::direct());
+    let cached: IpAddr = "1.1.1.1".parse().unwrap();
+    harness.cache.put_last_good(LastGoodEntry {
+        domain: "example.com".into(),
+        ip: cached,
+        source: IpSource::Cache,
+        saved_at: now(),
+        catalog_version: 1,
+        mode: Some(TlsMode::Direct),
+    });
+    harness.engine.record_ip(
+        "example.com",
+        cached,
+        None,
+        crate::decision::score::IpOutcome::AddressFailed,
+    );
+    *harness.remote.catalog.lock() = true;
+    let remote: Vec<IpAddr> = (1..=8)
+        .map(|last| format!("140.82.116.{last}").parse().unwrap())
+        .collect();
+    *harness.remote.ips.lock() = Some(remote);
+
+    let mut cursor = match harness.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    let mut planned = Vec::new();
+    while let Some(plan) = cursor.next_plan().await {
+        planned.push(plan.ip);
+    }
+
+    assert_eq!(planned.len(), 9, "8 first-wave + cache: {planned:?}");
+    assert_eq!(planned[8], cached, "the cached route must get its turn");
 }

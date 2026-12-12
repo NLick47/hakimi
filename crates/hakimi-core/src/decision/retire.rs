@@ -21,7 +21,7 @@ impl Retirement {
     pub(crate) fn of(mode: TlsMode, reason: FailureReason) -> Self {
         use FailureReason::*;
         match reason {
-            TcpTimeout | TcpUnreachable | TcpRefused => Self::Address,
+            TcpTimeout | TcpUnreachable | TcpNoRoute | TcpRefused => Self::Address,
             CertInvalid => match mode {
                 TlsMode::FakeSni => Self::Name,
                 TlsMode::Direct | TlsMode::Ech => Self::Nothing,
@@ -52,6 +52,7 @@ mod tests {
             for reason in [
                 FailureReason::TcpTimeout,
                 FailureReason::TcpUnreachable,
+                FailureReason::TcpNoRoute,
                 FailureReason::TcpRefused,
             ] {
                 assert_eq!(Retirement::of(mode, reason), Retirement::Address);
