@@ -286,7 +286,7 @@ pub(crate) async fn handle_mitm_request(
                     return diagnostics_error_page(&target.host, &diagnostics, &ctx);
                 }
             }
-            if let Some(plan) = ctx.engine.cached_plan(&target.host, port, true) {
+            if let Some(plan) = ctx.engine.cached_plan_for_response(&target.host, port, true) {
                 return super::upstream_failure(&ctx, &plan, FailureReason::TlsError, detail);
             }
             super::error_response(
@@ -312,7 +312,7 @@ fn match_forward_error(
             }
         }
         if https {
-            if let Some(plan) = ctx.engine.cached_plan(host, port, true) {
+            if let Some(plan) = ctx.engine.cached_plan_for_response(host, port, true) {
                 return super::upstream_failure(ctx, &plan, FailureReason::TlsError, detail);
             }
         }

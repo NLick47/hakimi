@@ -85,7 +85,7 @@ impl DecisionEngine {
         if !matches!(status.as_u16(), 403 | 421 | 451) {
             return false;
         }
-        let Some(plan) = self.cached_plan(domain, port, tls) else {
+        let Some(plan) = self.cached_plan_for_response(domain, port, tls) else {
             return false;
         };
         if plan.mode == TlsMode::Direct {
@@ -164,7 +164,7 @@ impl DecisionEngine {
         status: StatusCode,
         penalize_ip: bool,
     ) -> bool {
-        let Some(plan) = self.cached_plan(domain, port, tls) else {
+        let Some(plan) = self.cached_plan_for_response(domain, port, tls) else {
             return false;
         };
         if plan.mode != TlsMode::Direct {

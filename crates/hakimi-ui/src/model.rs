@@ -813,6 +813,7 @@ impl UserIpProbe {
             "tcp_timeout" | "tls_timeout" => "超时".to_string(),
             "tcp_refused" => "拒绝".to_string(),
             "tcp_unreachable" => "不可达".to_string(),
+            "tcp_no_route" => "无路由".to_string(),
             "tls_reset" => "重置".to_string(),
             "cert_invalid" => "证书不符".to_string(),
             "cert_unverifiable" | "cert_intercepted" => "证书异常".to_string(),

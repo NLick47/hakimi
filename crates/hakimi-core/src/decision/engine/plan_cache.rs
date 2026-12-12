@@ -19,6 +19,38 @@ fn plan_cache_domain(domain: &str) -> std::borrow::Cow<'_, str> {
 }
 
 impl DecisionEngine {
+    /// The raw entry and its age. Expiry is the caller's decision: a query
+    /// must not drop a route behind its back.
+    fn cached_plan_entry(
+        &self,
+        domain: &str,
+        port: u16,
+        tls: bool,
+    ) -> Option<(Duration, Arc<ConnectPlan>)> {
+        // The key must be spelled the same way the plan was stored, so a
+        // caller that passes a raw host still finds its entry.
+        let key = plan_cache_domain(domain);
+        let cache = self.plan_cache.read();
+        let (at, plan) = cache.get(key.as_ref())?.get(&(port, tls))?;
+        Some((at.elapsed(), plan.clone()))
+    }
+
+    /// Attribution for a response that came back; never a dial decision.
+    pub(crate) fn cached_plan_for_response(
+        &self,
+        domain: &str,
+        port: u16,
+        tls: bool,
+    ) -> Option<Arc<ConnectPlan>> {
+        let ttl = Duration::from_secs(self.config.snapshot().advanced.plan_cache_secs);
+        let (age, plan) = self.cached_plan_entry(domain, port, tls)?;
+        if age >= ttl {
+            self.forget_plan(domain, port, tls);
+            return None;
+        }
+        Some(plan)
+    }
+
     /// Last successful plan for a new connection. Established pooled connections never
     /// consult this, so it only affects cold connections and raw CONNECT tunnels.
     pub fn cached_plan(&self, domain: &str, port: u16, tls: bool) -> Option<Arc<ConnectPlan>> {
@@ -28,20 +60,21 @@ impl DecisionEngine {
             user_ips,
         } = self.config.routing_snapshot();
         let ttl = Duration::from_secs(config.advanced.plan_cache_secs);
-        // The key must be spelled the same way the plan was stored, so a
-        // caller that passes a raw host still finds its entry.
-        let key = plan_cache_domain(domain);
-        let (at, plan) = {
-            let cache = self.plan_cache.read();
-            let (at, plan) = cache.get(key.as_ref())?.get(&(port, tls))?;
-            (at.elapsed(), plan.clone())
-        };
-        if at >= ttl {
+        let (age, plan) = self.cached_plan_entry(domain, port, tls)?;
+        if age >= ttl {
             self.forget_plan(domain, port, tls);
             return None;
         }
+        // A rejection window is a brake with a TTL: skip the route, keep it.
         if self.ip_rejected(&plan.domain, plan.ip) {
-            self.forget_plan(domain, port, tls);
+            return None;
+        }
+        if plan.ip.is_ipv6() && self.ipv6_dead() {
+            tracing::debug!(
+                domain = %plan.domain,
+                ip = %plan.ip,
+                "cached v6 route skipped: the local v6 stack is dead"
+            );
             return None;
         }
         // The catalog may have stopped speaking for this address since the

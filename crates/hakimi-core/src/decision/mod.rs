@@ -2,6 +2,7 @@
 //!
 //! This module is split by responsibility:
 //! - [`plan`]: plans and probe traits exchanged with the proxy
+//! - [`candidates`]: the filtered candidate list and its cursor
 //! - [`cursor`]: the lazy candidate/mode state machine
 //! - [`engine`]: routing, plan cache and score bookkeeping
 //! - [`score`]: per-IP quality scores
@@ -9,6 +10,7 @@
 //! - [`verdict`]: whether an address answered within one discovery
 //! - [`retire`]: what one failure retires, as an exhaustive table
 
+mod candidates;
 mod cursor;
 mod engine;
 mod plan;

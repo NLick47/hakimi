@@ -8,11 +8,12 @@ use crate::status::AttemptRecord;
 use crate::strategy::{FailureReason, IpSource, TlsMode};
 use crate::util::{network_id_arc, now};
 
+use super::candidates::{CandidateList, NormalizeReport};
 use super::engine::DecisionEngine;
 use super::plan::{ConnectPlan, DecisionOutcome};
 use super::retire::Retirement;
 use super::score::IpOutcome;
-use super::types::{Candidate, DohExpansion};
+use super::types::{Candidate, DohAnswers, DohExpansion};
 
 /// The cheap discriminant of a configured route attempt. Copying this instead
 /// of the whole `RouteAttempt` keeps the per-plan path free of the SNI host
@@ -80,8 +81,7 @@ pub struct RouteCursor {
     rule_index: usize,
     config: Arc<AppConfig>,
     max: usize,
-    candidates: Vec<Candidate>,
-    candidate_index: usize,
+    candidates: CandidateList,
     /// Manual probe: dial exactly the forced address and never expand to DoH.
     forced_ip: bool,
     doh_loaded: bool,
@@ -163,47 +163,23 @@ impl RouteCursor {
         // One catalog snapshot for both the IPs and the "catalog loaded" flag.
         let (remote, remote_available) = engine.remote.remote_ips_with_catalog(&domain);
 
-        let mut candidates: Vec<Candidate> = Vec::new();
-        // The candidate list is capped at eight entries, so a linear scan is
-        // cheaper than allocating a hash set for every new connection.
-        let contains_ip = |candidates: &[Candidate], ip: IpAddr| {
-            candidates.iter().any(|candidate| candidate.ip == ip)
-        };
-        let add_remote = |candidates: &mut Vec<Candidate>| {
-            if let Some(ips) = &remote {
-                for ip in ips.iter() {
-                    if candidates.len() >= max {
-                        break;
-                    }
-                    if !contains_ip(candidates, *ip) && !engine.ip_rejected(&domain, *ip) {
-                        candidates.push(Candidate {
-                            ip: *ip,
-                            source: IpSource::Remote,
-                        });
-                    }
-                }
-            }
-        };
-        let add_user = |candidates: &mut Vec<Candidate>| {
-            let Some(ips) = &user else {
-                return;
-            };
-            for ip in ips.iter() {
-                if candidates.len() >= max {
-                    break;
-                }
-                if !contains_ip(candidates, *ip) && !engine.ip_rejected(&domain, *ip) {
-                    candidates.push(Candidate {
-                        ip: *ip,
-                        source: IpSource::User,
-                    });
-                }
-            }
-        };
-        let add_cache = |candidates: &mut Vec<Candidate>| {
-            let Some(entry) = last_good.as_ref() else {
-                return;
-            };
+        let user_candidates: Vec<Candidate> = user
+            .iter()
+            .flat_map(|ips| ips.iter().copied())
+            .map(|ip| Candidate {
+                ip,
+                source: IpSource::User,
+            })
+            .collect();
+        let remote_candidates: Vec<Candidate> = remote
+            .iter()
+            .flat_map(|ips| ips.iter().copied())
+            .map(|ip| Candidate {
+                ip,
+                source: IpSource::Remote,
+            })
+            .collect();
+        let cache_candidate = last_good.as_ref().and_then(|entry| {
             // Every source revokes its own remembered addresses: a catalog
             // entry dies when the catalog stops serving the domain, a user
             // entry when the table no longer lists it. Both were already read
@@ -222,76 +198,76 @@ impl RouteCursor {
                     source = %entry.source,
                     "remembered route left its source; dialling the remaining candidates instead"
                 );
-                return;
+                return None;
             }
-            if candidates.len() < max
-                && !contains_ip(candidates, entry.ip)
-                && !engine.ip_rejected(&domain, entry.ip)
-            {
-                candidates.push(Candidate {
-                    ip: entry.ip,
-                    source: IpSource::Cache,
-                });
-            }
-        };
-        // 8.1 / 8.2: after a catalog update the new remote IPs are attempted before the
-        // last-good cache; otherwise the cache is tried first.
+            Some(Candidate {
+                ip: entry.ip,
+                source: IpSource::Cache,
+            })
+        });
+        let mut raw = Vec::with_capacity(
+            user_candidates.len()
+                + remote_candidates.len()
+                + if cache_candidate.is_some() { 1 } else { 0 },
+        );
         if skip_once {
-            add_user(&mut candidates);
-            add_remote(&mut candidates);
-            add_cache(&mut candidates);
+            raw.extend(user_candidates.iter().cloned());
+            raw.extend(remote_candidates.iter().cloned());
+            raw.extend(cache_candidate.iter().cloned());
         } else {
-            add_cache(&mut candidates);
-            add_user(&mut candidates);
-            add_remote(&mut candidates);
+            raw.extend(cache_candidate.iter().cloned());
+            raw.extend(user_candidates.iter().cloned());
+            raw.extend(remote_candidates.iter().cloned());
         }
+
+        let policy = engine.candidate_policy(&domain);
+        let mut candidates = CandidateList::new(raw);
+        log_normalize(&domain, candidates.normalize(&policy, usize::MAX));
 
         // Order by measured quality on this network: proven fast IPs lead, failures sink.
         // Unknown addresses keep the catalog order, so a fresh start is still deterministic.
         // Score the whole candidate list under one read lock. The previous
         // per-candidate lookups took the same lock up to `max` times for every
         // cold connection.
-        let scores = engine.score_candidates(&domain, &candidates);
-        let mut ranked: Vec<(f64, Candidate)> = candidates
-            .into_iter()
-            .zip(scores)
-            .map(|(candidate, score)| {
-                // The one-shot nudge after a catalog update pushes the new
-                // catalog addresses ahead of the proven cache. A domain the
-                // user vouched for keeps that priority: the update's new
-                // addresses must not jump the user's own, so the demotion only
-                // applies where no user entry exists.
-                let score = if skip_once && candidate.source == IpSource::Remote && user.is_none() {
-                    0.0
-                } else {
-                    score
-                };
-                (score, candidate)
-            })
-            .collect();
-        ranked.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        let mut candidates: Vec<Candidate> =
-            ranked.into_iter().map(|(_, candidate)| candidate).collect();
-        if engine.ipv6_dead() && candidates.iter().any(|candidate| candidate.ip.is_ipv4()) {
-            candidates.retain(|candidate| candidate.ip.is_ipv4());
-        }
-
-        if let Some(ips) = &remote {
-            for &ip in ips.iter() {
-                if contains_ip(&candidates, ip) || engine.ip_rejected(&domain, ip) {
-                    continue;
-                }
-                if engine.ipv6_dead()
-                    && ip.is_ipv6()
-                    && candidates.iter().any(|candidate| candidate.ip.is_ipv4())
-                {
-                    continue;
-                }
-                candidates.push(Candidate {
-                    ip,
-                    source: IpSource::Remote,
-                });
+        let scores = engine.score_candidates(&domain, candidates.items());
+        candidates.sort_by_score(&scores, |candidate, score| {
+            // The one-shot nudge after a catalog update pushes the new
+            // catalog addresses ahead of the proven cache. A domain the
+            // user vouched for keeps that priority: the update's new
+            // addresses must not jump the user's own, so the demotion only
+            // applies where no user entry exists.
+            if skip_once && candidate.source == IpSource::Remote && user.is_none() {
+                0.0
+            } else {
+                score
             }
+        });
+        candidates.truncate(max);
+        candidates.demote_v6(&policy);
+
+        // The first wave is ranked; every remaining manual, last-good and
+        // catalog address still gets one turn, in that order.
+        let mut extra = Vec::new();
+        for candidate in &user_candidates {
+            if !candidates.contains(candidate.ip) {
+                extra.push(candidate.clone());
+            }
+        }
+        if let Some(candidate) = &cache_candidate {
+            if !candidates.contains(candidate.ip) {
+                extra.push(candidate.clone());
+            }
+        }
+        for candidate in &remote_candidates {
+            if !candidates.contains(candidate.ip) {
+                extra.push(candidate.clone());
+            }
+        }
+        if !extra.is_empty() {
+            log_normalize(
+                &domain,
+                candidates.append_normalized(extra, &policy, usize::MAX),
+            );
         }
 
         let mut skips: Vec<String> = Vec::new();
@@ -306,7 +282,7 @@ impl RouteCursor {
                     .map(|ip| (ip, "remote")),
             );
         for (ip, label) in known {
-            if engine.ip_rejected(&domain, ip) {
+            if policy.rejected.contains(&ip) {
                 skips.push(format!(
                     "{ip} ({label}) not dialled: address rejection window is active"
                 ));
@@ -360,7 +336,6 @@ impl RouteCursor {
             config,
             max,
             candidates,
-            candidate_index: 0,
             forced_ip: false,
             doh_loaded: false,
             doh_escalated: false,
@@ -404,11 +379,10 @@ impl RouteCursor {
 
     /// Force the race onto one address, for a manual diagnostic probe.
     pub(super) fn restrict_to_ip(&mut self, ip: IpAddr) {
-        self.candidates = vec![Candidate {
+        self.candidates.replace_forced(Candidate {
             ip,
             source: IpSource::User,
-        }];
-        self.candidate_index = 0;
+        });
         self.forced_ip = true;
     }
 
@@ -865,11 +839,26 @@ impl RouteCursor {
         }
     }
 
+    /// The list is a cache of the verdicts it was filtered against. Checking
+    /// the generation is one atomic load; only a change rebuilds the snapshot.
+    /// Dropping is monotonic: this cursor never revives an address it already
+    /// removed, so a TTL expiry waits for the next cursor.
+    fn refresh_candidates(&mut self) {
+        let generation = self.engine.candidate_generation();
+        if self.candidates.generation() == Some(generation) {
+            return;
+        }
+        let policy = self.engine.candidate_policy(&self.domain);
+        let report = self.candidates.normalize(&policy, usize::MAX);
+        log_normalize(&self.domain, report);
+    }
+
     async fn next_candidate(&mut self) -> Option<Candidate> {
         loop {
-            if self.candidate_index < self.candidates.len() {
-                let candidate = self.candidates[self.candidate_index].clone();
-                self.candidate_index += 1;
+            if !self.forced_ip {
+                self.refresh_candidates();
+            }
+            if let Some(candidate) = self.candidates.take_next() {
                 return Some(candidate);
             }
             // A manual probe dials the address the user entered, not the
@@ -879,20 +868,6 @@ impl RouteCursor {
             if self.forced_ip {
                 return None;
             }
-            // Expand with DoH when the catalog/cache candidates are used up.
-            //
-            // The initial list is capped at `max`, but DoH is the last-resort
-            // fallback. If the cap is full (a catalog may legally contain eight
-            // addresses), requiring room below `max` would disable DoH forever:
-            // every catalog address could be black-holed and the working DoH
-            // answer would never be tried. Allow one extra DoH wave after a
-            // full initial list has been consumed; thin lists keep the original
-            // single cap.
-            //
-            // This block only runs once the candidate list is exhausted, so
-            // there is no separate "after N candidates" gate here: a lookup
-            // that should start earlier is `DecisionEngine::prefetch_cold_route`,
-            // which fires during the browser's CONNECT handshake.
             let within_initial_cap = self.candidates.len() < self.max;
             if !self.doh_loaded {
                 let limit = if within_initial_cap {
@@ -901,15 +876,12 @@ impl RouteCursor {
                     self.candidates.len().saturating_add(self.max)
                 };
                 let engine = self.engine.clone();
-                let expansion = engine
-                    .expand_doh(&self.domain, &mut self.candidates, limit)
-                    .await;
-                self.drop_v6_if_dead();
+                let answers = engine.expand_doh(&self.domain).await;
+                self.merge_doh(answers, limit);
                 // Set the flag only after the await: a cancelled race must not
                 // permanently skip the DoH expansion for this route cursor.
                 self.doh_loaded = true;
-                merge_expansion(&mut self.doh, expansion);
-                if self.candidate_index < self.candidates.len() {
+                if self.candidates.remaining() > 0 {
                     continue;
                 }
             }
@@ -919,12 +891,9 @@ impl RouteCursor {
                 self.doh_escalated = true;
                 let limit = self.candidates.len().saturating_add(self.max);
                 let engine = self.engine.clone();
-                let expansion = engine
-                    .expand_doh_after_timeouts(&self.domain, &mut self.candidates, limit)
-                    .await;
-                self.drop_v6_if_dead();
-                merge_expansion(&mut self.doh, expansion);
-                if self.candidate_index < self.candidates.len() {
+                let answers = engine.expand_doh_after_timeouts(&self.domain).await;
+                self.merge_doh(answers, limit);
+                if self.candidates.remaining() > 0 {
                     continue;
                 }
             }
@@ -932,30 +901,44 @@ impl RouteCursor {
         }
     }
 
-    /// Drop IPv6 candidates when the local v6 path is known dead but a v4
-    /// fallback exists. `retain` shifts the list under the cursor, so recompute
-    /// how many survivors sit before it or the appended answers are skipped.
-    fn drop_v6_if_dead(&mut self) {
-        if !self.engine.ipv6_dead()
-            || !self
-                .candidates
-                .iter()
-                .any(|candidate| candidate.ip.is_ipv4())
-        {
-            return;
-        }
-        let mut kept_before = 0;
-        let mut seen = 0;
-        let cursor = self.candidate_index;
-        self.candidates.retain(|candidate| {
-            let keep = candidate.ip.is_ipv4();
-            if keep && seen < cursor {
-                kept_before += 1;
-            }
-            seen += 1;
-            keep
-        });
-        self.candidate_index = kept_before;
+    fn merge_doh(&mut self, answers: DohAnswers, limit: usize) {
+        let DohAnswers {
+            source,
+            error,
+            stale,
+            candidates,
+        } = answers;
+        let before: std::collections::HashSet<IpAddr> = self
+            .candidates
+            .items()
+            .iter()
+            .map(|candidate| candidate.ip)
+            .collect();
+        let policy = self.engine.candidate_policy(&self.domain);
+        log_normalize(
+            &self.domain,
+            self.candidates
+                .append_normalized(candidates, &policy, limit),
+        );
+        let added = self
+            .candidates
+            .items()
+            .iter()
+            .filter(|candidate| !before.contains(&candidate.ip))
+            .count();
+        let expansion = DohExpansion {
+            source,
+            error,
+            stale,
+            added,
+        };
+        tracing::debug!(
+            domain = %self.domain,
+            source = ?expansion.source,
+            added = expansion.added,
+            "doh answers merged"
+        );
+        merge_expansion(&mut self.doh, expansion);
     }
 
     fn only_tcp_timeouts(&self) -> bool {
@@ -1038,7 +1021,14 @@ impl RouteCursor {
                 }
             }
         }
-        if self.remember && plan.ip.is_ipv6() && reason == FailureReason::TcpTimeout {
+        // No route at all fails at once; a black hole fails only after a timeout.
+        if self.remember
+            && plan.ip.is_ipv6()
+            && matches!(
+                reason,
+                FailureReason::TcpTimeout | FailureReason::TcpNoRoute
+            )
+        {
             self.engine.note_v6_timeout();
         }
     }
@@ -1182,8 +1172,8 @@ impl RouteCursor {
         // route work": how far the candidate list was walked, how many modes
         // were configured and how many of them were actually tried.
         detail.push(format!(
-            "cursor state: candidate_index={} of {} candidates, route_attempts={}, attempt_index={}",
-            self.candidate_index,
+            "cursor state: candidates={} of {}, route_attempts={}, attempt_index={}",
+            self.candidates.cursor(),
             self.candidates.len(),
             self.route_attempts.len(),
             self.attempt_index
@@ -1202,7 +1192,7 @@ impl RouteCursor {
             } else {
                 Some(detail.join("; "))
             },
-            &self.candidates,
+            self.candidates.items(),
             self.remember,
         );
         self.failure = Some(DecisionOutcome {
@@ -1217,6 +1207,20 @@ fn ech_slot(source: EchSource) -> usize {
         EchSource::Own => 0,
         EchSource::Shared => 1,
     }
+}
+
+fn log_normalize(domain: &str, report: NormalizeReport) {
+    if report.dropped() == 0 && report.v6_late == 0 {
+        return;
+    }
+    tracing::debug!(
+        domain = %domain,
+        duplicates = report.duplicates,
+        rejected = report.rejected,
+        v6_late = report.v6_late,
+        truncated = report.truncated,
+        "candidate list normalized"
+    );
 }
 
 fn merge_expansion(target: &mut DohExpansion, expansion: DohExpansion) {

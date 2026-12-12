@@ -1,6 +1,7 @@
 //! The read/retire surface of the verdict tables, kept next to their exits.
 
 use super::*;
+use crate::decision::types::CandidatePolicy;
 
 impl DecisionEngine {
     /// True while an HTTP rejection (421 anywhere, 403/451 for GitHub) keeps
@@ -40,6 +41,12 @@ impl DecisionEngine {
     }
     pub(in crate::decision) fn ipv6_dead(&self) -> bool {
         self.observations.ipv6_dead()
+    }
+    pub(in crate::decision) fn candidate_policy(&self, domain: &str) -> CandidatePolicy {
+        self.observations.candidate_policy(domain)
+    }
+    pub(in crate::decision) fn candidate_generation(&self) -> u64 {
+        self.observations.candidate_generation()
     }
     pub(in crate::decision) fn note_v6_timeout(&self) {
         self.observations.note_v6_timeout();

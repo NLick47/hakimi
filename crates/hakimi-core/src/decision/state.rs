@@ -4,7 +4,7 @@
 //! meaningful together with the `clear` arm that ends it, so they are kept in one
 //! place rather than spread across the engine.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -13,6 +13,8 @@ use parking_lot::RwLock;
 
 use crate::config::EchSource;
 use crate::strategy::TlsMode;
+
+use super::types::CandidatePolicy;
 
 /// How long an HTTP-rejected route stays out of the candidate set. The same
 /// mode flips between working and rejected within seconds on this network, so
@@ -55,6 +57,9 @@ pub(crate) struct Observations {
     /// Bumped by every write to `sni_rejections`, so a cached candidate list
     /// knows when its filtering is out of date without re-reading the table.
     sni_generation: AtomicU64,
+    /// Bumped when IP rejections or the local v6 verdict change, for the same
+    /// reason: a cursor's filtered candidate list is a cache of these verdicts.
+    candidate_generation: AtomicU64,
     pub(super) ech_profile_off: RwLock<HashMap<String, HashMap<EchSource, Instant>>>,
     escalate_after: RwLock<HashMap<String, Instant>>,
     /// The local IPv6 path verdict. Count and deadline live under one lock so
@@ -159,6 +164,7 @@ impl Observations {
         let by_ip = rejected.entry(domain.to_string()).or_default();
         make_room(by_ip, IP_REJECTION_TTL, INNER_CAP, now);
         by_ip.insert(ip, now);
+        self.candidate_generation.fetch_add(1, Ordering::Relaxed);
     }
 
     // ---- fake-SNI names --------------------------------------------------
@@ -261,28 +267,64 @@ impl Observations {
             .is_some_and(|until| Instant::now() < until)
     }
 
-    /// Two timeouts are proof: without a route every v6 dial pays the full probe
-    /// timeout and can never answer.
     pub(super) fn note_v6_timeout(&self) {
         let now = Instant::now();
         let mut v6 = self.v6.write();
+        let was_dead = v6.dead_until.is_some_and(|until| now < until);
         // An expired verdict starts a fresh observation period.
         if v6.dead_until.is_some_and(|at| now >= at) {
             v6.dead_until = None;
             v6.timeouts = 0;
         }
         v6.timeouts += 1;
-        if v6.timeouts < 2 {
-            return;
+        if v6.timeouts >= 2 {
+            tracing::info!("ipv6 dials keep failing; ranking v6 candidates last for a while");
+            v6.dead_until = Some(now + V6_DEAD_TTL);
         }
-        tracing::info!("ipv6 dials keep timing out; dropping v6 candidates for a while");
-        v6.dead_until = Some(now + V6_DEAD_TTL);
+        if was_dead != v6.dead_until.is_some_and(|until| now < until) {
+            self.candidate_generation.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn note_v6_alive(&self) {
         let mut v6 = self.v6.write();
+        let was_dead = v6.dead_until.is_some_and(|until| Instant::now() < until);
         v6.timeouts = 0;
         v6.dead_until = None;
+        if was_dead {
+            self.candidate_generation.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    // ---- candidate list policy -------------------------------------------
+
+    pub(super) fn candidate_generation(&self) -> u64 {
+        self.candidate_generation.load(Ordering::Relaxed)
+    }
+
+    /// One consistent view of the verdicts a candidate list filters against.
+    /// Holding both read locks keeps each table stable while it is read;
+    /// writers bump only after mutating, so a snapshot never pairs a new
+    /// generation with an old table.
+    pub(super) fn candidate_policy(&self, domain: &str) -> CandidatePolicy {
+        let ip_rejections = self.ip_rejections.read();
+        let v6 = self.v6.read();
+        let now = Instant::now();
+        let rejected: HashSet<IpAddr> = ip_rejections
+            .get(domain)
+            .map(|by_ip| {
+                by_ip
+                    .iter()
+                    .filter(|(_, at)| now.duration_since(**at) < IP_REJECTION_TTL)
+                    .map(|(ip, _)| *ip)
+                    .collect()
+            })
+            .unwrap_or_default();
+        CandidatePolicy {
+            ipv6_dead: v6.dead_until.is_some_and(|until| now < until),
+            rejected,
+            generation: self.candidate_generation.load(Ordering::Relaxed),
+        }
     }
 
     /// Retire everything learned about the configuration or the path that just ended.
@@ -299,6 +341,7 @@ impl Observations {
                 self.ip_rejections.write().clear();
                 self.escalate_after.write().clear();
                 *self.v6.write() = V6Verdict::default();
+                self.candidate_generation.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -387,6 +430,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn candidate_policy_snapshots_rejections_and_v6() {
+        let obs = Observations::default();
+        let ip: IpAddr = "1.1.1.1".parse().unwrap();
+        let before = obs.candidate_generation();
+
+        obs.note_ip_rejection(domain(), ip);
+        let policy = obs.candidate_policy(domain());
+        assert!(policy.rejected.contains(&ip));
+        assert!(policy.generation > before);
+        assert!(!policy.ipv6_dead);
+
+        obs.note_v6_timeout();
+        assert!(!obs.candidate_policy(domain()).ipv6_dead);
+        obs.note_v6_timeout();
+        let policy = obs.candidate_policy(domain());
+        assert!(policy.ipv6_dead);
+        let before = policy.generation;
+
+        obs.note_v6_alive();
+        let policy = obs.candidate_policy(domain());
+        assert!(!policy.ipv6_dead);
+        assert!(policy.generation > before);
+
+        obs.clear(ClearCause::Network);
+        let policy = obs.candidate_policy(domain());
+        assert!(!policy.rejected.contains(&ip));
+        assert!(!policy.ipv6_dead);
+        assert!(policy.generation > before);
+    }
+
     /// Destructuring without `..` is the checklist: a new field fails to compile
     /// here until its lifetime is decided in `clear`.
     #[test]
@@ -396,6 +470,7 @@ mod tests {
             ip_rejections: _,
             sni_rejections: _,
             sni_generation: _,
+            candidate_generation: _,
             ech_profile_off: _,
             escalate_after: _,
             v6: _,

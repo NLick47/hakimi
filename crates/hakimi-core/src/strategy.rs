@@ -123,8 +123,11 @@ pub enum FailureReason {
     /// flight. The address is not condemned: the DoH expansion or the race
     /// budget, not the peer, may be the slow part.
     RaceDeadline,
-    /// The address could not be reached at the IP layer (no route, network down).
+    /// The address could not be reached at the IP layer (the peer or a hop did not answer).
     TcpUnreachable,
+    /// The local machine has no route or address for this family. This is a
+    /// verdict about the local path, unlike a specific host being unreachable.
+    TcpNoRoute,
     TlsReset,
     /// The origin's own certificate does not cover the requested name.
     CertInvalid,
@@ -175,6 +178,7 @@ impl FailureReason {
             Self::TlsTimeout => "tls_timeout",
             Self::RaceDeadline => "race_deadline",
             Self::TcpUnreachable => "tcp_unreachable",
+            Self::TcpNoRoute => "tcp_no_route",
             Self::TlsReset => "tls_reset",
             Self::CertInvalid => "cert_invalid",
             Self::CertUnverifiable => "cert_unverifiable",
@@ -220,6 +224,9 @@ impl FailureReason {
             }
             Self::TcpUnreachable => {
                 "The candidate address is unreachable at the IP layer (no route or network down). Pick another candidate."
+            }
+            Self::TcpNoRoute => {
+                "The local machine has no route or address for this IP family. Check the interface, VPN or IPv6 setting."
             }
             Self::TlsReset => {
                 "The TLS handshake was reset. This often means SNI filtering; try auto/ECH or a different IP."
@@ -277,7 +284,7 @@ impl FailureReason {
     pub fn is_ip_level(self) -> bool {
         matches!(
             self,
-            Self::TcpTimeout | Self::TcpUnreachable | Self::TcpRefused
+            Self::TcpTimeout | Self::TcpUnreachable | Self::TcpNoRoute | Self::TcpRefused
         )
     }
 
@@ -290,6 +297,7 @@ impl FailureReason {
             }
             Self::TcpTimeout
             | Self::TcpUnreachable
+            | Self::TcpNoRoute
             | Self::TcpRefused
             | Self::TlsTimeout
             | Self::TlsReset
@@ -357,6 +365,7 @@ mod tests {
         for reason in [
             FailureReason::TcpTimeout,
             FailureReason::TcpUnreachable,
+            FailureReason::TcpNoRoute,
             FailureReason::TcpRefused,
             FailureReason::TlsTimeout,
             FailureReason::TlsReset,
@@ -382,6 +391,7 @@ mod tests {
             FailureReason::TlsTimeout,
             FailureReason::RaceDeadline,
             FailureReason::TcpUnreachable,
+            FailureReason::TcpNoRoute,
             FailureReason::TlsReset,
             FailureReason::CertInvalid,
             FailureReason::CertUnverifiable,
@@ -407,6 +417,7 @@ mod tests {
             vec![
                 FailureReason::TcpTimeout,
                 FailureReason::TcpUnreachable,
+                FailureReason::TcpNoRoute,
                 FailureReason::TcpRefused,
             ]
         );

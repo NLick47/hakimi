@@ -237,3 +237,119 @@ async fn plan_cache_overwrite_does_not_penalize_either_ip() {
         "no ip may gain a failure record from a route-level rejection"
     );
 }
+
+#[test]
+fn a_dead_v6_stack_skips_the_cached_v6_plan() {
+    let h = harness(&["example.com"], RoutePolicy::direct());
+    let mut plan = test_plan(TlsMode::Direct, None);
+    plan.ip = "2606:4700::1".parse().unwrap();
+    h.engine.remember_plan_arc(Arc::new(plan));
+    assert!(h.engine.cached_plan("example.com", 443, true).is_some());
+
+    h.engine.note_v6_timeout();
+    h.engine.note_v6_timeout();
+    assert!(h.engine.ipv6_dead());
+    assert!(
+        h.engine.cached_plan("example.com", 443, true).is_none(),
+        "a cached v6 plan must not bypass the dead-stack verdict"
+    );
+}
+
+#[test]
+fn a_temporary_v6_verdict_does_not_erase_the_proven_route() {
+    let h = harness(&["example.com"], RoutePolicy::direct());
+    let mut plan = test_plan(TlsMode::Direct, None);
+    plan.ip = "2606:4700::1".parse().unwrap();
+    h.engine.remember_plan_arc(Arc::new(plan));
+
+    h.engine.note_v6_timeout();
+    h.engine.note_v6_timeout();
+    assert!(h.engine.ipv6_dead());
+    assert!(h.engine.cached_plan("example.com", 443, true).is_none());
+    assert_eq!(
+        h.engine.plan_cache_len(),
+        1,
+        "a brake must not delete the only proven route"
+    );
+
+    h.engine.observations.note_v6_alive();
+    assert!(
+        h.engine.cached_plan("example.com", 443, true).is_some(),
+        "the route must be reusable as soon as the stack answers again"
+    );
+}
+
+#[test]
+fn a_temporary_ip_rejection_does_not_erase_the_proven_route() {
+    let h = harness(&["example.com"], RoutePolicy::direct());
+    let ip: IpAddr = "20.205.243.166".parse().unwrap();
+    let mut plan = test_plan(TlsMode::Direct, None);
+    plan.ip = ip;
+    h.engine.remember_plan_arc(Arc::new(plan));
+
+    h.engine.observations.note_ip_rejection("example.com", ip);
+    assert!(h.engine.cached_plan("example.com", 443, true).is_none());
+    assert_eq!(
+        h.engine.plan_cache_len(),
+        1,
+        "a rejection window must not delete the proven route"
+    );
+
+    // Age the rejection out of its window.
+    h.engine
+        .observations
+        .ip_rejections
+        .write()
+        .remove("example.com");
+    assert!(
+        h.engine.cached_plan("example.com", 443, true).is_some(),
+        "the route must return once the rejection window expires"
+    );
+}
+
+#[test]
+fn a_421_still_rejects_the_route_while_the_stack_is_dead() {
+    let h = harness(
+        &["example.com"],
+        RoutePolicy::sni(vec!["www.baidu.com".into()]),
+    );
+    let mut plan = test_plan(TlsMode::FakeSni, Some("www.baidu.com"));
+    plan.ip = "2606:4700::1".parse().unwrap();
+    h.engine.remember_plan_arc(Arc::new(plan));
+    h.engine.note_v6_timeout();
+    h.engine.note_v6_timeout();
+    assert!(h.engine.ipv6_dead());
+    assert!(h.engine.cached_plan("example.com", 443, true).is_none());
+
+    assert!(
+        h.engine.note_http_rejection(
+            "example.com",
+            443,
+            true,
+            http::StatusCode::MISDIRECTED_REQUEST
+        ),
+        "the response came through this route; the dial verdict must not hide it"
+    );
+    assert!(h.engine.route_rejected("example.com", TlsMode::FakeSni));
+}
+
+#[test]
+fn a_block_page_still_penalizes_the_ip_while_the_stack_is_dead() {
+    let h = harness(&["github.com"], RoutePolicy::direct());
+    let ip: IpAddr = "2606:4700::1".parse().unwrap();
+    let mut plan = test_plan(TlsMode::Direct, None);
+    plan.domain = "github.com".into();
+    plan.group_id = "github".into();
+    plan.ip = ip;
+    h.engine.remember_plan_arc(Arc::new(plan));
+    h.engine.note_v6_timeout();
+    h.engine.note_v6_timeout();
+    assert!(h.engine.ipv6_dead());
+
+    assert!(
+        h.engine
+            .note_blocked_candidate("github.com", 443, true, http::StatusCode::FORBIDDEN, true),
+        "a block page on this route must still be recorded"
+    );
+    assert!(h.engine.ip_rejected("github.com", ip));
+}
