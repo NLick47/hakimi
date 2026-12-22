@@ -33,6 +33,8 @@ const HARD_FLOOR: u64 = 256 * 1024;
 const BACKLOG_CHUNKS: usize = 8;
 /// Per-chunk attempt cap; a re-dial can pick a different IP
 const MAX_ATTEMPTS: u32 = 3;
+/// A mirrored chunk gets one retry: a stalled mirror rarely recovers mid-download
+const MIRROR_ATTEMPTS: u32 = 2;
 /// A range probe must not hold the browser's first byte for long
 pub(crate) const RANGE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// The streaming worker owns this chunk: its bytes start at file offset 0.
@@ -51,7 +53,10 @@ const SEGMENT_TIER_BYTES: u64 = 8 * MIB;
 /// An auto-shrunk chunk never goes below this: header RTT would dominate
 const AUTO_CHUNK_FLOOR: u64 = 256 * 1024;
 /// A failed chunk waits this long per attempt before re-dialling
+#[cfg(not(test))]
 const RETRY_BACKOFF: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const RETRY_BACKOFF: Duration = Duration::from_millis(10);
 
 pub struct DownloadManager {
     slots: Arc<Semaphore>,
@@ -612,17 +617,27 @@ struct Shared {
     active: Arc<AtomicUsize>,
     started: Instant,
     host: String,
+    /// Serving mirror (list, prefix) — cooled down when this download fails on its body
+    mirror: Option<(Arc<crate::mirror::MirrorList>, String)>,
 }
 
 impl Shared {
-    fn set_fatal(&self, reason: &str) {
-        {
+    fn set_fatal(&self, reason: &str, blame_mirror: bool) {
+        let first = {
             // `parking_lot` instead of `std::sync::Mutex`: this runs on a Tokio
             // worker, and a contended standard mutex parks the thread instead
             // of spinning briefly.
             let mut slot = self.reason.lock();
             if slot.is_none() {
                 *slot = Some(reason.to_string());
+                true
+            } else {
+                false
+            }
+        };
+        if first && blame_mirror {
+            if let Some((mirrors, prefix)) = &self.mirror {
+                mirrors.cool_down(prefix);
             }
         }
         let _ = self.fatal_tx.send(true);
@@ -692,6 +707,12 @@ struct DialedConnection {
 enum ReadOutcome {
     Complete,
     SourceDead(String),
+    Cancelled,
+}
+
+enum ChunkError {
+    Failed(String),
+    Cancelled,
 }
 
 struct Worker {
@@ -792,12 +813,19 @@ impl Worker {
                 };
                 index
             };
-            if let Err(reason) = self.fill_chunk(index).await {
-                // The chunk will never be delivered, so release its reserved
-                // slot before aborting the whole download.
-                self.shared.backlog.add_permits(1);
-                self.shared.set_fatal(&reason);
-                return;
+            match self.fill_chunk(index).await {
+                Ok(()) => {}
+                Err(ChunkError::Cancelled) => {
+                    self.shared.backlog.add_permits(1);
+                    return;
+                }
+                Err(ChunkError::Failed(reason)) => {
+                    // The chunk will never be delivered, so release its reserved
+                    // slot before aborting the whole download.
+                    self.shared.backlog.add_permits(1);
+                    self.shared.set_fatal(&reason, true);
+                    return;
+                }
             }
             if streaming {
                 // drop the stream once the first chunk is done: one connection
@@ -816,25 +844,30 @@ impl Worker {
         }
     }
 
-    async fn fill_chunk(&mut self, index: u64) -> Result<(), String> {
+    async fn fill_chunk(&mut self, index: u64) -> Result<(), ChunkError> {
         let start = index * self.shared.chunk_len;
         let end = ((index + 1) * self.shared.chunk_len).min(self.shared.total_len);
         let expected = (end - start) as usize;
+        let max_attempts = if self.shared.mirror.is_some() {
+            MIRROR_ATTEMPTS
+        } else {
+            MAX_ATTEMPTS
+        };
         let mut got = 0usize;
         let mut attempts = 0u32;
         loop {
             if *self.shared.fatal_rx.borrow() {
-                return Err("download cancelled".into());
+                return Err(ChunkError::Cancelled);
             }
             if matches!(self.source, Source::None) {
                 match self.dial().await {
                     Ok(source) => self.source = source,
                     Err(reason) => {
                         attempts += 1;
-                        if attempts >= MAX_ATTEMPTS {
-                            return Err(format!(
+                        if attempts >= max_attempts {
+                            return Err(ChunkError::Failed(format!(
                                 "chunk {index} failed after {attempts} attempts: {reason}"
-                            ));
+                            )));
                         }
                         continue;
                     }
@@ -873,13 +906,14 @@ impl Worker {
                         .fetch_add(expected as u64, Ordering::Relaxed);
                     return Ok(());
                 }
+                ReadOutcome::Cancelled => return Err(ChunkError::Cancelled),
                 ReadOutcome::SourceDead(reason) => {
                     self.source = Source::None;
                     attempts += 1;
-                    if attempts >= MAX_ATTEMPTS {
-                        return Err(format!(
+                    if attempts >= max_attempts {
+                        return Err(ChunkError::Failed(format!(
                             "chunk {index} failed after {attempts} attempts: {reason}"
-                        ));
+                        )));
                     }
                     tracing::debug!(host = %self.shared.host, index, attempts, %reason, "retrying download chunk");
                     // a quota window outlives an immediate re-dial: give it a beat to clear
@@ -909,7 +943,7 @@ async fn push_bytes(
         (data.slice(..need), data.slice(need..))
     };
     if shared.order_tx.send((index, head)).await.is_err() {
-        shared.set_fatal("aggregator went away");
+        shared.set_fatal("aggregator went away", false);
     }
     leftover
 }
@@ -934,7 +968,7 @@ async fn read_stream(
             return ReadOutcome::Complete;
         }
         if *shared.fatal_rx.borrow() {
-            return ReadOutcome::SourceDead("download cancelled".into());
+            return ReadOutcome::Cancelled;
         }
         let frame = match tokio::time::timeout(shared.stall, body.frame()).await {
             Err(_) => return ReadOutcome::SourceDead("upstream stream stalled".into()),
@@ -1058,7 +1092,7 @@ async fn read_dialed(
     let mut body = response.into_body();
     while *got < expected {
         if *shared.fatal_rx.borrow() {
-            return ReadOutcome::SourceDead("download cancelled".into());
+            return ReadOutcome::Cancelled;
         }
         let frame = match tokio::time::timeout(shared.stall, body.frame()).await {
             Err(_) => return ReadOutcome::SourceDead("range body stalled".into()),
@@ -1110,7 +1144,7 @@ async fn run_merger(
             };
             let len = fragment.len();
             if out_tx.send(Ok(fragment)).await.is_err() {
-                shared.set_fatal("browser went away");
+                shared.set_fatal("browser went away", false);
                 return;
             }
             shared.delivered.fetch_add(len as u64, Ordering::Relaxed);
@@ -1435,6 +1469,9 @@ pub(crate) async fn segment(
         active: ctx.download.active.clone(),
         started: Instant::now(),
         host,
+        mirror: mirror_prefix
+            .filter(|prefix| !prefix.is_empty())
+            .map(|prefix| (ctx.download.mirrors.clone(), prefix.to_string())),
     });
 
     let (incoming, upstream_permit, inflight, h2_lease) = body.into_incoming();
@@ -2295,6 +2332,7 @@ mod tests {
             active: Arc::new(AtomicUsize::new(0)),
             started: Instant::now(),
             host: "upstream.test".into(),
+            mirror: None,
         });
 
         // A worker that will never dial: only its wait_backlog() is driven.
@@ -2383,6 +2421,7 @@ mod tests {
             active: Arc::new(AtomicUsize::new(0)),
             started: Instant::now(),
             host: "upstream.test".into(),
+            mirror: None,
         });
         let worker = Worker {
             shared: shared.clone(),
@@ -2422,7 +2461,7 @@ mod tests {
         );
         assert_eq!(backlog.available_permits(), 0);
 
-        shared.set_fatal("stop test merger");
+        shared.set_fatal("stop test merger", false);
         let _ = merger.await;
     }
 
@@ -2596,6 +2635,7 @@ mod tests {
             active: Arc::new(AtomicUsize::new(0)),
             started: Instant::now(),
             host: "upstream.test".into(),
+            mirror: None,
         });
 
         // The tail worker runs first — exactly like a spawner thread that is
@@ -2639,5 +2679,229 @@ mod tests {
             "the streaming connection starts at file offset 0, so it must fill chunk 0"
         );
         assert_eq!(&head[..], &payload[..chunk_len as usize]);
+    }
+
+    const TEST_CHUNK_LEN: u64 = 4096;
+    const TEST_CHUNKS: u64 = 2;
+
+    fn test_shared(
+        dir: &std::path::Path,
+        uri: &str,
+        next: u64,
+        chunks_total: u64,
+        stall: Duration,
+        mirror: Option<(Arc<MirrorList>, String)>,
+    ) -> (Arc<Shared>, mpsc::Receiver<(u64, Bytes)>) {
+        let (order_tx, order_rx) = mpsc::channel(16);
+        let (fatal_tx, fatal_rx) = watch::channel(false);
+        let shared = Arc::new(Shared {
+            uri: uri.parse().unwrap(),
+            pool: segment_pool(dir),
+            slots: Arc::new(Semaphore::new(8)),
+            headers: HeaderMap::new(),
+            chunks_total,
+            chunk_len: TEST_CHUNK_LEN,
+            total_len: TEST_CHUNK_LEN * chunks_total,
+            stall,
+            header_wait: Duration::from_secs(2),
+            backlog: Arc::new(Semaphore::new(8)),
+            order_tx,
+            next: AtomicU64::new(next),
+            fatal_tx,
+            fatal_rx,
+            reason: Mutex::new(None),
+            delivered: AtomicU64::new(0),
+            finished: Arc::new(AtomicU64::new(0)),
+            active: Arc::new(AtomicUsize::new(0)),
+            started: Instant::now(),
+            host: "upstream.test".into(),
+            mirror,
+        });
+        (shared, order_rx)
+    }
+
+    /// Answers every range request with valid 206 headers and then sends no body bytes.
+    async fn spawn_stalled_range_server(
+        total_len: u64,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::Ordering;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                count.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        let Ok(read) = socket.read(&mut chunk).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..read]);
+                        if buf.windows(4).any(|window| window == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf);
+                    let range = head.lines().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        if !name.trim().eq_ignore_ascii_case("range") {
+                            return None;
+                        }
+                        let spec = value.trim().strip_prefix("bytes=")?;
+                        let (start, end) = spec.split_once('-')?;
+                        Some((start.parse::<u64>().ok()?, end.parse::<u64>().ok()?))
+                    });
+                    let Some((start, end)) = range else {
+                        return;
+                    };
+                    let len = end.saturating_sub(start) + 1;
+                    let response = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Length: {len}\r\n\
+                         Content-Range: bytes {start}-{end}/{total_len}\r\nConnection: close\r\n\r\n"
+                    );
+                    if socket.write_all(response.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+            }
+        });
+        (addr, requests, task)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mirrored_chunk_retries_once_then_cools_the_mirror() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let (addr, requests, server) =
+            spawn_stalled_range_server(TEST_CHUNK_LEN * TEST_CHUNKS).await;
+        let mirrors = Arc::new(MirrorList::load(None));
+        let prefix = BUILTIN_MIRRORS[0].to_string();
+        let (shared, _order_rx) = test_shared(
+            dir.path(),
+            &format!("http://upstream.test:{}/file", addr.port()),
+            1,
+            TEST_CHUNKS,
+            Duration::from_millis(50),
+            Some((mirrors.clone(), prefix.clone())),
+        );
+        Worker {
+            shared: shared.clone(),
+            source: Source::None,
+            carry: None,
+            _upstream_permit: None,
+            _inflight: None,
+            _h2: None,
+        }
+        .run()
+        .await;
+        server.abort();
+
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            2,
+            "a mirrored chunk gets exactly two attempts"
+        );
+        let reason = shared.reason.lock().clone().unwrap_or_default();
+        assert!(
+            reason.contains("chunk 1 failed after 2 attempts"),
+            "unexpected failure reason: {reason}"
+        );
+        let status = mirrors.status();
+        assert_eq!(status[0].prefix, prefix);
+        assert!(
+            status[0].cooldown_secs > 0,
+            "a mirror whose range body stalls must be cooled down"
+        );
+        assert_eq!(status[0].failures, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_direct_chunk_keeps_three_attempts() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let (addr, requests, server) =
+            spawn_stalled_range_server(TEST_CHUNK_LEN * TEST_CHUNKS).await;
+        let (shared, _order_rx) = test_shared(
+            dir.path(),
+            &format!("http://upstream.test:{}/file", addr.port()),
+            1,
+            TEST_CHUNKS,
+            Duration::from_millis(50),
+            None,
+        );
+        Worker {
+            shared: shared.clone(),
+            source: Source::None,
+            carry: None,
+            _upstream_permit: None,
+            _inflight: None,
+            _h2: None,
+        }
+        .run()
+        .await;
+        server.abort();
+
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            3,
+            "a direct chunk keeps its third attempt"
+        );
+        let reason = shared.reason.lock().clone().unwrap_or_default();
+        assert!(
+            reason.contains("chunk 1 failed after 3 attempts"),
+            "unexpected failure reason: {reason}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_mirror_is_cooled_once_and_never_for_a_browser_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let mirrors = Arc::new(MirrorList::load(None));
+        let prefix = BUILTIN_MIRRORS[0].to_string();
+        let (shared, _order_rx) = test_shared(
+            dir.path(),
+            "http://upstream.test/file",
+            1,
+            1,
+            Duration::from_millis(50),
+            Some((mirrors.clone(), prefix.clone())),
+        );
+        shared.set_fatal("chunk 3 failed after 2 attempts: range body stalled", true);
+        shared.set_fatal("chunk 4 failed after 2 attempts: range body stalled", true);
+        let status = mirrors.status();
+        assert_eq!(
+            status[0].failures, 1,
+            "two failing chunks are one download failure"
+        );
+
+        let cancelled_mirrors = Arc::new(MirrorList::load(None));
+        let (cancelled, _order_rx) = test_shared(
+            dir.path(),
+            "http://upstream.test/file",
+            1,
+            1,
+            Duration::from_millis(50),
+            Some((cancelled_mirrors.clone(), prefix)),
+        );
+        cancelled.set_fatal("browser went away", false);
+        let status = cancelled_mirrors.status();
+        assert_eq!(
+            status[0].failures, 0,
+            "a browser cancel must not blame the mirror"
+        );
     }
 }

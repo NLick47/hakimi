@@ -207,9 +207,16 @@ async fn serve_one(
     Ok(())
 }
 
-/// Proxy context wired so `github.com` routes to the loopback origin and the
-/// mirror path stays off (direct segmentation is the subject here).
+/// Proxy context wired so `github.com` routes to the loopback origin.
 fn build_context(dir: &Path) -> Arc<ProxyContext> {
+    build_context_with(dir, Arc::new(MirrorList::load(None)), "")
+}
+
+fn build_context_with(
+    dir: &Path,
+    mirrors: Arc<MirrorList>,
+    mirror_source: &str,
+) -> Arc<ProxyContext> {
     let paths = Paths::new(dir);
     paths.ensure().unwrap();
     let config = Arc::new(ConfigManager::load_or_create(&paths).unwrap());
@@ -217,7 +224,7 @@ fn build_context(dir: &Path) -> Arc<ProxyContext> {
         .mutate(|config| {
             config.groups.clear();
             config.proxy.takeover = false;
-            config.advanced.download.mirror_source.clear();
+            config.advanced.download.mirror_source = mirror_source.to_string();
             config.advanced.download.segments = 4;
             config.advanced.download.chunk_bytes = CHUNK_BYTES;
             config.advanced.download.min_size_bytes = 1024 * 1024;
@@ -269,7 +276,7 @@ fn build_context(dir: &Path) -> Arc<ProxyContext> {
         resolver,
         tls,
         upstream,
-        Arc::new(MirrorList::load(None)),
+        mirrors,
         Arc::new(|_every| json!({"app": "hakimi", "test": true})),
         Arc::new(|| {}),
         Arc::new(|| {}),
@@ -377,4 +384,134 @@ async fn a_stream_that_dies_mid_chunk_resumes_with_a_shrunk_range() {
 
     session.handle.stop().await;
     origin.task.abort();
+}
+
+async fn spawn_range_failing_mirror(payload: Arc<Vec<u8>>) -> (u16, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let total = payload.len();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let payload = payload.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 2048];
+                let end = loop {
+                    let Ok(read) = socket.read(&mut chunk).await else {
+                        return;
+                    };
+                    if read == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..read]);
+                    if let Some(end) = head_end(&buf) {
+                        break end;
+                    }
+                    if buf.len() > 64 * 1024 {
+                        return;
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..end]);
+                let range = head.lines().skip(1).find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if !name.trim().eq_ignore_ascii_case("range") {
+                        return None;
+                    }
+                    let spec = value.trim().strip_prefix("bytes=")?;
+                    let (start, end) = spec.split_once('-')?;
+                    Some((start.parse::<u64>().ok()?, end.parse::<u64>().ok()?))
+                });
+                match range {
+                    Some((0, 0)) => {
+                        let response = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\n\
+                             Content-Range: bytes 0-0/{total}\r\nConnection: close\r\n\r\n"
+                        );
+                        if socket.write_all(response.as_bytes()).await.is_ok() {
+                            let _ = socket.write_all(&payload[..1]).await;
+                        }
+                    }
+                    Some(_) => {
+                        let body = b"range refused";
+                        let response = format!(
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\n\
+                             Content-Type: text/plain\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        if socket.write_all(response.as_bytes()).await.is_ok() {
+                            let _ = socket.write_all(body).await;
+                        }
+                    }
+                    None => {
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\n\
+                             Accept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                        );
+                        if socket.write_all(response.as_bytes()).await.is_ok() {
+                            let _ = socket.write_all(&payload).await;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (port, task)
+}
+
+/// The mirror answers the initial request and the range probe, then refuses
+/// every chunk range request. The download must fail, and the serving mirror
+/// must be cooled down exactly once so the next download tries another one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mirror_whose_chunk_requests_fail_is_cooled_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let payload = Arc::new(test_payload());
+    let (mirror_port, mirror_task) = spawn_range_failing_mirror(payload).await;
+    let prefix = format!("http://github.com:{mirror_port}");
+    let mirror_cache = dir.path().join("mirrors.json");
+    std::fs::write(
+        &mirror_cache,
+        json!({"v": 1, "mirrors": [prefix]}).to_string(),
+    )
+    .unwrap();
+    let mirrors = Arc::new(MirrorList::load(Some(mirror_cache)));
+    let ctx = build_context_with(
+        dir.path(),
+        mirrors.clone(),
+        "http://mirror-list.example/mirrors.json",
+    );
+    let handle = start(ctx, "127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::http(format!("http://{}", handle.local_addr)).unwrap())
+        .timeout(Duration::from_secs(30))
+        .build()
+        .unwrap();
+    let url = format!("http://github.com:{mirror_port}/o/r/releases/download/v1/file.bin");
+
+    let response = client
+        .get(&url)
+        .send()
+        .await
+        .expect("the download request must reach the mirror");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let bytes = response.bytes().await;
+    assert!(
+        bytes.is_err(),
+        "a mirror refusing chunk ranges must fail the download"
+    );
+    let status = mirrors.status();
+    assert_eq!(status.len(), 1);
+    assert!(
+        status[0].cooldown_secs > 0,
+        "the mirror that failed mid-download must be cooled down: {status:?}"
+    );
+    assert_eq!(
+        status[0].failures, 1,
+        "parallel chunk failures are one download failure"
+    );
+
+    handle.stop().await;
+    mirror_task.abort();
 }
