@@ -40,7 +40,7 @@ use super::wait_ack;
 
 #[cfg(target_os = "android")]
 const LISTEN_PORT: u16 = 443;
-const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
 #[cfg(target_os = "android")]
 const LISTEN_SOCKETS: usize = 8;
 const BUFFER: usize = 16 * 1024;
