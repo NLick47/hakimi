@@ -139,8 +139,20 @@ fn proxy_running() -> bool {
 
 fn status_json() -> String {
     match host() {
-        Ok(host) => serde_json::to_string(&host.runtime.status_json())
-            .unwrap_or_else(|error| format!("{{\"error\":\"{error}\"}}")),
+        Ok(host) => {
+            let mut status = host.runtime.status_json();
+            if let Some(object) = status.as_object_mut() {
+                // The forwarder's counters live in hakimi-tun; merging them
+                // here keeps one status payload for the whole app.
+                object.insert(
+                    "tun".into(),
+                    serde_json::to_value(hakimi_tun::TunStats::global().snapshot())
+                        .unwrap_or(serde_json::Value::Null),
+                );
+            }
+            serde_json::to_string(&status)
+                .unwrap_or_else(|error| format!("{{\"error\":\"{error}\"}}"))
+        }
         Err(_) => "{\"error\":\"not initialized\"}".to_string(),
     }
 }
@@ -846,6 +858,13 @@ pub extern "system" fn Java_com_hakimi_probe_Native_startTun(
             anyhow::bail!("invalid TUN fd");
         }
         let host = host()?;
+        // TUN has no HTTP listener, but it still needs the boot sequence
+        // (catalog refresh, DoH health, warm-up) and the network-change
+        // detector that `runtime.start()` would otherwise spawn.
+        let runtime = std::sync::Arc::clone(&host.runtime);
+        // The proxy start/stop owns the same background half, so the two must
+        // not overlap: a late TUN stop would strip it from a proxy still starting.
+        let _lifecycle = LIFECYCLE_LOCK.lock();
         let stale = {
             let mut tun = TUN.lock();
             match tun.as_ref() {
@@ -857,10 +876,20 @@ pub extern "system" fn Java_com_hakimi_probe_Native_startTun(
             }
         };
         drop(stale);
+        {
+            let _runtime = host.tokio.enter();
+            runtime.start_background();
+        }
         let handle = host.tokio.handle().clone();
         let engine = host.runtime.engine();
-        let session =
-            hakimi_tun::TunSession::start(fd, handle, engine).context("starting TUN forwarding")?;
+        let session = match hakimi_tun::TunSession::start(fd, handle, engine) {
+            Ok(session) => session,
+            Err(error) => {
+                // Nobody owns the background half when the session never came up.
+                host.tokio.block_on(runtime.stop_background());
+                return Err(error).context("starting TUN forwarding");
+            }
+        };
         *TUN.lock() = Some(session);
         Ok::<_, anyhow::Error>(())
     }));
@@ -887,6 +916,15 @@ pub extern "system" fn Java_com_hakimi_probe_Native_stopTun(_env: JNIEnv, _class
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 drop(session);
             }));
+            // The TUN start owns the background half (no HTTP listener), so
+            // its stop has to end it too unless a newer session already took over.
+            if let Ok(host) = host() {
+                let _lifecycle = LIFECYCLE_LOCK.lock();
+                let no_session = TUN.lock().is_none();
+                if no_session {
+                    host.tokio.block_on(host.runtime.stop_background());
+                }
+            }
         });
     }
 }

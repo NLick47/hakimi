@@ -231,6 +231,9 @@ pub struct HakimiRuntime {
     shutdown: RwLock<Option<watch::Sender<bool>>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     started: AtomicBool,
+    /// The background half is up (boot sequence, network detector, flush).
+    /// TUN mode starts it without the HTTP listener, so it has its own flag.
+    background_started: AtomicBool,
     /// Bounds concurrent diagnostic probes so one sweep does not open dozens
     /// of TLS connections at once.
     probe_gate: Arc<Semaphore>,
@@ -347,6 +350,7 @@ impl HakimiRuntime {
             shutdown: RwLock::new(None),
             tasks: Mutex::new(Vec::new()),
             started: AtomicBool::new(false),
+            background_started: AtomicBool::new(false),
             probe_gate: Arc::new(Semaphore::new(8)),
             warm_backoff: Mutex::new(HashMap::new()),
             proxy_write: Mutex::new(()),
@@ -479,9 +483,19 @@ impl HakimiRuntime {
         self.start_inner(StartPolicy::Skip).await
     }
 
-    async fn start_inner(self: &Arc<Self>, policy: StartPolicy) -> Result<()> {
-        if self.started.load(Ordering::SeqCst) {
-            return Ok(());
+    /// Start only the background half: the boot sequence (catalog refresh, DoH
+    /// health, group warm-up), the network-change detector and the cache flush.
+    /// TUN mode has no HTTP listener to bind but still needs all of them.
+    ///
+    /// Must run inside the tokio runtime. Idempotent, and `stop_background`
+    /// ends it.
+    pub fn start_background(self: &Arc<Self>) {
+        self.start_background_tasks();
+    }
+
+    fn start_background_tasks(self: &Arc<Self>) -> bool {
+        if self.background_started.swap(true, Ordering::SeqCst) {
+            return false;
         }
         // Only the remembered routes reach the disk, and only when they changed.
         // The checkpoint bounds what a crash can lose; shutdown does a final
@@ -489,9 +503,44 @@ impl HakimiRuntime {
         self.cache
             .clone()
             .start_auto_flush(crate::cache::CHECKPOINT_INTERVAL);
-        let config = self.config.snapshot();
         let (shutdown_tx, _) = watch::channel(false);
         *self.shutdown.write() = Some(shutdown_tx.clone());
+        self.spawn_background_tasks(shutdown_tx);
+        tracing::info!("hakimi background tasks started");
+        true
+    }
+
+    /// Stop what [`Self::start_background`] started. A full `start` owns the
+    /// tasks itself, so this defers to `stop` in that case.
+    pub async fn stop_background(self: &Arc<Self>) {
+        if self.started.load(Ordering::SeqCst) {
+            return;
+        }
+        self.cache.stop_auto_flush();
+        let was_background = self.background_started.swap(false, Ordering::SeqCst);
+        if was_background {
+            if let Some(shutdown) = self.shutdown.write().take() {
+                let _ = shutdown.send(true);
+            }
+        }
+        self.join_tasks().await;
+        if was_background {
+            let cache = Arc::clone(&self.cache);
+            let _ = tokio::task::spawn_blocking(move || cache.flush_if_dirty()).await;
+        }
+    }
+
+    async fn start_inner(self: &Arc<Self>, policy: StartPolicy) -> Result<()> {
+        if self.started.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let started_background = self.start_background_tasks();
+        let shutdown_tx = self
+            .shutdown
+            .read()
+            .clone()
+            .expect("background tasks hold a shutdown sender");
+        let config = self.config.snapshot();
 
         if config.proxy.mode != ProxyMode::Off {
             let status_provider = self.status_provider.clone();
@@ -535,9 +584,16 @@ impl HakimiRuntime {
                 on_resume,
             );
             let bind = SocketAddr::new(config.proxy.bind, config.proxy.port);
-            let handle = proxy::start(ctx, bind)
-                .await
-                .with_context(|| format!("starting local proxy on {bind}"))?;
+            let handle = match proxy::start(ctx, bind).await {
+                Ok(handle) => handle,
+                Err(error) => {
+                    if started_background {
+                        self.stop_background().await;
+                    }
+                    return Err(error)
+                        .with_context(|| format!("starting local proxy on {bind}"));
+                }
+            };
             *self.proxy_listen.write() = Some(handle.local_addr);
             self.proxy_running.store(true, Ordering::SeqCst);
             tracing::info!(addr = %handle.local_addr, "local proxy started");
@@ -619,7 +675,6 @@ impl HakimiRuntime {
             }
         }
 
-        self.spawn_background_tasks(shutdown_tx);
         self.started.store(true, Ordering::SeqCst);
         tracing::info!(
             version = env!("CARGO_PKG_VERSION"),
@@ -634,7 +689,8 @@ impl HakimiRuntime {
     pub async fn stop(self: &Arc<Self>) -> Result<()> {
         self.cache.stop_auto_flush();
         let was_started = self.started.swap(false, Ordering::SeqCst);
-        if was_started {
+        let was_background = self.background_started.swap(false, Ordering::SeqCst);
+        if was_started || was_background {
             if let Some(shutdown) = self.shutdown.write().take() {
                 let _ = shutdown.send(true);
             }
@@ -654,18 +710,7 @@ impl HakimiRuntime {
         }
         self.proxy_running.store(false, Ordering::SeqCst);
         *self.proxy_listen.write() = None;
-        let tasks: Vec<JoinHandle<()>> = std::mem::take(&mut *self.tasks.lock());
-        for mut task in tasks {
-            // Dropping a JoinHandle on timeout merely detaches the task. Abort
-            // it explicitly so a slow sweep cannot keep running (and rewriting
-            // status/cache) after the runtime has stopped.
-            if tokio::time::timeout(Duration::from_secs(2), &mut task)
-                .await
-                .is_err()
-            {
-                task.abort();
-            }
-        }
+        self.join_tasks().await;
         // Always restore: a previous process may have crashed while the OS proxy pointed at us.
         // Same pattern as the flush below: the restore spawns and polls child
         // processes, so it runs on the blocking pool — awaiting it still
@@ -684,6 +729,22 @@ impl HakimiRuntime {
         let _ = tokio::task::spawn_blocking(move || cache.flush_if_dirty()).await;
         tracing::info!("hakimi runtime stopped");
         Ok(())
+    }
+
+    /// Join every background task, aborting the ones that outlive the timeout.
+    async fn join_tasks(self: &Arc<Self>) {
+        let tasks: Vec<JoinHandle<()>> = std::mem::take(&mut *self.tasks.lock());
+        for mut task in tasks {
+            // Dropping a JoinHandle on timeout merely detaches the task. Abort
+            // it explicitly so a slow sweep cannot keep running (and rewriting
+            // status/cache) after the runtime has stopped.
+            if tokio::time::timeout(Duration::from_secs(2), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+            }
+        }
     }
 
     /// The result of the last system-proxy write. `None` means no takeover is

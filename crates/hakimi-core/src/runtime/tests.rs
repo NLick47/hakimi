@@ -500,6 +500,44 @@ mod status_snapshot_tests {
         );
     }
 
+    /// TUN mode has no HTTP listener, so it starts only the background half.
+    /// That half must be joinable on its own and restartable afterwards.
+    #[tokio::test]
+    async fn background_only_start_stops_and_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = HakimiRuntime::new(Some(dir.path().to_path_buf())).unwrap();
+        runtime
+            .config
+            .mutate(|config| {
+                config.proxy.mode = ProxyMode::Off;
+                config.groups.clear();
+                config.catalogs.ip.clear();
+                config.catalogs.doh.clear();
+                config.advanced.download.mirror_source.clear();
+                Ok(())
+            })
+            .unwrap();
+
+        runtime.start_background();
+        assert!(runtime.background_started.load(Ordering::SeqCst));
+        assert!(
+            !runtime.is_started(),
+            "the background half must not claim the listener started"
+        );
+        assert!(!runtime.tasks.lock().is_empty());
+
+        runtime.stop_background().await;
+        assert!(!runtime.background_started.load(Ordering::SeqCst));
+        assert!(runtime.tasks.lock().is_empty(), "every task must be joined");
+        assert!(runtime.shutdown.read().is_none());
+
+        // Starting again after a stop must spawn a fresh set.
+        runtime.start_background();
+        assert!(runtime.background_started.load(Ordering::SeqCst));
+        assert!(!runtime.tasks.lock().is_empty());
+        runtime.stop_background().await;
+    }
+
     /// The relay is opt-in. A default runtime must not open the relay port at
     /// all — this is the guarantee that makes the feature free when unused.
     #[cfg(not(target_os = "android"))]
@@ -878,6 +916,71 @@ mod route_change_tests {
         assert!(
             runtime.upstream.retired_generations() > generations,
             "pooled sockets still point at the old network"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_proxy_start_joins_the_background_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = busy.local_addr().unwrap().port();
+        let runtime = HakimiRuntime::new(Some(dir.path().to_path_buf())).unwrap();
+        runtime
+            .config
+            .mutate(|config| {
+                config.proxy.mode = ProxyMode::Http;
+                config.proxy.bind = "127.0.0.1".parse().unwrap();
+                config.proxy.port = port;
+                config.proxy.takeover = false;
+                config.groups.clear();
+                config.catalogs.ip.clear();
+                config.catalogs.doh.clear();
+                config.advanced.download.mirror_source.clear();
+                Ok(())
+            })
+            .unwrap();
+
+        let result = runtime.start_without_takeover().await;
+
+        assert!(result.is_err(), "the busy port must fail the start");
+        assert!(!runtime.is_started());
+        assert!(!runtime.background_started.load(Ordering::SeqCst));
+        assert!(runtime.tasks.lock().is_empty());
+        assert!(runtime.shutdown.read().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_background_flushes_dirty_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = HakimiRuntime::new(Some(dir.path().to_path_buf())).unwrap();
+        runtime
+            .config
+            .mutate(|config| {
+                config.proxy.mode = ProxyMode::Off;
+                config.groups.clear();
+                config.catalogs.ip.clear();
+                config.catalogs.doh.clear();
+                config.advanced.download.mirror_source.clear();
+                Ok(())
+            })
+            .unwrap();
+        runtime.cache.put_last_good(crate::cache::LastGoodEntry {
+            domain: "flush.test".into(),
+            ip: "192.0.2.1".parse().unwrap(),
+            source: crate::strategy::IpSource::Cache,
+            saved_at: crate::util::now(),
+            catalog_version: 0,
+            mode: None,
+        });
+
+        runtime.start_background();
+        runtime.stop_background().await;
+
+        let state = CacheManager::load(runtime.paths.state_file()).unwrap();
+        let (_, last_good) = state.route_hints("flush.test", 30);
+        assert!(
+            last_good.is_some(),
+            "stopping the background half must write the dirty route cache"
         );
     }
 }
