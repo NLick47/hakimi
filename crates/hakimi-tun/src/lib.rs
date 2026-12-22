@@ -10,6 +10,7 @@ mod fragment;
 mod gate;
 #[cfg(any(target_os = "android", test))]
 mod planner;
+mod stats;
 #[cfg(any(target_os = "android", test))]
 mod wait_ack;
 
@@ -24,6 +25,7 @@ mod session_stub;
 pub use session::TunSession;
 #[cfg(not(target_os = "android"))]
 pub use session_stub::TunSession;
+pub use stats::{TunStats, TunStatsSnapshot};
 
 #[cfg(test)]
 mod gate_tests;

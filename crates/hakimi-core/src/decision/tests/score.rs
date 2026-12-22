@@ -316,3 +316,64 @@ fn ip_score_overflow_keeps_known_good_ips() {
         "overflow wiped the known-good ip; its measured quality must survive"
     );
 }
+
+/// TUN never validates TLS, so a reset after the ClientHello is the only
+/// evidence it can report: the address answered, the name did not. That must
+/// sink the address below an untested one, and a bare dial must not pay it back
+/// the way an address failure is paid back.
+#[test]
+fn a_client_hello_rejection_sinks_the_address() {
+    let h = harness(&["example.com"], RoutePolicy::direct());
+    let dead: IpAddr = "1.1.1.1".parse().unwrap();
+    let unseen: IpAddr = "1.2.3.4".parse().unwrap();
+
+    let mut cursor = match h.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    cursor.note_name_failure(
+        &test_plan(TlsMode::Direct, None),
+        "client hello reset".into(),
+    );
+
+    assert!(
+        h.engine.score_ip("example.com", dead) > h.engine.score_ip("example.com", unseen),
+        "a rejected address must rank behind an untested one"
+    );
+
+    cursor.note_tunnel_success(Arc::new(test_plan(TlsMode::Direct, None)), 40);
+    assert_eq!(
+        h.engine.ip_failures("example.com", dead),
+        1,
+        "a bare dial must not pay down a name failure"
+    );
+}
+
+/// A ClientHello reset must not leave the failed address pinned in the plan
+/// cache: without dropping it the next cold connection would dial the very
+/// address that just reset us, which is the symptom issue #42 reported.
+#[test]
+fn a_client_hello_reset_drops_the_pinned_plan() {
+    let h = harness(&["example.com"], RoutePolicy::direct());
+    let plan = Arc::new(test_plan(TlsMode::Direct, None));
+    h.engine.remember_plan_arc(plan.clone());
+    assert!(
+        h.engine.cached_plan("example.com", 443, true).is_some(),
+        "the plan must be cached before the reset"
+    );
+
+    let mut cursor = match h.engine.route("example.com", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("expected a group route"),
+    };
+    cursor.note_name_failure(&plan, "client hello reset".into());
+
+    assert!(
+        h.engine.cached_plan("example.com", 443, true).is_none(),
+        "a name-level reset must drop the cached plan so the next connection re-plans"
+    );
+    assert!(
+        h.engine.score_ip("example.com", plan.ip) > h.engine.score_ip("example.com", "2.2.2.2".parse().unwrap()),
+        "the reset address must still sink below an untested one"
+    );
+}

@@ -29,7 +29,8 @@ struct TcpInfoPrefix {
     rest: [u8; 256],
 }
 
-pub fn wait_for_ack(fd: RawFd) -> io::Result<()> {
+/// Awaits the peer's ACK; cancelling the future stops the wait at once.
+pub async fn wait_for_ack(fd: RawFd) -> io::Result<()> {
     let deadline = Instant::now() + ACK_TIMEOUT;
     loop {
         let unacked = unacked_bytes(fd)?;
@@ -42,7 +43,7 @@ pub fn wait_for_ack(fd: RawFd) -> io::Result<()> {
                 "timeout waiting for peer ACK",
             ));
         }
-        std::thread::sleep(POLL_INTERVAL);
+        tokio::time::sleep(POLL_INTERVAL).await;
     }
 }
 

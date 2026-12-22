@@ -26,11 +26,13 @@ fn a_client_hello_split_across_tcp_segments_is_fragmented() {
         GateResult::Fragmented {
             sni,
             records,
+            whole,
             trailing,
         } => {
             assert_eq!(sni, "www.example.com");
             assert_eq!(records.len(), 4);
             assert!(trailing.is_empty());
+            assert_eq!(whole, hello, "the original record must be preserved");
             assert_eq!(collect_record_payloads(&records), hello[5..]);
         }
         other => panic!("expected Fragmented, got {other:?}"),

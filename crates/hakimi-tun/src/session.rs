@@ -23,6 +23,7 @@ impl TunSession {
         if duplicated < 0 {
             return Err(io::Error::last_os_error());
         }
+        super::stats::TunStats::global().reset();
         let stop = Arc::new(AtomicBool::new(false));
         // spawn returns the dup'd fd to nobody on failure, so close it here.
         let thread = match engine::spawn(duplicated, stop.clone(), handle, engine) {
@@ -55,5 +56,30 @@ impl TunSession {
 impl Drop for TunSession {
     fn drop(&mut self) {
         self.stop();
+        // One line per session: the UI polls the JSON, crash reports carry the log.
+        let stats = super::stats::TunStats::global().snapshot();
+        let shapes: Vec<String> = stats
+            .shapes
+            .iter()
+            .map(|shape| format!("{}={}/{}", shape.label, shape.wins, shape.dials))
+            .collect();
+        tracing::info!(
+            conns = stats.conns,
+            hellos = stats.hellos,
+            passthrough = stats.passthrough,
+            first_byte = stats.first_byte,
+            closed_empty = stats.closed_empty,
+            read_reset = stats.read_reset,
+            dial_failed = stats.dial_failed,
+            write_fail = stats.write_fail,
+            races = stats.races,
+            race_all_failed = stats.race_all_failed,
+            from_catalog = stats.from_catalog,
+            from_doh = stats.from_doh,
+            from_user = stats.from_user,
+            from_cache = stats.from_cache,
+            shapes = %shapes.join(","),
+            "tun stats"
+        );
     }
 }

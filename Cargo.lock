@@ -1191,11 +1191,15 @@ dependencies = [
 name = "hakimi-tun"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "async-trait",
  "hakimi-core",
  "libc",
  "rustls",
  "rustls-pki-types",
+ "serde",
  "smoltcp",
+ "tempfile",
  "tokio",
  "tracing",
  "webpki-roots",

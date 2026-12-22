@@ -10,6 +10,7 @@ description = "Android TUN transparent proxy with TLS ClientHello SNI fragmentat
 [dependencies]
 hakimi-core = { path = "../hakimi-core" }
 libc = "0.2"
+serde.workspace = true
 smoltcp = { version = "0.14", default-features = false, features = [
     "std",
     "medium-ip",
@@ -22,6 +23,9 @@ tokio = { workspace = true }
 tracing.workspace = true
 
 [dev-dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
+tempfile.workspace = true
 webpki-roots.workspace = true

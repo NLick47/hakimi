@@ -39,6 +39,7 @@ pub async fn select_target(engine: &Arc<DecisionEngine>, sni: &str, port: u16) -
     if cursor.restrict_to_direct().is_err() {
         return Selection::Direct;
     }
+    prefetch_doh(engine, sni);
     let Some(plan) = cursor.next_plan().await else {
         return Selection::Direct;
     };
@@ -51,6 +52,16 @@ pub async fn select_target(engine: &Arc<DecisionEngine>, sni: &str, port: u16) -
         plan: Arc::new(plan),
         connect_to,
     }))
+}
+
+/// Warm the resolver's DoH cache while the first candidate is being dialled, so
+/// the post-catalog fallback does not also pay the lookup RTT.
+fn prefetch_doh(engine: &Arc<DecisionEngine>, sni: &str) {
+    let resolver = engine.resolver.clone();
+    let domain = sni.to_string();
+    tokio::spawn(async move {
+        let _ = resolver.doh_ips(&domain).await;
+    });
 }
 
 /// DoH answers for an unmatched SNI, IPv4 first and capped; the caller appends

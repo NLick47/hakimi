@@ -17,6 +17,8 @@ pub enum GateResult {
     Fragmented {
         sni: String,
         records: Vec<Vec<u8>>,
+        /// The first record exactly as it arrived.
+        whole: Vec<u8>,
         trailing: Vec<u8>,
     },
 }
@@ -66,11 +68,13 @@ impl ClientHelloGate {
             Ok(hello) => {
                 let sni = hello.sni.to_string();
                 let records = split_client_hello(&hello, self.records);
+                let whole = first.to_vec();
                 let trailing = self.buf[need..].to_vec();
                 self.done = true;
                 GateResult::Fragmented {
                     sni,
                     records,
+                    whole,
                     trailing,
                 }
             }

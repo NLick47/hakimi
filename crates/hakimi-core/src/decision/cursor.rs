@@ -1033,6 +1033,31 @@ impl RouteCursor {
         }
     }
 
+    /// A TUN dial cannot see the TLS layer: a reset after ClientHello only proves
+    /// the address answered. Sink that address without retiring it, and drop the
+    /// cached plan so the next connection re-plans instead of pinning it again.
+    pub fn note_name_failure(&mut self, plan: &ConnectPlan, detail: String) {
+        if !self.remember {
+            return;
+        }
+        self.forget_plan(plan);
+        self.attempts.push(AttemptRecord {
+            strategy: plan.mode,
+            ip: plan.ip,
+            source: plan.source,
+            sni: plan.sni.clone(),
+            error: Some(FailureReason::TlsReset),
+            detail: Some(detail.clone()),
+            latency_ms: None,
+        });
+        if self.last_reason.is_none() {
+            self.last_reason = Some(FailureReason::TlsReset);
+            self.last_detail = Some(detail);
+        }
+        self.engine
+            .record_ip(&plan.domain, plan.ip, None, IpOutcome::NameFailed);
+    }
+
     /// Record a successful real connection (TLS + certificate validation already passed).
     ///
     /// The plan is taken by value: the caller usually owns the only copy, and
