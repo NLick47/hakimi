@@ -776,9 +776,9 @@ async fn forward_one(
                     return Ok((stream, addr, elapsed + ms));
                 }
             }
-            if let Some(t) = target_state.as_mut() {
-                t.cursor.note_name_failure(&t.plan, reason.clone());
-            }
+        }
+        if let Some(t) = target_state.as_mut() {
+            t.cursor.note_name_failure(&t.plan, reason.clone());
         }
         return Err(ForwardError {
             reason,
