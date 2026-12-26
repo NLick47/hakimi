@@ -815,6 +815,7 @@ struct RefreshCache {
 
 const UPDATE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
+const WINDOW_TITLE: &str = "hakimi";
 const WINDOW_WIDTH: i32 = 760;
 const WINDOW_HEIGHT: i32 = 600;
 
@@ -3188,7 +3189,7 @@ fn main_window_request(ui: std::rc::Rc<Ui>, tx: Sender<Action>) -> WindowRequest
     let shortcut_ui = ui.clone();
 
     let title_bar_pending = std::cell::Cell::new(true);
-    let mut window = Window::new("hakimi", WINDOW_WIDTH, WINDOW_HEIGHT)
+    let mut window = Window::new(WINDOW_TITLE, WINDOW_WIDTH, WINDOW_HEIGHT)
         .icon(assets::window_icon())
         .resizable(false)
         .bg(theme::WINDOW_BG)
@@ -3328,7 +3329,8 @@ fn run_windowed(mut app: App, ui: std::rc::Rc<Ui>, tx: Sender<Action>, start_hid
     let app = app
         .screenshot_from_args()
         .content(view::view(ui.signals, tx));
-    macos_reopen::install();
+    let reopen_ui = ui.clone();
+    macos_reopen::install(move || reopen_ui.handle(Action::ShowMain));
     if start_hidden {
         set_dock_visible(false);
         tracing::info!("starting with only the tray icon");
@@ -3517,9 +3519,9 @@ fn main() -> Result<()> {
     // macOS still needs the hidden main window because windui's resident mode
     // is not implemented there yet.
     #[cfg(windows)]
-    let mut app = App::resident("hakimi");
+    let mut app = App::resident(WINDOW_TITLE);
     #[cfg(not(windows))]
-    let mut app = App::new("hakimi", WINDOW_WIDTH, WINDOW_HEIGHT).hide_on_close();
+    let mut app = App::new(WINDOW_TITLE, WINDOW_WIDTH, WINDOW_HEIGHT).hide_on_close();
     app = app
         .icon(assets::window_icon())
         .theme(theme::app_theme())
