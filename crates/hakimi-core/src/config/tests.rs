@@ -1077,6 +1077,18 @@ fn unhiding_keeps_the_group_disabled() {
 }
 
 #[test]
+fn tun_decoy_sni_defaults_off_and_round_trips() {
+    let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+    assert!(!legacy.advanced.tun_decoy_sni);
+
+    let mut config = AppConfig::default();
+    config.advanced.tun_decoy_sni = true;
+    let json = serde_json::to_string(&config).unwrap();
+    let parsed: AppConfig = serde_json::from_str(&json).unwrap();
+    assert!(parsed.advanced.tun_decoy_sni);
+}
+
+#[test]
 fn old_config_without_hidden_field_still_loads() {
     let dir = tempfile::tempdir().unwrap();
     let paths = Paths::new(dir.path());

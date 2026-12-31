@@ -968,6 +968,52 @@ mod first_stream_policy {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_decoy_switch_selects_the_independent_branch() {
+        use smoltcp::wire::IpAddress;
+        use tokio::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dir = tempfile::tempdir().unwrap();
+        let domain = "example.com";
+        let engine = engine_for(&dir, domain, vec!["127.0.0.1".parse().unwrap()]);
+        let mut config = engine.config.snapshot().as_ref().clone();
+        config.advanced.tun_decoy_sni = true;
+        engine.config.update(config).unwrap();
+
+        let (from_poll, from_poll_rx) = mpsc::channel(4);
+        let (to_poll, mut to_poll_rx) = mpsc::channel(8);
+        let bridge_task = tokio::spawn(bridge(
+            IpAddress::v4(127, 0, 0, 1),
+            port,
+            from_poll_rx,
+            to_poll,
+            engine,
+        ));
+        from_poll
+            .send(crate::testutil::real_client_hello(domain))
+            .await
+            .unwrap();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), to_poll_rx.recv())
+            .await
+            .expect("the bridge must answer");
+        match outcome {
+            Some(FromBridge::Failed(reason)) => {
+                assert!(reason.contains("decoy SNI requires Android"), "{reason}");
+            }
+            _ => panic!("the decoy switch must not use the fragmentation path"),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), listener.accept())
+                .await
+                .is_err(),
+            "the decoy branch must not dial the fragmentation upstream"
+        );
+        bridge_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_closed_app_socket_cancels_pending_escalation() {
         use smoltcp::wire::IpAddress;
         use tokio::io::AsyncReadExt;

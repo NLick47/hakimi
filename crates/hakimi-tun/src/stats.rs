@@ -89,6 +89,8 @@ pub struct TunStatsSnapshot {
     pub write_fail: u64,
     pub races: u64,
     pub race_all_failed: u64,
+    pub decoy_dials: u64,
+    pub decoy_wins: u64,
     /// Indexed like [`SHAPE_LABELS`].
     pub shapes: [ShapeStats; SHAPE_LABELS.len()],
     /// Busiest SNI hosts, highest connection count first.
@@ -115,6 +117,8 @@ pub struct TunStats {
     write_fail: AtomicU64,
     races: AtomicU64,
     race_all_failed: AtomicU64,
+    decoy_dials: AtomicU64,
+    decoy_wins: AtomicU64,
     dials: [AtomicU64; SHAPE_LABELS.len()],
     wins: [AtomicU64; SHAPE_LABELS.len()],
     domains: Mutex<HashMap<String, Arc<DomainCounters>>>,
@@ -185,6 +189,14 @@ impl TunStats {
         if all_failed {
             Self::bump(&self.race_all_failed);
         }
+    }
+
+    pub fn record_decoy_dial(&self) {
+        Self::bump(&self.decoy_dials);
+    }
+
+    pub fn record_decoy_win(&self) {
+        Self::bump(&self.decoy_wins);
     }
 
     pub fn record_shape_dial(&self, label: &str) {
@@ -266,6 +278,8 @@ impl TunStats {
             write_fail: load(&self.write_fail),
             races: load(&self.races),
             race_all_failed: load(&self.race_all_failed),
+            decoy_dials: load(&self.decoy_dials),
+            decoy_wins: load(&self.decoy_wins),
             shapes: std::array::from_fn(|index| ShapeStats {
                 label: SHAPE_LABELS[index],
                 dials: load(&self.dials[index]),
@@ -293,6 +307,8 @@ impl TunStats {
             &self.write_fail,
             &self.races,
             &self.race_all_failed,
+            &self.decoy_dials,
+            &self.decoy_wins,
             &self.from_catalog,
             &self.from_doh,
             &self.from_user,
@@ -482,6 +498,8 @@ mod tests {
         stats.record_hello(true);
         stats.record_shape_dial("fine-sni");
         stats.record_shape_win("fine-sni");
+        stats.record_decoy_dial();
+        stats.record_decoy_win();
         stats.record_race(false);
         stats.record_plan_source(IpSource::Doh);
         let mut open = stats.open_connection();
@@ -494,6 +512,8 @@ mod tests {
         assert_eq!(snapshot.inflight, 0);
         assert_eq!(snapshot.hellos, 0);
         assert_eq!(snapshot.races, 0);
+        assert_eq!(snapshot.decoy_dials, 0);
+        assert_eq!(snapshot.decoy_wins, 0);
         assert_eq!(snapshot.from_doh, 0);
         assert_eq!(
             snapshot.shapes.iter().map(|shape| shape.dials).sum::<u64>(),

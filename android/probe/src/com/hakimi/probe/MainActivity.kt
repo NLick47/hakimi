@@ -1038,6 +1038,33 @@ class MainActivity : Activity(), Host {
         }
     }
 
+    override fun setTunDecoySni(enabled: Boolean) {
+        if (configSaving) {
+            showSnack("正在保存设置，请稍候")
+            return
+        }
+        val current = data.configJson.optJSONObject("advanced")
+            ?.optBoolean("tunDecoySni", false)
+            ?: false
+        if (current == enabled) return
+        val next = runCatching { JSONObject(data.configJson.toString()) }.getOrNull()
+        if (next == null) {
+            showSnack("配置尚未就绪", error = true)
+            return
+        }
+        val advanced = next.optJSONObject("advanced") ?: JSONObject().also {
+            next.put("advanced", it)
+        }
+        advanced.put("tunDecoySni", enabled)
+        applyConfig(next) { ok, error ->
+            when {
+                !ok -> showSnack(error ?: "保存失败", error = true)
+                enabled -> showSnack("已切换 TUN SNI 伪装")
+                else -> showSnack("已切换 TUN SNI 分片")
+            }
+        }
+    }
+
     override fun setDownloadSegments(segments: Int) {
         if (segments !in 2..8) {
             showSnack("下载线程需在 2–8 之间", error = true)

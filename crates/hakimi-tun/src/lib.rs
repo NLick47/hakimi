@@ -5,6 +5,8 @@
 #[cfg(any(target_os = "android", test))]
 mod client_hello;
 #[cfg(any(target_os = "android", test))]
+mod decoy;
+#[cfg(any(target_os = "android", test))]
 mod fragment;
 #[cfg(any(target_os = "android", test))]
 mod gate;

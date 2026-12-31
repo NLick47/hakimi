@@ -341,7 +341,7 @@ fn disorder_split(whole: &[u8]) -> Option<usize> {
     (split > hello.sni_range.start && split < hello.sni_range.end).then_some(split)
 }
 
-fn set_ttl(fd: std::os::fd::RawFd, ipv6: bool, ttl: i32) -> std::io::Result<()> {
+pub(super) fn set_ttl(fd: std::os::fd::RawFd, ipv6: bool, ttl: i32) -> std::io::Result<()> {
     let (level, name) = if ipv6 {
         (libc::IPPROTO_IPV6, libc::IPV6_UNICAST_HOPS)
     } else {
@@ -919,6 +919,215 @@ async fn escalate(
     }
 }
 
+#[cfg(target_os = "android")]
+enum DecoyAttemptError {
+    Connect(std::io::Error),
+    Failed(String),
+}
+
+#[cfg(target_os = "android")]
+async fn decoy_attempt(
+    addr: SocketAddr,
+    decoy: &super::decoy::DecoyHello,
+    trailing: &[u8],
+) -> Result<(tokio::net::TcpStream, u64), DecoyAttemptError> {
+    let started = std::time::Instant::now();
+    let mut stream =
+        match tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => return Err(DecoyAttemptError::Connect(error)),
+            Err(_) => {
+                return Err(DecoyAttemptError::Connect(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "connect timeout",
+                )))
+            }
+        };
+    let _ = stream.set_nodelay(true);
+    let hops = super::decoy::measure_hops(addr)
+        .await
+        .ok_or_else(|| DecoyAttemptError::Failed("hop measurement failed".into()))?;
+    let ttl = super::decoy::ttl_for_hops(hops)
+        .ok_or_else(|| DecoyAttemptError::Failed(format!("server too close: {hops} hops")))?;
+    tracing::info!(%addr, hops, ttl, name = %decoy.decoy_name, "tun decoy hop measured");
+    super::decoy::swap_send(&mut stream, decoy, ttl)
+        .await
+        .map_err(|error| DecoyAttemptError::Failed(format!("swap failed: {error}")))?;
+    if !trailing.is_empty() {
+        stream.write_all(trailing).await.map_err(|error| {
+            DecoyAttemptError::Failed(format!("trailing write failed: {error}"))
+        })?;
+    }
+    let mut probe = [0u8; 1];
+    match tokio::time::timeout(REPLY_TIMEOUT, stream.peek(&mut probe)).await {
+        Ok(Ok(0)) => Err(DecoyAttemptError::Failed(
+            "upstream closed before reply".into(),
+        )),
+        Ok(Ok(_)) => Ok((stream, started.elapsed().as_millis() as u64)),
+        Ok(Err(error)) => Err(DecoyAttemptError::Failed(format!(
+            "upstream read failed: {error}"
+        ))),
+        Err(_) => Err(DecoyAttemptError::Failed("no upstream reply".into())),
+    }
+}
+
+#[cfg(target_os = "android")]
+const DECOY_CANDIDATES: usize = 2;
+
+async fn advance_decoy_candidate(
+    target_state: &mut Option<planner::Target>,
+    connect_candidates: &mut Vec<SocketAddr>,
+    failed: SocketAddr,
+) -> bool {
+    if target_state.is_some() {
+        retry_target(target_state, connect_candidates).await
+    } else {
+        let before = connect_candidates.len();
+        connect_candidates.retain(|candidate| *candidate != failed);
+        connect_candidates.len() < before
+    }
+}
+
+#[cfg(target_os = "android")]
+async fn forward_decoy(
+    target_state: &mut Option<planner::Target>,
+    connect_candidates: &mut Vec<SocketAddr>,
+    whole: &[u8],
+    decoy_names: &[String],
+) -> Result<(tokio::net::TcpStream, SocketAddr, u64), ForwardError> {
+    let record_end = whole
+        .get(3..5)
+        .map(|bytes| 5usize.saturating_add(u16::from_be_bytes([bytes[0], bytes[1]]) as usize))
+        .unwrap_or(0);
+    let Some(record) = whole.get(..record_end) else {
+        return Err(ForwardError {
+            reason: "bad ClientHello".into(),
+            connected: None,
+        });
+    };
+    let Some(decoy) = super::decoy::DecoyHello::build(record, decoy_names) else {
+        tracing::warn!("tun decoy: no usable name in fakeSniCandidates");
+        return Err(ForwardError {
+            reason: "decoy SNI unavailable".into(),
+            connected: None,
+        });
+    };
+    let trailing = whole.get(record_end..).unwrap_or(&[]);
+    let mut last_reason = "decoy failed".to_string();
+    let mut attempts = 0usize;
+    while attempts < DECOY_CANDIDATES {
+        let addr = if let Some(t) = target_state.as_ref() {
+            t.connect_to
+        } else if let Some(addr) = connect_candidates.first() {
+            *addr
+        } else {
+            break;
+        };
+        attempts += 1;
+        TunStats::global().record_decoy_dial();
+        match decoy_attempt(addr, &decoy, trailing).await {
+            Ok((stream, ms)) => {
+                TunStats::global().record_decoy_win();
+                tracing::info!(%addr, ms, name = %decoy.decoy_name, "tun decoy connected");
+                return Ok((stream, addr, ms));
+            }
+            Err(DecoyAttemptError::Connect(error)) => {
+                TunStats::global().record_dial_failed();
+                tracing::warn!(%addr, %error, "tun decoy connect failed");
+                last_reason = error.to_string();
+                if let Some(t) = target_state.as_mut() {
+                    planner::note_failure(&mut t.cursor, &t.plan, planner::connect_reason(&error));
+                }
+            }
+            Err(DecoyAttemptError::Failed(reason)) => {
+                tracing::warn!(%addr, %reason, "tun decoy attempt failed");
+                last_reason = reason;
+            }
+        }
+        if !advance_decoy_candidate(target_state, connect_candidates, addr).await {
+            break;
+        }
+    }
+    Err(ForwardError {
+        reason: last_reason,
+        connected: None,
+    })
+}
+
+#[cfg(not(target_os = "android"))]
+async fn forward_decoy(
+    _target_state: &mut Option<planner::Target>,
+    _connect_candidates: &mut Vec<SocketAddr>,
+    _whole: &[u8],
+    _decoy_names: &[String],
+) -> Result<(tokio::net::TcpStream, SocketAddr, u64), ForwardError> {
+    Err(ForwardError {
+        reason: "decoy SNI requires Android".into(),
+        connected: None,
+    })
+}
+
+async fn escalate_decoy(
+    target_state: &mut Option<planner::Target>,
+    connect_candidates: &mut Vec<SocketAddr>,
+    whole: &[u8],
+    decoy_names: &[String],
+    connected: Option<SocketAddr>,
+    fallback: String,
+) -> Result<(tokio::net::TcpStream, SocketAddr, u64), ForwardError> {
+    let advanced = match connected {
+        Some(failed) => advance_decoy_candidate(target_state, connect_candidates, failed).await,
+        None => target_state.is_some() || !connect_candidates.is_empty(),
+    };
+    if !advanced {
+        return Err(ForwardError {
+            reason: fallback,
+            connected,
+        });
+    }
+    forward_decoy(target_state, connect_candidates, whole, decoy_names)
+        .await
+        .map_err(|error| ForwardError {
+            reason: error.reason,
+            connected: error.connected.or(connected),
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn escalate_any(
+    decoy_names: Option<&[String]>,
+    target_state: &mut Option<planner::Target>,
+    connect_candidates: &mut Vec<SocketAddr>,
+    first_outgoing: &[Vec<u8>],
+    whole: Option<&[u8]>,
+    retry: &mut RetryState,
+    connected: Option<SocketAddr>,
+    reason: String,
+) -> Result<(tokio::net::TcpStream, SocketAddr, u64), ForwardError> {
+    if let (Some(names), Some(whole)) = (decoy_names, whole) {
+        escalate_decoy(
+            target_state,
+            connect_candidates,
+            whole,
+            names,
+            connected,
+            reason,
+        )
+        .await
+    } else {
+        escalate(
+            target_state,
+            connect_candidates,
+            first_outgoing,
+            whole,
+            retry,
+            connected,
+            reason,
+        )
+        .await
+    }
+}
+
 fn is_rejection(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
@@ -961,6 +1170,13 @@ async fn bridge(
     let mut target_state: Option<planner::Target> = None;
     let mut connect_candidates = vec![original];
     let mut sni = String::new();
+    let decoy_names: Option<Vec<String>> = {
+        let config = engine.config.snapshot();
+        config
+            .advanced
+            .tun_decoy_sni
+            .then(|| config.advanced.fake_sni_candidates.clone())
+    };
 
     loop {
         let Some(data) = from_poll.recv().await else {
@@ -1019,16 +1235,23 @@ async fn bridge(
     }
     // One upstream socket is the default; the race is only the fallback for a
     // failed first plan, so a healthy route never spends extra dials and hellos.
-    let initial = unless_closed(
-        &to_poll,
-        first_stream_with(
-            &mut target_state,
-            &mut connect_candidates,
-            &first_outgoing,
-            whole_hello.as_deref(),
-            &mut retry,
-        ),
-    )
+    let initial = unless_closed(&to_poll, async {
+        match (decoy_names.as_deref(), whole_hello.as_deref()) {
+            (Some(names), Some(whole)) => {
+                forward_decoy(&mut target_state, &mut connect_candidates, whole, names).await
+            }
+            _ => {
+                first_stream_with(
+                    &mut target_state,
+                    &mut connect_candidates,
+                    &first_outgoing,
+                    whole_hello.as_deref(),
+                    &mut retry,
+                )
+                .await
+            }
+        }
+    })
     .await;
     let (mut stream, mut target_addr, mut dial_ms) = match initial {
         Some(Ok(ok)) => ok,
@@ -1083,12 +1306,15 @@ async fn bridge(
                     break;
                 }
                 _ = tokio::time::sleep_until(silence_deadline), if to_app == 0 && !app_closed => {
-                    if let Some(t) = target_state.as_mut() {
-                        t.cursor.note_name_failure(&t.plan, "no upstream response".into());
+                    if decoy_names.is_none() {
+                        if let Some(t) = target_state.as_mut() {
+                            t.cursor.note_name_failure(&t.plan, "no upstream response".into());
+                        }
                     }
                     let escalated = unless_closed(
                         &to_poll,
-                        escalate(
+                        escalate_any(
+                            decoy_names.as_deref(),
                             &mut target_state,
                             &mut connect_candidates,
                             &first_outgoing,
@@ -1122,15 +1348,18 @@ async fn bridge(
                         Ok(0) => {
                             if to_app == 0 {
                                 TunStats::global().record_closed_empty();
-                                if let Some(t) = target_state.as_mut() {
-                                    t.cursor.note_name_failure(
-                                        &t.plan,
-                                        "upstream closed before reply".into(),
-                                    );
+                                if decoy_names.is_none() {
+                                    if let Some(t) = target_state.as_mut() {
+                                        t.cursor.note_name_failure(
+                                            &t.plan,
+                                            "upstream closed before reply".into(),
+                                        );
+                                    }
                                 }
                                 let escalated = unless_closed(
                                     &to_poll,
-                                    escalate(
+                                    escalate_any(
+                                        decoy_names.as_deref(),
                                         &mut target_state,
                                         &mut connect_candidates,
                                         &first_outgoing,
@@ -1190,7 +1419,7 @@ async fn bridge(
                         Err(error) => {
                             tracing::warn!(%target_addr, from_app, to_app, %error, "tun upstream read failed");
                             if to_app == 0 {
-                                if is_rejection(&error) {
+                                if is_rejection(&error) && decoy_names.is_none() {
                                     if let Some(bytes) = whole_hello.as_deref() {
                                         let retried = unless_closed(
                                             &to_poll,
@@ -1213,12 +1442,15 @@ async fn bridge(
                                 } else {
                                     "upstream read failed before reply"
                                 };
-                                if let Some(t) = target_state.as_mut() {
-                                    t.cursor.note_name_failure(&t.plan, detail.into());
+                                if decoy_names.is_none() {
+                                    if let Some(t) = target_state.as_mut() {
+                                        t.cursor.note_name_failure(&t.plan, detail.into());
+                                    }
                                 }
                                 let escalated = unless_closed(
                                     &to_poll,
-                                    escalate(
+                                    escalate_any(
+                                        decoy_names.as_deref(),
                                         &mut target_state,
                                         &mut connect_candidates,
                                         &first_outgoing,

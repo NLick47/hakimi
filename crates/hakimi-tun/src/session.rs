@@ -24,6 +24,7 @@ impl TunSession {
             return Err(io::Error::last_os_error());
         }
         super::stats::TunStats::global().reset();
+        super::decoy::clear_hop_cache();
         let stop = Arc::new(AtomicBool::new(false));
         // spawn returns the dup'd fd to nobody on failure, so close it here.
         let thread = match engine::spawn(duplicated, stop.clone(), handle, engine) {
@@ -74,6 +75,8 @@ impl Drop for TunSession {
             write_fail = stats.write_fail,
             races = stats.races,
             race_all_failed = stats.race_all_failed,
+            decoy_dials = stats.decoy_dials,
+            decoy_wins = stats.decoy_wins,
             from_catalog = stats.from_catalog,
             from_doh = stats.from_doh,
             from_user = stats.from_user,

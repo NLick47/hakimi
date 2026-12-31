@@ -33,6 +33,9 @@ class HomeScreen(private val context: Context, private val host: Host) {
     private lateinit var heroTitle: TextView
     private lateinit var heroSubtitle: TextView
     private lateinit var heroAction: TextView
+    private lateinit var tunModePanel: LinearLayout
+    private lateinit var tunFragmentOption: TextView
+    private lateinit var tunSpoofOption: TextView
 
     private lateinit var warning: LinearLayout
     private lateinit var warningTitle: TextView
@@ -111,14 +114,17 @@ class HomeScreen(private val context: Context, private val host: Host) {
                 val tun = mode == Prefs.MODE_TUN
                 heroTitle.text = if (tun) "TUN 已开启" else "VPN 已开启"
                 heroSubtitle.text = when {
-                    tun -> "透明分片 · 无需证书"
+                    tun -> {
+                        val label = if (tunDecoyEnabled(data)) "SNI 伪装" else "SNI 分片"
+                        "$label · 无需证书"
+                    }
                     data.running -> captureSummary()
                     else -> "核心重连中"
                 }
                 bindAction("暂停") { host.toggleAcceleration() }
             }
             vpnMode && (host.startingAcceleration || data.running) -> {
-                heroTitle.text = "正在建立 VPN"
+                heroTitle.text = if (mode == Prefs.MODE_TUN) "正在建立 TUN" else "正在建立 VPN"
                 if (host.startingAcceleration) {
                     heroSubtitle.text = "正在启动本地核心"
                     busyAction()
@@ -130,8 +136,14 @@ class HomeScreen(private val context: Context, private val host: Host) {
                 }
             }
             vpnMode -> {
-                heroTitle.text = "VPN 已暂停"
-                heroSubtitle.text = "开启后走加速"
+                val tun = mode == Prefs.MODE_TUN
+                heroTitle.text = if (tun) "TUN 已暂停" else "VPN 已暂停"
+                heroSubtitle.text = if (tun) {
+                    val label = if (tunDecoyEnabled(data)) "SNI 伪装" else "SNI 分片"
+                    "$label · 无需证书"
+                } else {
+                    "开启后走加速"
+                }
                 bindAction("开启") { host.toggleAcceleration() }
             }
             host.startingAcceleration -> {
@@ -149,6 +161,18 @@ class HomeScreen(private val context: Context, private val host: Host) {
                 heroSubtitle.text = data.endpoint
                 bindAction("开启") { host.toggleAcceleration() }
             }
+        }
+
+        val tun = mode == Prefs.MODE_TUN
+        tunModePanel.visibility = if (tun) View.VISIBLE else View.GONE
+        if (tun) {
+            val spoof = tunDecoyEnabled(data)
+            styleTunOption(tunFragmentOption, selected = !spoof)
+            styleTunOption(tunSpoofOption, selected = spoof)
+            tunFragmentOption.isEnabled = !host.savingConfig
+            tunSpoofOption.isEnabled = !host.savingConfig
+            tunFragmentOption.alpha = if (host.savingConfig) 0.55f else 1f
+            tunSpoofOption.alpha = if (host.savingConfig) 0.55f else 1f
         }
 
         updateWarning(data)
@@ -215,7 +239,66 @@ class HomeScreen(private val context: Context, private val host: Host) {
             background = context.ripple(Palette.ACCENT_SOFT, 12f, 0x1A0EA5E9)
         }
         inner.addView(heroAction)
+
+        tunModePanel = context.column().apply {
+            visibility = View.GONE
+        }
+        tunModePanel.addView(
+            context.divider(0f),
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                context.dp(1f)
+            ).apply { topMargin = context.dp(12f) }
+        )
+        val tunRow = context.row()
+        tunRow.setPadding(0, context.dp(10f), 0, 0)
+        tunRow.addView(context.text("TUN SNI", 10.5f, Palette.MUTED, medium = true, letterSpacing = 0.04f))
+        tunRow.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
+        val chips = context.row()
+        tunFragmentOption = tunOption("分片", "TUN SNI 分片") { host.setTunDecoySni(false) }
+        tunSpoofOption = tunOption("伪装", "TUN SNI 伪装") { host.setTunDecoySni(true) }
+        chips.addView(tunFragmentOption)
+        chips.addView(tunSpoofOption, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { marginStart = context.dp(4f) })
+        tunRow.addView(chips)
+        tunModePanel.addView(tunRow, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
+        hero.addView(tunModePanel, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ))
     }
+
+    private fun tunOption(label: String, description: String, action: () -> Unit): TextView =
+        context.text(label, 11.5f, Palette.TEXT_2, medium = true).apply {
+            gravity = Gravity.CENTER
+            setPadding(context.dp(14f), context.dp(8f), context.dp(14f), context.dp(8f))
+            isClickable = true
+            isFocusable = true
+            contentDescription = description
+            clickOnce { if (isEnabled) action() }
+        }
+
+    private fun styleTunOption(option: TextView, selected: Boolean) {
+        if (option.isSelected == selected) return
+        option.isSelected = selected
+        if (selected) {
+            option.setTextColor(Palette.ACCENT_DIM)
+            option.background = context.ripple(Palette.ACCENT_SOFT, 14f, 0x1A0EA5E9)
+        } else {
+            option.setTextColor(Palette.MUTED)
+            option.background = context.ripple(0, 14f, 0x1A0EA5E9)
+        }
+    }
+
+    private fun tunDecoyEnabled(data: CoreData): Boolean =
+        data.configJson.optJSONObject("advanced")
+            ?.optBoolean("tunDecoySni", false)
+            ?: false
 
     private fun buildWarning(): LinearLayout {
         val card = context.card(

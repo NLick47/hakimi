@@ -33,6 +33,10 @@ pub struct ClientHello<'a> {
     /// Byte range in `record` covering only the hostname.
     pub sni_range: Range<usize>,
     pub has_ech: bool,
+    pub session_id_range: Range<usize>,
+    pub extensions_len_offset: usize,
+    pub sni_len_offsets: [usize; 3],
+    pub extension_types: Vec<u16>,
 }
 
 pub fn parse_client_hello(data: &[u8]) -> Result<ClientHello<'_>, ParseError> {
@@ -77,7 +81,9 @@ pub fn parse_client_hello(data: &[u8]) -> Result<ClientHello<'_>, ParseError> {
     }
     let session_id_len = record[offset] as usize;
     offset += 1;
+    let session_id_start = offset;
     offset = advance(offset, session_id_len, handshake_end)?;
+    let session_id_range = session_id_start..offset;
 
     if offset + 2 > handshake_end {
         return Err(ParseError::Malformed("cannot read cipher_suites length"));
@@ -98,6 +104,7 @@ pub fn parse_client_hello(data: &[u8]) -> Result<ClientHello<'_>, ParseError> {
     if offset + 2 > handshake_end {
         return Err(ParseError::Malformed("no extensions block"));
     }
+    let extensions_len_offset = offset;
     let extensions_len = u16::from_be_bytes([record[offset], record[offset + 1]]) as usize;
     offset += 2;
     let extensions_end = offset
@@ -106,8 +113,11 @@ pub fn parse_client_hello(data: &[u8]) -> Result<ClientHello<'_>, ParseError> {
         .ok_or(ParseError::Malformed("extensions exceed ClientHello"))?;
 
     let mut sni_range: Option<Range<usize>> = None;
+    let mut sni_len_offsets = [0usize; 3];
+    let mut extension_types = Vec::new();
     let mut has_ech = false;
     while offset + 4 <= extensions_end {
+        let ext_header = offset;
         let ext_type = u16::from_be_bytes([record[offset], record[offset + 1]]);
         let ext_len = u16::from_be_bytes([record[offset + 2], record[offset + 3]]) as usize;
         let ext_data_start = offset + 4;
@@ -115,6 +125,7 @@ pub fn parse_client_hello(data: &[u8]) -> Result<ClientHello<'_>, ParseError> {
             .checked_add(ext_len)
             .filter(|end| *end <= extensions_end)
             .ok_or(ParseError::Malformed("extension exceeds extensions block"))?;
+        extension_types.push(ext_type);
 
         if ext_type == ECH_EXTENSION_TYPE {
             has_ech = true;
@@ -136,6 +147,7 @@ pub fn parse_client_hello(data: &[u8]) -> Result<ClientHello<'_>, ParseError> {
                 let name_type = record[cursor];
                 let name_len =
                     u16::from_be_bytes([record[cursor + 1], record[cursor + 2]]) as usize;
+                let name_len_offset = cursor + 1;
                 cursor += 3;
                 let name_end = cursor
                     .checked_add(name_len)
@@ -146,6 +158,7 @@ pub fn parse_client_hello(data: &[u8]) -> Result<ClientHello<'_>, ParseError> {
                         return Err(ParseError::Malformed("duplicate SNI name"));
                     }
                     sni_range = Some(cursor..name_end);
+                    sni_len_offsets = [ext_header + 2, ext_data_start, name_len_offset];
                 }
                 cursor = name_end;
             }
@@ -164,6 +177,10 @@ pub fn parse_client_hello(data: &[u8]) -> Result<ClientHello<'_>, ParseError> {
         sni,
         sni_range,
         has_ech,
+        session_id_range,
+        extensions_len_offset,
+        sni_len_offsets,
+        extension_types,
     })
 }
 

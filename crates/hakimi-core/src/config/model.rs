@@ -224,6 +224,8 @@ pub struct AdvancedConfig {
     /// Image requests rewritten onto another host (`base + path`). The first
     /// enabled rule whose hosts and path prefixes both match wins.
     pub image_relays: Vec<ImageRelayRule>,
+    /// Experimental Android TUN decoy-SNI shape (rootless low-TTL retransmission).
+    pub tun_decoy_sni: bool,
 }
 
 /// One rewrite rule: requests for `hosts` go to `base` with the same path.
@@ -424,6 +426,7 @@ impl Default for AdvancedConfig {
             relay: RelayConfig::default(),
             startup: StartupConfig::default(),
             image_relays: vec![ImageRelayRule::pixiv_default()],
+            tun_decoy_sni: false,
         }
     }
 }
