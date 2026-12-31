@@ -502,7 +502,10 @@ impl RouteCursor {
                 crate::config::global_sni_allowed(&self.domain, cached.sni.as_deref(), configured)
             } else {
                 match cached.sni.as_deref() {
-                    Some(sni) => hosts.iter().any(|host| host.eq_ignore_ascii_case(sni)),
+                    Some(sni) => hosts.iter().any(|host| {
+                        crate::config::resolve_sni_candidate(host, &self.domain)
+                            .is_some_and(|resolved| resolved.eq_ignore_ascii_case(sni))
+                    }),
                     None => hosts.iter().any(|host| host.trim().is_empty()),
                 }
             };
@@ -518,7 +521,7 @@ impl RouteCursor {
             }
         } else {
             for candidate in hosts {
-                push(crate::config::normalize_sni_candidate(candidate));
+                push(crate::config::resolve_sni_candidate(candidate, &self.domain));
             }
         }
         // A name that just answered with a foreign certificate will answer the

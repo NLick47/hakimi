@@ -17,6 +17,7 @@ use super::groups::{default_groups, is_builtin_group, merge_missing_builtin_grou
 use super::migrate;
 use super::model::{AdvancedConfig, AppConfig, DohEndpoint};
 use super::route::RoutePolicy;
+use super::SNI_SELF_ROOT_DOT;
 
 /// Thread-safe configuration holder that keeps the derived domain matcher in sync.
 pub struct ConfigManager {
@@ -83,6 +84,14 @@ pub(crate) fn normalize_sni_candidate(raw: &str) -> Option<String> {
         None
     } else {
         Some(value.to_ascii_lowercase())
+    }
+}
+
+pub(crate) fn resolve_sni_candidate(raw: &str, domain: &str) -> Option<String> {
+    if raw.trim().eq_ignore_ascii_case(SNI_SELF_ROOT_DOT) {
+        Some(format!("{}.", domain.trim_end_matches('.').to_ascii_lowercase()))
+    } else {
+        normalize_sni_candidate(raw)
     }
 }
 

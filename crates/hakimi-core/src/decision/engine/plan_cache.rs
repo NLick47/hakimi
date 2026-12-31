@@ -131,9 +131,12 @@ impl DecisionEngine {
                                 )
                             } else {
                                 match plan.sni.as_deref() {
-                                    Some(sni) => {
-                                        hosts.iter().any(|host| host.eq_ignore_ascii_case(sni))
-                                    }
+                                    Some(sni) => hosts.iter().any(|host| {
+                                        crate::config::resolve_sni_candidate(host, &plan.domain)
+                                            .is_some_and(|resolved| {
+                                                resolved.eq_ignore_ascii_case(sni)
+                                            })
+                                    }),
                                     None => hosts.iter().any(|host| host.trim().is_empty()),
                                 }
                             }

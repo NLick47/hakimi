@@ -358,7 +358,9 @@ fn validate_route(route: &RoutePolicy, label: &str) -> Result<()> {
                 );
             }
             for host in sni {
-                if !host.trim().is_empty() {
+                if !host.trim().is_empty()
+                    && !host.trim().eq_ignore_ascii_case(super::SNI_SELF_ROOT_DOT)
+                {
                     normalize_hostname(host).with_context(|| {
                         format!(
                             "{label} attempt {} has an invalid SNI host `{host}`",
