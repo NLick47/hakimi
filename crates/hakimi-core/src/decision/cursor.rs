@@ -86,6 +86,7 @@ pub struct RouteCursor {
     forced_ip: bool,
     doh_loaded: bool,
     doh_escalated: bool,
+    escalation: Option<tokio::sync::watch::Receiver<Option<DohAnswers>>>,
     doh: DohExpansion,
     skip_once: bool,
     /// Whether this cursor already consumed the one-shot catalog update hint.
@@ -339,6 +340,7 @@ impl RouteCursor {
             forced_ip: false,
             doh_loaded: false,
             doh_escalated: false,
+            escalation: None,
             doh: DohExpansion::default(),
             skip_once,
             skip_consumed: false,
@@ -886,12 +888,30 @@ impl RouteCursor {
                 }
             }
             // Every attempt failed with a TCP timeout: the answer set is
-            // exhausted, not the name. Ask once more without the cache.
+            // exhausted, not the name. Ask once more without the cache. The
+            // lookup is domain-level and keeps running if this race cancels us;
+            // only the wait is cancelled, so a retry reattaches to the same
+            // ticket instead of consuming the one-shot claim.
             if !self.doh_escalated && self.only_tcp_timeouts() {
+                if self.escalation.is_none() {
+                    self.escalation = self.engine.start_post_timeout_doh(&self.domain);
+                }
+                let Some(mut receiver) = self.escalation.clone() else {
+                    self.doh_escalated = true;
+                    return None;
+                };
+                let answers = match receiver.wait_for(|value| value.is_some()).await {
+                    Ok(value) => Option::clone(&value).unwrap_or_default(),
+                    Err(_) => DohAnswers {
+                        source: None,
+                        error: Some("post-timeout DoH lookup ended without a result".into()),
+                        stale: false,
+                        candidates: Vec::new(),
+                    },
+                };
+                self.escalation = None;
                 self.doh_escalated = true;
                 let limit = self.candidates.len().saturating_add(self.max);
-                let engine = self.engine.clone();
-                let answers = engine.expand_doh_after_timeouts(&self.domain).await;
                 self.merge_doh(answers, limit);
                 if self.candidates.remaining() > 0 {
                     continue;

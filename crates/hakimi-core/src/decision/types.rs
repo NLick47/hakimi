@@ -19,7 +19,7 @@ pub(super) struct CandidatePolicy {
     pub(super) generation: u64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct DohAnswers {
     pub(super) source: Option<DohSource>,
     pub(super) error: Option<String>,

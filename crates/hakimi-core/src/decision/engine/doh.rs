@@ -10,16 +10,31 @@ impl DecisionEngine {
         self.resolve_doh_result(domain, result, started, "doh expansion")
     }
 
-    /// Last resort after every candidate failed with a TCP timeout: bypass the
-    /// cache that produced those addresses and ask for a second source.
-    pub(in crate::decision) async fn expand_doh_after_timeouts(&self, domain: &str) -> DohAnswers {
+    /// Start one domain-level post-timeout lookup that owns its own future.
+    /// A connection race may cancel whoever asked for it, so the lookup runs in
+    /// a spawned task and the cursor only waits on a watch receiver.
+    pub(in crate::decision) fn start_post_timeout_doh(
+        self: &Arc<Self>,
+        domain: &str,
+    ) -> Option<tokio::sync::watch::Receiver<Option<DohAnswers>>> {
         if !self.observations.claim_escalation(domain) {
             tracing::debug!(
                 domain,
                 "skipped the post-timeout DoH lookup: this domain had one recently"
             );
-            return DohAnswers::default();
+            return None;
         }
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        let engine = Arc::clone(self);
+        let domain = domain.to_string();
+        tokio::spawn(async move {
+            let answers = engine.run_post_timeout_doh(&domain).await;
+            let _ = sender.send(Some(answers));
+        });
+        Some(receiver)
+    }
+
+    async fn run_post_timeout_doh(&self, domain: &str) -> DohAnswers {
         let started = std::time::Instant::now();
         let budget =
             crate::resolver::doh_lookup_budget(self.config.snapshot().catalogs.timeout_secs);

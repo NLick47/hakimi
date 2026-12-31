@@ -20,10 +20,15 @@ use tokio::net::TcpListener;
 use hakimi_core::ca::CertificateAuthority;
 use hakimi_core::cache::{CacheManager, CachedAnswer, CachedEch};
 use hakimi_core::catalog::CatalogManager;
-use hakimi_core::config::{ConfigManager, DohEndpoint, EchSource};
+use hakimi_core::config::{
+    ConfigManager, DohEndpoint, DomainRule, EchSource, GroupConfig, RoutePolicy, VerifyMode,
+};
+use hakimi_core::decision::{DecisionEngine, Prober, Route};
+use hakimi_core::ip_tester::{ConnectError, ProbeSuccess};
 use hakimi_core::paths::Paths;
 use hakimi_core::resolver::Resolver;
-use hakimi_core::strategy::DohSource;
+use hakimi_core::status::StatusStore;
+use hakimi_core::strategy::{DohSource, FailureReason, TlsMode};
 use hakimi_core::util::now;
 
 /// The trust hook lives in the environment, which is process wide: the tests
@@ -152,6 +157,9 @@ enum DohMode {
     Wide,
     /// Two A records, no AAAA: the common IPv4-only host.
     V4Only,
+    /// One A record after a delay, no AAAA: a fallback source that stays
+    /// unfinished while another dial cancels the waiting connection race.
+    DelayedAnswer([u8; 4], u64),
     /// Like `Wide`, but the answer arrives late enough to outlive the grace
     /// window: a slow but healthy peer.
     SlowWide(u64),
@@ -245,7 +253,9 @@ impl DohServer {
                                         .unwrap(),
                                 );
                             };
-                            if let DohMode::SlowWide(delay_ms) = &mode {
+                            if let DohMode::SlowWide(delay_ms) | DohMode::DelayedAnswer(_, delay_ms) =
+                                &mode
+                            {
                                 tokio::time::sleep(std::time::Duration::from_millis(*delay_ms))
                                     .await;
                             }
@@ -267,6 +277,7 @@ impl DohServer {
                                 DohMode::Answer(_)
                                 | DohMode::HttpsEch(_)
                                 | DohMode::HttpsEchTtl(_, _) => 1,
+                                DohMode::DelayedAnswer(_, _) if qtype == TYPE_A => 1,
                                 DohMode::HttpsEchFor(wanted, _, _) => {
                                     u16::from(name_from_query(&query) == *wanted)
                                 }
@@ -281,6 +292,10 @@ impl DohServer {
                             response.extend_from_slice(&query[12..]);
                             match &mode {
                                 DohMode::Answer(ip) => {
+                                    let name = name_from_query(&query);
+                                    response.extend_from_slice(&answer_a(&name, 300, *ip));
+                                }
+                                DohMode::DelayedAnswer(ip, _) if qtype == TYPE_A => {
                                     let name = name_from_query(&query);
                                     response.extend_from_slice(&answer_a(&name, 300, *ip));
                                 }
@@ -323,7 +338,10 @@ impl DohServer {
                                         response.extend_from_slice(&answer_https(&name, *ttl, ech));
                                     }
                                 }
-                                DohMode::Empty | DohMode::Fail | DohMode::Stall => {}
+                                DohMode::Empty
+                                | DohMode::Fail
+                                | DohMode::Stall
+                                | DohMode::DelayedAnswer(_, _) => {}
                             }
                             Ok(hyper::Response::builder()
                                 .status(200)
@@ -1715,4 +1733,132 @@ async fn an_uncached_lookup_clears_a_negative_entry() {
         vec!["93.184.216.34".parse::<std::net::IpAddr>().unwrap()]
     );
     assert!(primary.requests.load(Ordering::Relaxed) > 0);
+}
+
+struct TimeoutProber;
+
+#[async_trait::async_trait]
+impl Prober for TimeoutProber {
+    async fn probe_tls(
+        &self,
+        _ip: std::net::IpAddr,
+        _port: u16,
+        _domain: &str,
+        _mode: TlsMode,
+        _sni: Option<&str>,
+        _ech: Option<&[u8]>,
+        _verify: VerifyMode,
+        _timeout: std::time::Duration,
+    ) -> Result<ProbeSuccess, ConnectError> {
+        Err(ConnectError::TcpTimeout)
+    }
+
+    async fn probe_tcp(
+        &self,
+        _ip: std::net::IpAddr,
+        _port: u16,
+        _timeout: std::time::Duration,
+    ) -> Result<u64, ConnectError> {
+        Err(ConnectError::TcpTimeout)
+    }
+}
+
+/// The connection race cancels `next_plan()` whenever another dial reports a
+/// result. The domain-level post-timeout sweep must survive that cancellation:
+/// it has to reach the fallback endpoint and hand its address to the retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_post_timeout_lookup_survives_race_cancellation() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path());
+    paths.ensure().unwrap();
+    let ca = CertificateAuthority::load_or_create(&paths).unwrap();
+    let roots = dir.path().join("extra-root.pem");
+    std::fs::write(&roots, ca.ca_pem()).unwrap();
+    std::env::set_var("HAKIMI_EXTRA_ROOT_CA", &roots);
+
+    let tls = ca.server_config("127.0.0.1").unwrap();
+    let primary = DohServer::spawn_mode(tls.clone(), DohMode::Wide).await;
+    let fallback =
+        DohServer::spawn_mode(tls, DohMode::DelayedAnswer([127, 0, 0, 1], 1_000)).await;
+    let config = Arc::new(ConfigManager::load_or_create(&paths).unwrap());
+    config
+        .mutate(|config| {
+            config.doh.primary =
+                format!("https://127.0.0.1:{}/dns-query", primary.addr.port());
+            config.doh.fallback =
+                format!("https://127.0.0.1:{}/dns-query", fallback.addr.port());
+            config.catalogs.timeout_secs = 2;
+            Ok(())
+        })
+        .unwrap();
+    config
+        .upsert_group(GroupConfig {
+            id: "post-timeout-test".into(),
+            name: "post-timeout".into(),
+            domains: vec![DomainRule::new("example.test")],
+            default_route: RoutePolicy::direct(),
+            verify: VerifyMode::Real,
+            ..GroupConfig::default()
+        })
+        .unwrap();
+    let cache = Arc::new(CacheManager::load(paths.state_file()).unwrap());
+    let catalogs = CatalogManager::load(&paths, config.clone(), cache.clone()).unwrap();
+    let resolver = Resolver::new(cache.clone(), config.clone(), catalogs.clone());
+    let engine = DecisionEngine::new(
+        config,
+        cache,
+        catalogs,
+        resolver,
+        Arc::new(TimeoutProber),
+        Arc::new(StatusStore::new()),
+    );
+
+    let mut cursor = match engine.route("example.test", 443, true) {
+        Route::Group(cursor) => cursor,
+        _ => panic!("example.test must match the configured group"),
+    };
+    // The primary's Wide answer supplies four dead candidates; the fallback is
+    // not asked during the ordinary expansion.
+    for _ in 0..4 {
+        let plan = cursor
+            .next_plan()
+            .await
+            .expect("the ordinary DoH expansion must supply four candidates");
+        assert_ne!(
+            plan.ip,
+            "127.0.0.1".parse::<std::net::IpAddr>().unwrap(),
+            "the fallback address must not appear before escalation"
+        );
+        cursor.note_failure(
+            &plan,
+            FailureReason::TcpTimeout,
+            "timed out".into(),
+            Some(1_000),
+        );
+    }
+
+    let fallback_before = fallback.requests.load(Ordering::Relaxed);
+    let cancelled = tokio::time::timeout(
+        std::time::Duration::from_millis(150),
+        cursor.next_plan(),
+    )
+    .await;
+    assert!(
+        cancelled.is_err(),
+        "the post-timeout lookup must still be pending when the race cancels it"
+    );
+
+    let plan = tokio::time::timeout(std::time::Duration::from_secs(5), cursor.next_plan())
+        .await
+        .expect("the detached lookup must finish")
+        .expect("the completed lookup must supply the fallback address");
+    assert_eq!(
+        plan.ip,
+        "127.0.0.1".parse::<std::net::IpAddr>().unwrap()
+    );
+    assert!(
+        fallback.requests.load(Ordering::Relaxed) > fallback_before,
+        "the cancelled wait must not cancel the full-sweep query to the fallback"
+    );
 }
