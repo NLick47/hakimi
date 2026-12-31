@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::SNI_SELF_ROOT_DOT;
 use crate::strategy::TlsMode;
 
 use super::model::AppConfig;
@@ -309,13 +310,15 @@ pub fn default_groups() -> Vec<GroupConfig> {
             "Steam",
             vec![
                 plain("store.steampowered.com"),
+                plain("media.steampowered.com"),
                 plain("steamcommunity.com"),
+                plain("login.steampowered.com"),
                 plain("*.steamcommunity.com"),
                 plain("*.steampowered.com"),
                 plain("*.steamstatic.com"),
                 plain("steamcdn-a.akamaihd.net"),
             ],
-            RoutePolicy::sni(Vec::new()),
+            RoutePolicy::sni(vec![SNI_SELF_ROOT_DOT.to_string()]),
             true,
             "https://store.steampowered.com/",
         ),
